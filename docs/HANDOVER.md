@@ -2,6 +2,7 @@
 
 > 更新日期：2026-11-27
 > 仓库：`https://github.com/csjoyxy/jetbrowser`
+> 主分支首发构建提交：`ef322a3`（Tag: `v0.1.0`，Release Actions Run: `46039336659`）
 > Bundle ID：`com.lili.jetbrowser`（Root 提档助手：`com.lili.jetbrowser.ctl`）
 > 目标环境：iOS 15.0+（核心主力真机：**iPhone 11 / iOS 16.4.1 / 4GB RAM / TrollStore**，编译目标 `-target arm64-apple-ios15.0` / `-miphoneos-version-min=15.0`）
 > 兄弟参考底座：`https://github.com/csjoyxy/jetweb`（继承 `v0.2.1` 已在 iOS 16.4.1 真机验证通过的 POSIX persona 提权、三层持久化隔离容器、锁定模式豁免联动与 XNU Jetsam 护航技术）
@@ -55,6 +56,7 @@
 
 - **GitHub Release 页面**：`https://github.com/csjoyxy/jetbrowser/releases/tag/v0.1.0`
 - **`JetBrowser.tipa` 下载直链**：`https://github.com/csjoyxy/jetbrowser/releases/download/v0.1.0/JetBrowser.tipa`
+- **安装包大小 / SHA-256**：`772,600 bytes`（`~754.5 KB`） / `2f0ad5b0d79c7f97a473c8b784aa06aaae0501c494c6fa3b3de4ccabfeea4c28`
 - **验包门禁状态**：`scripts/verify-jetbrowser.py` 全项 `STATUS: VERIFIED`（Mach-O ARM64、`MinimumOSVersion == 15.0`、`http/https/jetbrowser` URL Schemes、`LC_CODE_SIGNATURE`、`entitlements-app.plist` 与 `entitlements-helper.plist` 100% 一致、`JB_VERSION == CFBundleShortVersionString == 0.1.0`）
 
 ---

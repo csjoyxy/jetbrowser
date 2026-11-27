@@ -1,9 +1,12 @@
-# 构建产物不进仓库
-*.tipa
-*.zip
-*.verification
+.DS_Store
+*.o
+*.dSYM/
 __pycache__/
 *.pyc
 src/Payload/
 src/JetBrowser
 src/jetbrowserctl
+src/JetBrowser.tipa
+src/JetBrowser.tipa.verification
+*.tipa
+*.tipa.verification

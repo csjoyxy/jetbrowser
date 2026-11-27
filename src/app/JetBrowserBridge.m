@@ -1,6 +1,4 @@
-/*
- * JetBrowserBridge.m — Low-level POSIX / ObjC-runtime / Security bridge for JetBrowser.
- */
+// JetBrowserBridge.m — Low-level POSIX / ObjC-runtime / WebKit SPI / Security bridge for JetBrowser.
 
 #import "JetBrowserBridge.h"
 #import <CoreFoundation/CoreFoundation.h>
@@ -256,12 +254,14 @@ WKWebsiteDataStore *JBBridgeCreateIsolatedDataStore(NSString *uuidString, NSStri
     NSUUID *uuid = (uuidString.length > 0) ? [[NSUUID alloc] initWithUUIDString:uuidString] : nil;
     if (!uuid) return [WKWebsiteDataStore defaultDataStore];
 
+    // Tier 1: iOS 17.0+ public API
     SEL pubSel = NSSelectorFromString(@"dataStoreForIdentifier:");
     if ([WKWebsiteDataStore respondsToSelector:pubSel]) {
         WKWebsiteDataStore *ds = ((WKWebsiteDataStore *(*)(id, SEL, NSUUID *))objc_msgSend)([WKWebsiteDataStore class], pubSel, uuid);
         if (ds) return ds;
     }
 
+    // Tier 2: iOS 16.4+ _WKWebsiteDataStoreConfiguration initWithIdentifier: + _initWithConfiguration:
     Class cfgCls = NSClassFromString(@"_WKWebsiteDataStoreConfiguration");
     SEL initIdSel = NSSelectorFromString(@"initWithIdentifier:");
     SEL initCfgSel = NSSelectorFromString(@"_initWithConfiguration:");
@@ -276,6 +276,7 @@ WKWebsiteDataStore *JBBridgeCreateIsolatedDataStore(NSString *uuidString, NSStri
         } @catch (__unused NSException *ex) {}
     }
 
+    // Tier 3: iOS 15.0 - 16.3 persistent custom directory fallback
     if (cfgCls && [WKWebsiteDataStore instancesRespondToSelector:initCfgSel] && fallbackRootDir.length > 0) {
         @try {
             id dsCfg = [[cfgCls alloc] init];
@@ -357,57 +358,6 @@ void JBBridgePurgeIsolatedDataStore(NSString *uuidString,
     }
 }
 
-NSDictionary<NSString *, NSString *> *JBBridgeExtractLeafCertInfo(SecTrustRef trust) {
-    if (!trust) return @{@"fingerprint": @"", @"subject": @""};
-    SecCertificateRef leaf = NULL;
-    if (@available(iOS 15.0, *)) {
-        CFArrayRef chain = SecTrustCopyCertificateChain(trust);
-        if (chain) {
-            if (CFArrayGetCount(chain) > 0) {
-                leaf = (SecCertificateRef)CFArrayGetValueAtIndex(chain, 0);
-                if (leaf) CFRetain(leaf);
-            }
-            CFRelease(chain);
-        }
-    }
-    if (!leaf) return @{@"fingerprint": @"", @"subject": @""};
-
-    NSString *fpHex = @"";
-    CFDataRef der = SecCertificateCopyData(leaf);
-    if (der) {
-        uint8_t digest[CC_SHA256_DIGEST_LENGTH];
-        CC_SHA256(CFDataGetBytePtr(der), (CC_LONG)CFDataGetLength(der), digest);
-        CFRelease(der);
-        NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
-        for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
-            [hex appendFormat:@"%02X", digest[i]];
-        }
-        fpHex = [hex copy];
-    }
-
-    NSString *subj = @"";
-    CFStringRef summary = SecCertificateCopySubjectSummary(leaf);
-    if (summary) {
-        subj = [(__bridge NSString *)summary copy];
-        CFRelease(summary);
-    }
-    CFRelease(leaf);
-
-    return @{
-        @"fingerprint": fpHex ?: @"",
-        @"subject": subj ?: @""
-    };
-}
-
-NSURLCredential *JBBridgeCredentialForAcceptedTrust(SecTrustRef trust) {
-    CFDataRef exceptions = SecTrustCopyExceptions(trust);
-    if (exceptions) {
-        SecTrustSetExceptions(trust, exceptions);
-        CFRelease(exceptions);
-    }
-    return [NSURLCredential credentialForTrust:trust];
-}
-
 static void JBInvokeVoidSelectorSafely(id target, NSString *selName) {
     if (!target || selName.length == 0) return;
     SEL sel = NSSelectorFromString(selName);
@@ -428,17 +378,116 @@ void JBBridgeTrimWebViewMemory(WKWebView *webView, BOOL clearBFCache, BOOL suspe
     }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    WKProcessPool *pool = webView.configuration.processPool;
+    id pool = webView.configuration.processPool;
+#pragma clang diagnostic pop
     if (pool) {
         JBInvokeVoidSelectorSafely(pool, @"_clearWebProcessCache");
         JBInvokeVoidSelectorSafely(pool, @"_garbageCollectJavaScriptObjectsForTesting");
     }
-#pragma clang diagnostic pop
 }
 
 void JBBridgeReleaseHostMemory(void) {
     [[NSURLCache sharedURLCache] removeAllCachedResponses];
     (void)malloc_zone_pressure_relief(NULL, 0);
+}
+
+// MARK: - Unlock Hidden Stable WebKit Experimental & Internal Features
+
+NSInteger JBBridgeUnlockExperimentalWebKitFeatures(WKPreferences *prefs) {
+    if (!prefs) return 0;
+
+    static NSSet<NSString *> *sTargetKeys = nil;
+    static dispatch_once_t onceKeys;
+    dispatch_once(&onceKeys, ^{
+        sTargetKeys = [NSSet setWithArray:@[
+            @"RequestIdleCallback",
+            @"OffscreenCanvas",
+            @"OffscreenCanvasInWorkers",
+            @"CSSSubgrid",
+            @"CSSGridSubgrid",
+            @"FetchPriority",
+            @"WebCodecs",
+            @"ImportMaps",
+            @"ConstructableStylesheets",
+            @"BroadcastChannelOriginPartitioning",
+            @"HTMLPopoverAttribute",
+            @"PopoverAttribute",
+            @"CSSNesting",
+            @"LazyImageLoading",
+            @"StorageAccessAPI",
+            @"UserActivationAPI"
+        ]];
+    });
+
+    NSInteger unlockedCount = 0;
+
+    // Enable HTML5 Element Fullscreen API safely if available on WKPreferences
+    SEL fsSel = NSSelectorFromString(@"_setFullScreenEnabled:");
+    if ([prefs respondsToSelector:fsSel]) {
+        @try {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(prefs, fsSel, YES);
+        } @catch (__unused NSException *ex) {}
+    }
+
+    Class prefCls = [WKPreferences class];
+    SEL keySel = NSSelectorFromString(@"key");
+    NSArray<NSString *> *listSelectors = @[@"_experimentalFeatures", @"_features", @"_internalFeatures"];
+    NSArray<NSString *> *setterSelectors = @[
+        @"_setEnabled:forExperimentalFeature:",
+        @"_setEnabled:forFeature:",
+        @"_setEnabled:forInternalDebugFeature:"
+    ];
+
+    NSMutableSet<NSString *> *alreadyEnabled = [NSMutableSet set];
+
+    for (NSString *listSelName in listSelectors) {
+        SEL listSel = NSSelectorFromString(listSelName);
+        if (![prefCls respondsToSelector:listSel]) continue;
+
+        NSArray *features = nil;
+        @try {
+            features = ((NSArray *(*)(id, SEL))objc_msgSend)(prefCls, listSel);
+        } @catch (__unused NSException *ex) {
+            features = nil;
+        }
+        if (![features isKindOfClass:[NSArray class]]) continue;
+
+        for (id feat in features) {
+            if (![feat respondsToSelector:keySel]) continue;
+            NSString *featKey = nil;
+            @try {
+                featKey = ((NSString *(*)(id, SEL))objc_msgSend)(feat, keySel);
+            } @catch (__unused NSException *ex) {
+                featKey = nil;
+            }
+            if (![featKey isKindOfClass:[NSString class]] || featKey.length == 0) continue;
+            if (![sTargetKeys containsObject:featKey] || [alreadyEnabled containsObject:featKey]) continue;
+
+            for (NSString *setSelName in setterSelectors) {
+                SEL setSel = NSSelectorFromString(setSelName);
+                if ([prefs respondsToSelector:setSel]) {
+                    @try {
+                        ((void (*)(id, SEL, BOOL, id))objc_msgSend)(prefs, setSel, YES, feat);
+                        [alreadyEnabled addObject:featKey];
+                        unlockedCount++;
+                        break;
+                    } @catch (__unused NSException *ex) {}
+                }
+            }
+        }
+    }
+
+    return unlockedCount;
+}
+
+void JBBridgeConfigureWebViewModernExtras(WKWebView *webView) {
+    if (!webView) return;
+    SEL inspSel = NSSelectorFromString(@"setInspectable:");
+    if ([webView respondsToSelector:inspSel]) {
+        @try {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(webView, inspSel, YES);
+        } @catch (__unused NSException *ex) {}
+    }
 }
 
 // MARK: - iOS Lockdown Mode (CaptivePortal) Container Whitelist & Per-Webpage Bridge
@@ -458,6 +507,7 @@ NSString *JBBridgeResolveDataContainerPath(void) {
 
         NSString *resolved = nil;
 
+        // 1. Primary: MobileCoreServices -> LSApplicationProxy.dataContainerURL
         static dispatch_once_t lsOnce;
         dispatch_once(&lsOnce, ^{
             (void)dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices", RTLD_NOW);
@@ -478,6 +528,7 @@ NSString *JBBridgeResolveDataContainerPath(void) {
             } @catch (__unused NSException *ex) {}
         }
 
+        // 2. Fallback: scan /var/mobile/Containers/Data/Application/<UUID>/.com.apple.mobile_container_manager.metadata.plist
         if (resolved.length == 0) {
             NSString *appsRoot = @"/var/mobile/Containers/Data/Application";
             NSArray<NSString *> *uuidDirs = [fm contentsOfDirectoryAtPath:appsRoot error:nil];
@@ -493,6 +544,7 @@ NSString *JBBridgeResolveDataContainerPath(void) {
             }
         }
 
+        // 3. Secondary fallback if NSHomeDirectory() already points to an app container
         if (resolved.length == 0) {
             NSString *home = NSHomeDirectory();
             if ([home hasPrefix:@"/var/mobile/Containers/Data/Application/"] &&
@@ -535,6 +587,7 @@ static void JBCaptureInitialSystemCaptivePortalModeOnce(void) {
 BOOL JBBridgeIsSystemLockdownModeEnabled(void) {
     JBCaptureInitialSystemCaptivePortalModeOnce();
 
+    // 1. Primary on iOS 16+: LockdownMode.framework -> [[LockdownModeManager shared] enabled]
     static dispatch_once_t ldmOnce;
     dispatch_once(&ldmOnce, ^{
         (void)dlopen("/System/Library/PrivateFrameworks/LockdownMode.framework/LockdownMode", RTLD_LAZY);
@@ -551,6 +604,7 @@ BOOL JBBridgeIsSystemLockdownModeEnabled(void) {
         } @catch (__unused NSException *ex) {}
     }
 
+    // 2. Global preferences LDMGlobalEnabled
     Boolean hasKey = 0;
     Boolean cfEnabled = CFPreferencesGetAppBooleanValue(
         CFSTR("LDMGlobalEnabled"),
@@ -596,6 +650,7 @@ BOOL JBBridgeSyncProcessLockdownState(int overrideMode) {
         return NO;
     }
 
+    // overrideMode == 0: follow system + LockdownBypass container whitelist
     BOOL hasBypassIgnore = JBBridgeIsLockdownBypassIgnored();
     if (hasBypassIgnore) {
         if ([poolCls respondsToSelector:setSel]) {
@@ -669,143 +724,81 @@ void JBBridgeApplyWebpageLockdownPreference(WKWebpagePreferences *prefs, BOOL lo
     }
 }
 
-// MARK: - WebKit Hidden Modern Feature Unlocker & Direct MobileSafari Launcher
+// MARK: - TLS Certificate Info & Self-Signed Trust Helper
 
-static BOOL JBFeatureMatchesModernAllowlist(NSString *ident) {
-    if (ident.length == 0) return NO;
-    static NSArray<NSString *> *patterns = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        patterns = @[
-            @"requestidlecallback",
-            @"offscreencanvas",
-            @"fetchpriority",
-            @"csssubgrid",
-            @"subgrid",
-            @"cssnesting",
-            @"popoverattribute",
-            @"haspseudoclass",
-            @"csshas",
-            @"broadcastchannel",
-            @"compressionstream",
-            @"declarativeshadowdom",
-            @"dialogelement",
-            @"lazyimageloading",
-            @"lazyiframeloading",
-            @"readablebytestream",
-            @"modulepreload",
-            @"scrolltotextfragment",
-            @"inertattribute"
-        ];
-    });
-    NSString *low = ident.lowercaseString;
-    for (NSString *pat in patterns) {
-        if ([low containsString:pat]) {
-            return YES;
+NSDictionary<NSString *, NSString *> *JBBridgeExtractLeafCertInfo(SecTrustRef trust) {
+    if (!trust) return @{@"fingerprint": @"", @"subject": @""};
+    SecCertificateRef leaf = NULL;
+    if (@available(iOS 15.0, *)) {
+        CFArrayRef chain = SecTrustCopyCertificateChain(trust);
+        if (chain) {
+            if (CFArrayGetCount(chain) > 0) {
+                leaf = (SecCertificateRef)CFArrayGetValueAtIndex(chain, 0);
+                if (leaf) CFRetain(leaf);
+            }
+            CFRelease(chain);
         }
     }
-    return NO;
+    if (!leaf) return @{@"fingerprint": @"", @"subject": @""};
+
+    NSString *fpHex = @"";
+    CFDataRef der = SecCertificateCopyData(leaf);
+    if (der) {
+        uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(CFDataGetBytePtr(der), (CC_LONG)CFDataGetLength(der), digest);
+        CFRelease(der);
+        NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+        for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+            [hex appendFormat:@"%02X", digest[i]];
+        }
+        fpHex = [hex copy];
+    }
+
+    NSString *subj = @"";
+    CFStringRef summary = SecCertificateCopySubjectSummary(leaf);
+    if (summary) {
+        subj = [(__bridge NSString *)summary copy];
+        CFRelease(summary);
+    }
+    CFRelease(leaf);
+
+    return @{
+        @"fingerprint": fpHex ?: @"",
+        @"subject": subj ?: @""
+    };
 }
 
-static NSString *JBExtractFeatureIdentifier(id feature) {
-    if (!feature) return @"";
-    SEL keySel = NSSelectorFromString(@"key");
-    SEL nameSel = NSSelectorFromString(@"name");
-    NSString *keyStr = nil;
-    NSString *nameStr = nil;
-    @try {
-        if ([feature respondsToSelector:keySel]) {
-            id v = ((id (*)(id, SEL))objc_msgSend)(feature, keySel);
-            if ([v isKindOfClass:[NSString class]]) keyStr = v;
-        }
-        if ([feature respondsToSelector:nameSel]) {
-            id v = ((id (*)(id, SEL))objc_msgSend)(feature, nameSel);
-            if ([v isKindOfClass:[NSString class]]) nameStr = v;
-        }
-    } @catch (__unused NSException *ex) {}
-    if (keyStr.length > 0) return keyStr;
-    return nameStr ?: @"";
+NSURLCredential *JBBridgeCredentialForAcceptedTrust(SecTrustRef trust) {
+    CFDataRef exceptions = SecTrustCopyExceptions(trust);
+    if (exceptions) {
+        SecTrustSetExceptions(trust, exceptions);
+        CFRelease(exceptions);
+    }
+    return [NSURLCredential credentialForTrust:trust];
 }
 
-NSArray<NSString *> *JBBridgeUnlockWebKitExperimentalFeatures(WKPreferences *prefs, BOOL enableModernFeatures) {
-    NSMutableArray<NSString *> *toggled = [NSMutableArray array];
-    if (!prefs || !enableModernFeatures) return toggled;
-
-    Class prefCls = [WKPreferences class];
-    NSArray<NSDictionary<NSString *, NSString *> *> *families = @[
-        @{@"list": @"_features", @"setter": @"_setEnabled:forFeature:"},
-        @{@"list": @"_experimentalFeatures", @"setter": @"_setEnabled:forExperimentalFeature:"},
-        @{@"list": @"_internalFeatures", @"setter": @"_setEnabled:forFeature:"}
-    ];
-
-    NSMutableSet<NSString *> *seen = [NSMutableSet set];
-    for (NSDictionary<NSString *, NSString *> *fam in families) {
-        SEL listSel = NSSelectorFromString(fam[@"list"]);
-        SEL setSel = NSSelectorFromString(fam[@"setter"]);
-        if (![prefCls respondsToSelector:listSel] || ![prefs respondsToSelector:setSel]) {
-            continue;
-        }
-        NSMethodSignature *sig = [prefs methodSignatureForSelector:setSel];
-        if (!sig || sig.numberOfArguments != 4) {
-            continue;
-        }
+BOOL JBBridgeOpenURLInSafariApp(NSURL *url) {
+    if (!url) return NO;
+    static dispatch_once_t lsOpenOnce;
+    dispatch_once(&lsOpenOnce, ^{
+        (void)dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices", RTLD_NOW);
+    });
+    Class wsCls = NSClassFromString(@"LSApplicationWorkspace");
+    SEL defSel = NSSelectorFromString(@"defaultWorkspace");
+    if (wsCls && [wsCls respondsToSelector:defSel]) {
         @try {
-            id listObj = ((id (*)(id, SEL))objc_msgSend)(prefCls, listSel);
-            if (![listObj isKindOfClass:[NSArray class]]) continue;
-            for (id feat in (NSArray *)listObj) {
-                NSString *ident = JBExtractFeatureIdentifier(feat);
-                if (ident.length == 0 || [seen containsObject:ident]) continue;
-                if (!JBFeatureMatchesModernAllowlist(ident)) continue;
-                [seen addObject:ident];
-                ((void (*)(id, SEL, BOOL, id))objc_msgSend)(prefs, setSel, YES, feat);
-                [toggled addObject:ident];
+            id ws = ((id (*)(id, SEL))objc_msgSend)(wsCls, defSel);
+            SEL opSel = NSSelectorFromString(@"operationToOpenResource:usingApplication:userInfo:");
+            if (ws && [ws respondsToSelector:opSel]) {
+                NSOperation *op = ((NSOperation *(*)(id, SEL, NSURL *, NSString *, id))objc_msgSend)(
+                    ws, opSel, url, @"com.apple.mobilesafari", nil
+                );
+                if ([op isKindOfClass:[NSOperation class]]) {
+                    [op start];
+                    return YES;
+                }
             }
         } @catch (__unused NSException *ex) {}
     }
-
-    return toggled;
-}
-
-BOOL JBBridgeOpenURLInSystemSafari(NSURL *url) {
-    if (!url) return NO;
-    NSString *scheme = url.scheme.lowercaseString;
-    if (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"]) {
-        return NO;
-    }
-
-    static dispatch_once_t lsOnce;
-    dispatch_once(&lsOnce, ^{
-        (void)dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices", RTLD_LAZY);
-    });
-
-    Class wsCls = NSClassFromString(@"LSApplicationWorkspace");
-    SEL defSel = NSSelectorFromString(@"defaultWorkspace");
-    if (!wsCls || ![wsCls respondsToSelector:defSel]) return NO;
-
-    @try {
-        id ws = ((id (*)(id, SEL))objc_msgSend)(wsCls, defSel);
-        if (!ws) return NO;
-
-        SEL opSel = NSSelectorFromString(@"operationToOpenResource:usingApplication:uniqueDocumentIdentifier:isContentManaged:sourceAuditToken:userInfo:options:delegate:");
-        if ([ws respondsToSelector:opSel]) {
-            id op = ((id (*)(id, SEL, NSURL *, NSString *, NSString *, BOOL, const void *, NSDictionary *, NSDictionary *, id))objc_msgSend)(
-                ws,
-                opSel,
-                url,
-                @"com.apple.mobilesafari",
-                nil,
-                NO,
-                NULL,
-                nil,
-                nil,
-                nil
-            );
-            if ([op isKindOfClass:[NSOperation class]]) {
-                [(NSOperation *)op start];
-                return YES;
-            }
-        }
-    } @catch (__unused NSException *ex) {}
-
     return NO;
 }

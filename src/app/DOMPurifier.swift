@@ -6,84 +6,93 @@ final class DOMPurifier {
 
     private let ruleIdentifier = "com.lili.jetbrowser.loon.complement.v1"
     private(set) var cachedRuleList: WKContentRuleList?
+    private var isCompiling = false
+    private var waiters: [(WKContentRuleList?) -> Void] = []
 
     private init() {}
 
-    /// Pure CSS display-none rules complementary to Loon network ad-blocking (0 CPU/RAM cost,
-    /// collapses residual empty ad placeholders after Loon REJECTs ad requests).
-    static let loonComplementRulesJSON: String = #"""
-    [
-      {
-        "trigger": { "url-filter": ".*" },
-        "action": {
-          "type": "css-display-none",
-          "selector": "ins.adsbygoogle, [id^='div-gpt-ad-'], [id^='google_ads_iframe'], [data-ad-slot], [data-google-query-id], .adsbygoogle, .ad-placeholder, .ad-slot-wrapper, .gpt-ad, iframe[src*='doubleclick.net'], iframe[src*='googlesyndication.com'], iframe[src*='pos.baidu.com'], iframe[id^='aswift_']"
-        }
-      }
-    ]
-    """#
-
-    func prepareRuleList(completion: ((WKContentRuleList?) -> Void)? = nil) {
-        if let cached = cachedRuleList {
-            completion?(cached)
+    /// Compiles and caches the zero-memory-overhead native WKContentRuleList that collapses
+    /// leftover empty ad boxes & broken iframe slots after Loon REJECTs network ad requests.
+    func prepareRuleList(completion: @escaping (WKContentRuleList?) -> Void) {
+        if let existing = cachedRuleList {
+            completion(existing)
             return
         }
-        let store = WKContentRuleListStore.default()
-        store.lookUpContentRuleList(forIdentifier: ruleIdentifier) { [weak self] existing, _ in
-            if let existing = existing {
-                self?.cachedRuleList = existing
-                DispatchQueue.main.async { completion?(existing) }
+        waiters.append(completion)
+        guard !isCompiling else { return }
+        isCompiling = true
+
+        guard let store = WKContentRuleListStore.default() else {
+            finishCompilation(with: nil)
+            return
+        }
+
+        let ident = ruleIdentifier
+        store.lookUpContentRuleList(forIdentifier: ident) { [weak self] found, _ in
+            if let found = found {
+                self?.finishCompilation(with: found)
                 return
             }
             store.compileContentRuleList(
-                forIdentifier: self?.ruleIdentifier ?? "com.lili.jetbrowser.loon.complement.v1",
+                forIdentifier: ident,
                 encodedContentRuleList: DOMPurifier.loonComplementRulesJSON
-            ) { compiled, err in
+            ) { [weak self] compiled, err in
                 if let err = err {
-                    JBLog("PURIFY", "Failed to compile WKContentRuleList: \(err.localizedDescription)")
-                } else {
-                    self?.cachedRuleList = compiled
-                    JBLog("PURIFY", "Compiled zero-overhead Loon-complement WKContentRuleList")
+                    JBLog("PURIFIER", "WKContentRuleList compile error: \(err.localizedDescription)")
                 }
-                DispatchQueue.main.async { completion?(compiled) }
+                self?.finishCompilation(with: compiled)
             }
         }
     }
 
-    static func popupBlockerScript() -> WKUserScript {
-        let js = #"""
-        (function(){
-        'use strict';
-        if(window.__jbPopupGuardInstalled)return;
-        window.__jbPopupGuardInstalled=true;
-        window.__jbLastUserGestureAt=0;
-        var mark=function(){window.__jbLastUserGestureAt=Date.now();};
-        ['touchstart','touchend','pointerdown','mousedown','click','keydown'].forEach(function(ev){
-          window.addEventListener(ev,mark,{capture:true,passive:true});
-        });
-        var origOpen=window.open;
-        if(typeof origOpen==='function'){
-          window.open=function(url,target,features){
-            var now=Date.now();
-            var hasGesture=(now-window.__jbLastUserGestureAt)<=1400;
-            if(!hasGesture&&window.__jbBlockUnrequestedPopups!==false){
-              try{
-                if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.jbDiag){
-                  window.webkit.messageHandlers.jbDiag.postMessage({k:'popup_blocked',m:String(url||'')});
-                }
-              }catch(_){}
-              return null;
+    private func finishCompilation(with list: WKContentRuleList?) {
+        DispatchQueue.main.async {
+            self.cachedRuleList = list
+            self.isCompiling = false
+            let callbacks = self.waiters
+            self.waiters.removeAll()
+            for cb in callbacks {
+                cb(list)
             }
-            return origOpen.apply(this,arguments);
-          };
         }
-        })();
-        """#
-        return WKUserScript(
-            source: js,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: false,
-            in: .page
-        )
     }
+
+    static func isPurifierActive(
+        forURL urlString: String?,
+        globalEnabled: Bool,
+        siteOverrides: [String: SitePolicyOverride]
+    ) -> Bool {
+        guard globalEnabled else { return false }
+        let host = JBURLHelper.hostKey(urlString)
+        if !host.isEmpty, let ov = siteOverrides[host], ov.domPurifierDisabled {
+            return false
+        }
+        return true
+    }
+
+    static func shouldAllowWindowOpen(
+        navigationAction: WKNavigationAction,
+        lastNativeTouchTimestamp: TimeInterval,
+        blockWithoutGesture: Bool
+    ) -> Bool {
+        guard blockWithoutGesture else { return true }
+        if navigationAction.navigationType == .linkActivated || navigationAction.navigationType == .formSubmitted {
+            return true
+        }
+        let elapsed = Date().timeIntervalSince1970 - lastNativeTouchTimestamp
+        return elapsed >= 0 && elapsed <= 1.35
+    }
+
+    // Compact CSS-display-none rules complementing Loon network REJECT (0 domain bloat)
+    private static let loonComplementRulesJSON: String = #"""
+[
+  {
+    "trigger": { "url-filter": ".*" },
+    "action": {
+      "type": "css-display-none",
+      "selector": "ins.adsbygoogle:empty, ins.adsbygoogle[data-ad-status='unfilled'], div[id^='div-gpt-ad'], iframe[id^='google_ads_iframe'], iframe[src*='pos.baidu.com'], iframe[src*='doubleclick.net'], iframe[src*='googlesyndication.com'], .ad-placeholder, .ad-slot:empty, .ad-banner:empty, .adsbox:empty, [class*='ad-container']:empty, .cpro-iframe-container, [id^='BAIDU_SSP__wrapper']"
+    }
+  }
+]
+"""#
 }

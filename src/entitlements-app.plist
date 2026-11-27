@@ -20,5 +20,9 @@
 		<string>/var/mobile/Library/JetBrowser/</string>
 		<string>/var/mobile/Library/JetPilot/</string>
 	</array>
+	<key>com.apple.security.exception.files.absolute-path.read-only</key>
+	<array>
+		<string>/var/mobile/Library/Safari/</string>
+	</array>
 </dict>
 </plist>

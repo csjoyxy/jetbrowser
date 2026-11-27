@@ -1,8 +1,5 @@
-/*
- * JetBrowserBridge.h — Low-level C/ObjC bridge for TrollStore persona spawning,
- * WebKit private PID / persistent isolated WKWebsiteDataStore / Lockdown Mode /
- * hidden experimental feature unlocking, Safari launcher, and TLS SHA-256 helpers.
- */
+// JetBrowserBridge.h — Low-level POSIX persona spawning, WebKit private PID / isolated DataStore /
+// Lockdown Mode container bypass / experimental feature unlock, and TLS certificate bridge.
 
 #import <Foundation/Foundation.h>
 #import <WebKit/WebKit.h>
@@ -42,24 +39,21 @@ FOUNDATION_EXPORT void JBBridgeTrimWebViewMemory(WKWebView * _Nullable webView,
                                                  BOOL suspendMedia);
 FOUNDATION_EXPORT void JBBridgeReleaseHostMemory(void);
 
+FOUNDATION_EXPORT NSInteger JBBridgeUnlockExperimentalWebKitFeatures(WKPreferences * _Nullable prefs);
+FOUNDATION_EXPORT void JBBridgeConfigureWebViewModernExtras(WKWebView * _Nullable webView);
+
 FOUNDATION_EXPORT NSString *JBBridgeResolveDataContainerPath(void);
 FOUNDATION_EXPORT BOOL JBBridgeIsLockdownBypassIgnored(void);
 FOUNDATION_EXPORT BOOL JBBridgeIsSystemLockdownModeEnabled(void);
-/// overrideMode: 0 = auto (follow system + LockdownBypass cpmconfig_ignore), 1 = force exempt, 2 = force lockdown.
-/// Returns YES when process-level Lockdown Mode exemption is active (_setCaptivePortalModeEnabledGloballyForTesting:NO).
+// overrideMode: 0 = auto (follow system + LockdownBypass cpmconfig_ignore), 1 = force exempt, 2 = force lockdown.
+// Returns YES when process-level Lockdown Mode exemption is active (_setCaptivePortalModeEnabledGloballyForTesting:NO).
 FOUNDATION_EXPORT BOOL JBBridgeSyncProcessLockdownState(int overrideMode);
 FOUNDATION_EXPORT void JBBridgeRegisterLockdownConfigChangedHandler(void (^handler)(void));
 FOUNDATION_EXPORT void JBBridgeApplyWebpageLockdownPreference(WKWebpagePreferences * _Nullable prefs,
                                                               BOOL lockdownEnabled);
 
-/// Safely reflects WKPreferences _features / _experimentalFeatures and enables curated modern WebKit flags.
-FOUNDATION_EXPORT NSArray<NSString *> *JBBridgeUnlockWebKitExperimentalFeatures(WKPreferences * _Nullable prefs,
-                                                                               BOOL enableModernFeatures);
-
-/// Attempts to open an HTTP(S) URL directly in MobileSafari using LSApplicationWorkspace.
-FOUNDATION_EXPORT BOOL JBBridgeOpenURLInSystemSafari(NSURL * _Nullable url);
-
 FOUNDATION_EXPORT NSDictionary<NSString *, NSString *> *JBBridgeExtractLeafCertInfo(SecTrustRef trust);
 FOUNDATION_EXPORT NSURLCredential *JBBridgeCredentialForAcceptedTrust(SecTrustRef trust);
+FOUNDATION_EXPORT BOOL JBBridgeOpenURLInSafariApp(NSURL * _Nullable url);
 
 NS_ASSUME_NONNULL_END

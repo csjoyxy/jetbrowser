@@ -9,10 +9,6 @@ on:
     tags:
       - "v*"
       - "jetbrowser-v*"
-    paths:
-      - "src/**"
-      - "scripts/**"
-      - ".github/workflows/build-jetbrowser.yml"
 
 permissions:
   contents: write
@@ -86,7 +82,7 @@ jobs:
           chmod 755 Payload/JetBrowser.app/JetBrowser Payload/JetBrowser.app/jetbrowserctl
           zip -qr JetBrowser.tipa Payload
 
-      - name: Verify JetBrowser.tipa signature, entitlements and default browser metadata
+      - name: Verify JetBrowser.tipa signature and entitlements
         run: python3 scripts/verify-jetbrowser.py --tipa src/JetBrowser.tipa
 
       - uses: actions/upload-artifact@v4

@@ -1,20 +1,19 @@
+// jetbrowserctl.c — JetBrowser short-lived root Jetsam & memory trim helper
+// Zero resident daemon, exits immediately after task or background guard waves complete.
 //
-// jetbrowserctl.c — JetBrowser 短时 root 提档与后台护航助手（非常驻守护进程，任务完成即退，零持续耗电）
-//
-// 职责：
+// Modes:
 //   1. --probe
-//      验证 TrollStore persona(99/uid=0) 拉起与基础权限是否可用。
+//      Verify TrollStore persona(99/uid=0) spawn & privilege availability.
 //   2. --query <pid1> [pid2 ...]
-//      读取真实 Jetsam 档位与物理内存（MB）。
-//   3. --apply <band> <max_mb> <pid1> [pid2 ...]
-//      将 JetBrowser 主进程及其关联 WebKit 进程（WebContent / Networking / GPU）锁入目标保护档位，
-//      并在单页超出 max_mb 时回退至 30 档保护 4GB 设备稳定。
-//   4. --bg-guard <band> <max_mb> <epoch_file> <expected_epoch> <host_pid> <log_file|-> <pid1> [pid2 ...]
-//      退后台后独立运行的短时多波次护航模式，避免切去微信后再切回时白屏重载；
-//      检测到回前台（epoch 变更）或宿主退出后 1 秒内立即退出，全部波次完成自动退出，待机零耗电。
-//   5. --trim <gentle|deep> [pid1 pid2 ...]
-//      以 uid=0 发送 WebKit 原生 MemoryPressureHandler 通知进行无损内存脱水并实测前后内存差值。
-//
+//      Query XNU MEMORYSTATUS_CMD_GET_PRIORITY_LIST(1) for Jetsam band & phys_footprint (MB).
+//   3. --trim <gentle|deep> [pid1 ...]
+//      Post org.WebKit.memoryWarning / org.WebKit.lowMemory as uid=0 to trigger WebKit's
+//      MemoryPressureHandler lossless GC & decoded image/font cache purge.
+//   4. --apply <band> <max_mb> <pid1[:band]> [pid2[:band] ...]
+//      Lock JetBrowser host + WebKit XPC processes into target Jetsam priority band [30, 95]
+//      and align active/inactive memory limits as non-fatal soft high-water-marks.
+//   5. --bg-guard <band> <max_mb> <epoch_file> <expected_epoch> <host_pid> <log_file|-> <pids...>
+//      Detached short-lived multi-wave Jetsam guard on background transition (0% standby drain).
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -90,12 +89,11 @@ extern int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer);
 #define MEMORYSTATUS_SET_PRIORITY_ASSERTION  0x1
 #define MEMORYSTATUS_MEMLIMIT_ATTR_FATAL     0x1
 
-#define JB_BAND_BACKGROUND  30
-#define JB_BAND_MAX_PROTECT 95
-#define JB_BAND_FOREGROUND  100
+#define JB_BAND_BACKGROUND   30
+#define JB_BAND_MAX_PROTECT  95
+#define JB_BAND_FOREGROUND   100
 #define JB_BAND_MAX_WEBCONTENT 92
 #define JB_BAND_MAX_WEBKIT_AUX 94
-#define JB_MAX_TRIM_PIDS 32
 
 typedef struct memorystatus_priority_entry {
     pid_t    pid;
@@ -141,6 +139,11 @@ typedef enum {
     JB_TARGET_WEBKIT_AUX = 3
 } jb_target_kind_t;
 
+static int has_prefix(const char *str, const char *prefix) {
+    size_t plen = strlen(prefix);
+    return strncmp(str, prefix, plen) == 0;
+}
+
 static int has_suffix(const char *str, const char *suffix) {
     size_t slen = strlen(str);
     size_t xlen = strlen(suffix);
@@ -149,13 +152,12 @@ static int has_suffix(const char *str, const char *suffix) {
 
 static jb_target_kind_t classify_allowed_path(const char *path) {
     if (!path || path[0] == '\0') return JB_TARGET_INVALID;
-    if ((strncmp(path, "/var/containers/Bundle/Application/", 35) == 0 ||
-         strncmp(path, "/private/var/containers/Bundle/Application/", 43) == 0) &&
+    if ((has_prefix(path, "/var/containers/Bundle/Application/") ||
+         has_prefix(path, "/private/var/containers/Bundle/Application/")) &&
         has_suffix(path, "/JetBrowser.app/JetBrowser")) {
         return JB_TARGET_HOST_APP;
     }
-    if ((strncmp(path, "/System/", 8) == 0 ||
-         strncmp(path, "/private/preboot/", 17) == 0) &&
+    if ((has_prefix(path, "/System/") || has_prefix(path, "/private/preboot/")) &&
         strstr(path, "/System/Library/Frameworks/WebKit.framework/") != NULL) {
         if (strstr(path, "com.apple.WebKit.WebContent") != NULL) {
             return JB_TARGET_WEBCONTENT;
@@ -341,14 +343,14 @@ static int read_epoch_file(const char *path, unsigned long *out_epoch) {
 static int is_allowed_log_path(const char *path) {
     if (!path || path[0] == '\0' || strcmp(path, "-") == 0) return 0;
     if (strstr(path, "..") != NULL) return 0;
-    if (strncmp(path, "/var/mobile/Library/JetBrowser/", 31) == 0 ||
-        strncmp(path, "/private/var/mobile/Library/JetBrowser/", 39) == 0 ||
-        strncmp(path, "/var/mobile/Containers/Data/Application/", 40) == 0 ||
-        strncmp(path, "/private/var/mobile/Containers/Data/Application/", 48) == 0) {
+    if (has_prefix(path, "/var/mobile/Library/JetBrowser/") ||
+        has_prefix(path, "/private/var/mobile/Library/JetBrowser/") ||
+        has_prefix(path, "/var/mobile/Containers/Data/Application/") ||
+        has_prefix(path, "/private/var/mobile/Containers/Data/Application/")) {
         return 1;
     }
 #ifdef JB_TEST_BUILD
-    if (strncmp(path, "/tmp/", 5) == 0) return 1;
+    if (has_prefix(path, "/tmp/")) return 1;
 #endif
     return 0;
 }
@@ -555,6 +557,8 @@ static void clamp_policy_params(int *band_io, int *max_mb_io) {
     if (*max_mb_io > 1500) *max_mb_io = 1500;
 }
 
+#define JB_MAX_TRIM_PIDS 32
+
 typedef struct {
     pid_t            pid;
     jb_target_kind_t kind;
@@ -727,6 +731,7 @@ int main(int argc, char *argv[]) {
         pid_t host_pid = (pid_t)host_pid_i;
         const char *log_path = argv[7];
 
+        // Keep this tiny ~400KB guard alive across the 55s transition waves
         (void)set_priority_band(getpid(), band, 1);
 
 #ifdef JB_TEST_BUILD

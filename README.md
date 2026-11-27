@@ -1,47 +1,54 @@
-# JetBrowser
+# JetBrowser (`v0.1.0`)
 
-专为 **iOS 15.0+**（核心主力真机环境：**iPhone 11 / iOS 16.4.1 / 4GB RAM / TrollStore**）打造的超轻量（~1 MB）、零发热省电、可设为系统默认浏览器的现代主力浏览器（`com.lili.jetbrowser`）。
+专为 **iOS 15.0 / 16.4+ 巨魔（TrollStore）设备（主力验证机型：iPhone 11 / iOS 16.4.1 / 4GB RAM）** 打造的**超轻量（~1 MB）、零发热省电、可设为 iOS 系统全局默认浏览器**的现代主力浏览器。
 
-- **完整立项与开发实施方案**：[`docs/PLAN.md`](docs/PLAN.md)
-- **当前版本工作交接文档**：[`docs/HANDOVER.md`](docs/HANDOVER.md)
-
----
-
-## 核心特性（`v0.1.0`）
-
-1. **TrollStore 特权底座 & iOS 系统默认浏览器**
-   - 注册 `http` / `https` / `jetbrowser` URL Schemes 与 `com.apple.developer.web-browser` 权限，安装后可在「**iOS 设置 → JetBrowser → 默认浏览器 App**」设为系统默认浏览器；
-   - **系统锁定模式（Lockdown Mode）实时豁免联动**：支持 `LockdownBypass` 白名单检测与 `"WKCaptivePortalModeContainerConfigurationChanged"` Darwin 通知热切换，满血运行 JIT / WebAssembly / WebGL 与网页图标字体；
-   - **一键外部浏览器接力**：页面菜单可直接跳转 **系统 Safari**（经由 `LSApplicationWorkspace` 定向拉起 `com.apple.mobilesafari`，不回跳自身）、**Reynard**、Firefox、Chrome、Alook 兜底极少数特殊页面。
-
-2. **iOS 16.4 WebKit「软内核升级」引擎（0 额外物理内存）**
-   - 在 `.atDocumentStart` 注入 ES2023–ES2026 标准兼容层：`requestIdleCallback`、`scheduler.postTask` / `yield`、`ReadableStream[Symbol.asyncIterator]` / `values()`、`Promise.withResolvers` / `try`、`Object/Map.groupBy`、`URL.parse` / `canParse`、`AbortSignal.any` / `timeout`、`Set.prototype` 集合运算、`Iterator` 辅助方法、`Array.prototype` 不可变方法、`RegExp.escape`、`Error.isError`、`Uint8Array.fromBase64/toBase64/fromHex/toHex`；
-   - 安全反射解锁 iOS 16.4 WebKit 隐藏现代特性开关（`RequestIdleCallback`、`OffscreenCanvas`、`FetchPriority`、`CSSSubgrid`、`CSSNesting` 等）；
-   - 默认伪装 `Safari 18.4` UA，支持一键切换「桌面端 Mac」或按域名回退原生 `iOS 16.4`。
-
-3. **GitHub 双向书签云同步 + 本机 Safari 书签迁入**
-   - **GitHub Gist 模式**：填入 PAT Token（存系统钥匙串）自动创建私有 Secret Gist，同时同步 `jetbrowser-bookmarks.json` 与标准 `bookmarks.html`；
-   - **GitHub 仓库文件模式**：支持读写 `.xbel`（兼容电脑 Chrome/Edge 的 **Floccus** 插件）与 `.html`，带时间戳与软删除墓碑防冲突合并及 5 秒防抖自动推送；
-   - 支持巨魔无沙盒**只读拷贝解析 `/var/mobile/Library/Safari/Bookmarks.db`** 一键迁入本机 Safari 存量书签，以及本地 `.html` / `.xbel` / `.json` 导入导出。
-
-4. **单手底部灵动悬浮地址栏与多空间隔离**
-   - 默认单手底部胶囊地址栏：**横滑秒切标签 / 最右端左滑新建**、滚动自动收缩、输入态贴合软键盘顶部含剪贴板直达，支持设置切换回顶部经典模式；
-   - 0 MB 内存原生 UIKit 起始页；
-   - 4 空间抽屉：**默认共享 / 分身 1 & 2（独立持久化 `WKWebsiteDataStore`） / 无痕隐私（关闭即焚）**，支持固定标签、页内查找、历史记录、长按保存图片与 `WKDownload` 原生下载导出。
-
-5. **轻量油猴引擎（`.user.js`）+ Loon 互补页面净化**
-   - 支持 `==UserScript==` 头解析、`GM_addStyle` / `GM_getValue` / `GM_setValue` / `GM_deleteValue` / `GM_registerMenuCommand` / 跨域 `GM_xmlhttpRequest`、点击 `*.user.js` 一键安装、内置编辑器及 3 个预置开关脚本（解除禁止复制、移动端免跳 App 展开全文、强制允许双指缩放）；
-   - 零内存开销 `WKContentRuleList` 折叠被 Loon `REJECT` 后的空白广告占位框 + 拦截非手势恶意 `window.open` 弹窗。
-
-6. **4GB 内存闲置脱水休眠与 0 耗电 Jetsam 守卫**
-   - 闲置 10/20/30/60 分钟自动休眠释放 `WebContent` 内存，保留阅读位置 `yRatio` 唤醒无感恢复；
-   - 无后台静音音频保活，退后台仅短时拉起 `jetbrowserctl --bg-guard` 防白屏重载，待机 0% CPU 零耗电。
+- **Bundle ID**：`com.lili.jetbrowser`
+- **最低系统要求**：iOS 15.0+（`-target arm64-apple-ios15.0` / `-miphoneos-version-min=15.0`）
+- **安装包形态**：`JetBrowser.tipa`（内置 `JetBrowser` 主程序与短时按需 root 提档助手 `jetbrowserctl`）
 
 ---
 
-## 构建与验包
+## 核心特性（六大模块）
 
-推送代码至 `main` 或打 `v*` 标签后，[`.github/workflows/build-jetbrowser.yml`](.github/workflows/build-jetbrowser.yml) 会在 `macos-latest` 自动完成：
-1. 使用 `-miphoneos-version-min=15.0` / `-target arm64-apple-ios15.0` 编译 `jetbrowserctl` 与 `JetBrowser`；
-2. 使用 `ldid` 注入 `src/entitlements-helper.plist` 与 `src/entitlements-app.plist` 签名打包 `JetBrowser.tipa`；
-3. 执行 `python3 scripts/verify-jetbrowser.py --tipa src/JetBrowser.tipa` 全项校验通过后挂载 GitHub Release。
+### 1. 巨魔特权底座与「系统默认浏览器」注册
+- 声明 `com.apple.developer.web-browser` 与完整 `http` / `https` / `jetbrowser` URL Schemes + `NSUserActivityTypeBrowsingWeb`；安装后前往 **「iOS 设置 → JetBrowser → 默认浏览器 App」** 即可设为系统全局默认浏览器，微信 / 短信 / 备忘录点击链接直接拉起 `JetBrowser` 打开。
+- **全局锁定模式（Lockdown Mode）实时豁免联动**：在首个 `WKWebView` 初始化前自动执行进程级豁免（满血启用 JIT、WebAssembly、WebGL 与图标字体），实时检测 `<DataContainer>/System/Preferences/com.apple.WebKit.cpmconfig_ignore`（联动 `LockdownBypass`）并监听 `WKCaptivePortalModeContainerConfigurationChanged` Darwin 通知，同时支持单站点独立开启强制锁定沙盒。
+- **外部浏览器一键兜底接力**：页面菜单内置 **Reynard（Gecko 内核）**、**系统原厂 Safari（通过 `LSApplicationWorkspace` 直拉，不回环默认浏览器）**、Firefox、Chrome、Alook、Edge 一键跳转。
+
+### 2. iOS 16.4 WebKit「软内核升级」引擎（`WebCompatEngine`）
+- 以 **0 额外物理内存** 在 `.atDocumentStart` 注入现代标准兼容层，补齐 ES2023 ~ ES2026 标准库：
+  - `requestIdleCallback` / `cancelIdleCallback`、`scheduler.postTask` / `scheduler.yield`（解决 React 18/19 与 Next.js 报错）
+  - `ReadableStream.prototype[Symbol.asyncIterator]` 与 `values()`（解决现代 AI 流式网页 `for await...of` 报错）
+  - `Promise.withResolvers`、`Promise.try`、`Object.groupBy`、`Map.groupBy`、`URL.parse`、`URL.canParse`、`AbortSignal.any`、`AbortSignal.timeout`
+  - `Set.prototype` 集合运算（`union`、`intersection`、`difference`、`symmetricDifference`、`isSubsetOf`、`isSupersetOf`、`isDisjointFrom`）
+  - `Iterator.from` 及原型链惰性辅助方法（`map`、`filter`、`take`、`drop`、`flatMap`、`reduce`、`toArray`、`forEach`、`some`、`every`、`find`）
+  - `Array.prototype` 不可变方法（`toSorted`、`toReversed`、`toSpliced`、`with`、`findLast`、`findLastIndex`、`at`）
+  - `RegExp.escape`、`Error.isError`、`Uint8Array.fromBase64` / `toBase64` / `fromHex` / `toHex`
+- 安全反射解锁 iOS 16.4 WebKit 隐藏稳定实验特性（`RequestIdleCallback`、`OffscreenCanvas`、`CSSSubgrid`、`FetchPriority` 等）。
+- 默认伪装现代 `Safari 18.4` UA 绕过前端版本拦截，支持单站点一键切换「桌面端 Mac 模式」或回退原生 iOS UA。
+
+### 3. GitHub 双向书签云同步 + 一键导入本机 Safari 书签（`BookmarkSyncEngine`）
+- **多端防冲突增量合并**：多级文件夹树 + 软删除墓碑表（`Tombstone`）+ `updatedAt` 时间戳合并，绝不互相覆盖或复活已删书签。
+- **GitHub Gist 模式（默认最简）**：填入具备 `gist` 权限的 Token，留空 Gist ID 时首次同步自动创建私有 Secret Gist，同步写入 `jetbrowser-bookmarks.json` 与标准 `bookmarks.html`。
+- **GitHub 仓库文件模式（深度对接电脑端 Floccus）**：支持 `owner/repo` + `branch` + `.xbel`（Floccus 默认 XML 树）/ `.html` / `.json` 双向同步电脑 Chrome / Edge / Firefox。
+- **一键迁入系统 Safari 书签**：利用巨魔无沙盒只读拷贝解析 `/var/mobile/Library/Safari/Bookmarks.db`（含 WAL 日志），一键导入本机 Safari / iCloud 存量书签。
+
+### 4. 单手底部灵动胶囊地址栏 + 零内存起始页 + 多空间分身
+- **底部悬浮胶囊地址栏**：左右横滑胶囊秒切相邻标签（最右端左滑快速新建标签），下滑网页自动收缩为迷你胶囊，输入时自动贴合软键盘顶部；支持一键切回顶部经典地址栏。
+- **零内存原生起始页**：未打开网页前不创建 `WKWebView`（`0 MB` WebContent 占用），支持剪贴板链接一键直达。
+- **四空间物理隔离标签抽屉**：`默认空间` / `分身空间 1` / `分身空间 2`（三层 `_WKWebsiteDataStoreConfiguration` 持久化隔离，同站点多账号同时在线）/ `无痕隐私空间`（一键销毁），支持固定常驻标签（Pinned Tabs）、页内查找、长按保存图片到相册与原生文件下载导出。
+
+### 5. 轻量油猴脚本管理器（`.user.js`）+ Loon 互补网页净化
+- 解析 `==UserScript==` 头，支持 `GM_addStyle`、`GM_getValue` / `GM_setValue` / `GM_deleteValue`、`GM_registerMenuCommand` 及原生 `URLSession` 免跨域代理的 `GM_xmlhttpRequest`。
+- 点击任意 `*.user.js` 链接自动拦截一键安装，内置代码编辑器及 3 款可开关实用脚本（解除禁止复制、移动端免跳 App 自动展开全文、强制允许双指缩放）。
+- 与 **Loon** 互补：零域名规则冗余，仅用原生零内存 `WKContentRuleList`（`css-display-none`）折叠广告请求被 `REJECT` 后的空白占位框，并拦截非手势恶意弹窗。
+
+### 6. 4GB 内存闲置标签自动无损脱水与 0% 后台耗电 Jetsam 守护
+- 可设 `10 / 20 / 30 / 60 分钟` 未访问自动销毁后台标签 `WKWebView` 清零内存，完整保留标题、URL 与阅读滚动百分比 `scrollYRatio`，切回无感恢复；收到系统 `didReceiveMemoryWarning` 时按 LRU 自动脱水后台非固定标签自救。
+- **0% 后台耗电**：绝不使用静音音频后台保活；退后台仅异步派发一次短时 `jetbrowserctl --bg-guard` 锁住 Jetsam 保护水位，切去微信再切回不白屏重载。
+
+---
+
+## 编译与验包门禁
+
+项目由 GitHub Actions（[`.github/workflows/build-jetbrowser.yml`](.github/workflows/build-jetbrowser.yml)）自动编译并通过 [`scripts/verify-jetbrowser.py`](scripts/verify-jetbrowser.py) 执行严格门禁校验（`arm64` Mach-O、`MinimumOSVersion == 15.0`、默认浏览器 URL Schemes、`LC_CODE_SIGNATURE` 与 `ldid -e` 权限一致性）。详细架构与发版记录见 [`docs/HANDOVER.md`](docs/HANDOVER.md)。

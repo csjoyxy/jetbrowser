@@ -1,6 +1,10 @@
 import Foundation
 import WebKit
 
+extension Notification.Name {
+    static let jbUserscriptsDidChange = Notification.Name("com.lili.jetbrowser.userscriptsDidChange")
+}
+
 enum UserscriptRunAt: String, Codable, CaseIterable {
     case documentStart = "document-start"
     case documentEnd = "document-end"
@@ -8,100 +12,165 @@ enum UserscriptRunAt: String, Codable, CaseIterable {
 
     var displayName: String {
         switch self {
-        case .documentStart: return "document-start"
-        case .documentEnd: return "document-end"
-        case .documentIdle: return "document-idle"
+        case .documentStart: return "document-start（最早注入）"
+        case .documentEnd: return "document-end（DOM 就绪）"
+        case .documentIdle: return "document-idle（空闲执行）"
         }
     }
-}
-
-struct UserscriptMeta {
-    var name: String
-    var namespace: String
-    var version: String
-    var description: String
-    var matches: [String]
-    var includes: [String]
-    var excludes: [String]
-    var runAt: UserscriptRunAt
-    var grants: [String]
-    var updateURL: String
 }
 
 struct UserscriptItem: Identifiable, Codable, Equatable {
     var id: String
     var name: String
-    var namespace: String
     var version: String
-    var description: String
+    var summary: String
     var matches: [String]
     var includes: [String]
     var excludes: [String]
     var runAt: UserscriptRunAt
-    var grants: [String]
-    var updateURL: String
-    var enabled: Bool
-    var isBuiltIn: Bool
+    var sourceURL: String
     var code: String
-    var updatedAt: Date
+    var isEnabled: Bool
+    var isBuiltIn: Bool
+    var updatedAt: TimeInterval
+
+    init(
+        id: String = UUID().uuidString,
+        name: String,
+        version: String = "1.0.0",
+        summary: String = "",
+        matches: [String] = ["*://*/*"],
+        includes: [String] = [],
+        excludes: [String] = [],
+        runAt: UserscriptRunAt = .documentEnd,
+        sourceURL: String = "",
+        code: String,
+        isEnabled: Bool = true,
+        isBuiltIn: Bool = false,
+        updatedAt: TimeInterval = Date().timeIntervalSince1970
+    ) {
+        self.id = id
+        self.name = name
+        self.version = version
+        self.summary = summary
+        self.matches = matches
+        self.includes = includes
+        self.excludes = excludes
+        self.runAt = runAt
+        self.sourceURL = sourceURL
+        self.code = code
+        self.isEnabled = isEnabled
+        self.isBuiltIn = isBuiltIn
+        self.updatedAt = updatedAt
+    }
 }
 
-struct UserscriptMenuCommand: Equatable {
-    var scriptId: String
-    var commandId: String
-    var title: String
+struct UserscriptMenuCommand: Identifiable, Equatable {
+    let id: String
+    let scriptId: String
+    let caption: String
 }
 
-private struct PersistedUserscriptIndex: Codable {
-    var seededDefaults: Bool = false
-    var scripts: [UserscriptItem] = []
+final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+
+    init(target: WKScriptMessageHandler) {
+        self.target = target
+        super.init()
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
 }
 
-final class UserscriptManager: ObservableObject {
+final class UserscriptManager {
     static let shared = UserscriptManager()
+    static let messageHandlerName = "jbUserscriptBridge"
 
-    @Published private(set) var scripts: [UserscriptItem] = []
-    private var seededDefaults: Bool = false
-    private var kvStores: [String: [String: String]] = [:]
-    private let kvLock = NSLock()
+    private(set) var scripts: [UserscriptItem] = []
+    private var kvStore: [String: [String: String]] = [:]
+    private let bridgeSecretToken: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    private let xhrSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 30
+        return URLSession(configuration: cfg)
+    }()
+
+    // Active menu commands registered per WKWebView ObjectIdentifier
+    private var menuCommandsByWebView: [ObjectIdentifier: [UserscriptMenuCommand]] = [:]
 
     private init() {
-        loadFromDisk()
+        loadKV()
+        loadScripts()
     }
 
-    static var scriptsDir: String {
-        let dir = (BrowserConfig.effectiveDir() as NSString).appendingPathComponent("userscripts")
-        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: nil)
-        return dir
+    private func loadKV() {
+        let path = JBStoragePaths.userscriptKVPath
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+           let decoded = try? JSONDecoder().decode([String: [String: String]].self, from: data) {
+            kvStore = decoded
+        }
     }
 
-    static var indexPath: String {
-        (scriptsDir as NSString).appendingPathComponent("index.json")
+    private func saveKV() {
+        guard let data = try? JSONEncoder().encode(kvStore) else { return }
+        try? data.write(to: URL(fileURLWithPath: JBStoragePaths.userscriptKVPath), options: .atomic)
     }
 
-    static var kvDir: String {
-        let dir = (scriptsDir as NSString).appendingPathComponent("kv")
-        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: nil)
-        return dir
+    private func loadScripts() {
+        let path = JBStoragePaths.userscriptsPath
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+           let decoded = try? JSONDecoder().decode([UserscriptItem].self, from: data) {
+            scripts = decoded
+            ensureBuiltInScriptsPresent()
+            return
+        }
+        scripts = UserscriptManager.makeBuiltInScripts()
+        saveScripts(notify: false)
     }
 
-    // MARK: - Metadata Parser & Pattern Matching
+    private func ensureBuiltInScriptsPresent() {
+        let builtIns = UserscriptManager.makeBuiltInScripts()
+        var mutated = false
+        for bi in builtIns where !scripts.contains(where: { $0.id == bi.id }) {
+            scripts.insert(bi, at: 0)
+            mutated = true
+        }
+        if mutated {
+            saveScripts(notify: false)
+        }
+    }
 
-    static func parseMetadata(from code: String, fallbackName: String = "未命名脚本") -> UserscriptMeta {
-        var name = fallbackName
-        var ns = "jetbrowser.local"
-        var version = "1.0"
-        var desc = ""
+    private func saveScripts(notify: Bool = true) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(scripts) {
+            try? data.write(to: URL(fileURLWithPath: JBStoragePaths.userscriptsPath), options: .atomic)
+        }
+        if notify {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .jbUserscriptsDidChange, object: nil)
+            }
+        }
+    }
+
+    // MARK: - Metadata Parser (==UserScript==)
+
+    static func parseMetadata(from source: String, sourceURL: String = "") -> UserscriptItem {
+        var name = "未命名脚本"
+        var version = "1.0.0"
+        var summary = ""
         var matches: [String] = []
         var includes: [String] = []
         var excludes: [String] = []
         var runAt: UserscriptRunAt = .documentEnd
-        var grants: [String] = []
-        var updateURL = ""
+        var updateURL = sourceURL
 
         var inHeader = false
-        for rawLine in code.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        for rawLine in source.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
             if line.contains("==UserScript==") {
                 inHeader = true
                 continue
@@ -109,634 +178,747 @@ final class UserscriptManager: ObservableObject {
             if line.contains("==/UserScript==") {
                 break
             }
-            guard inHeader else { continue }
-            guard let atRange = line.range(of: "@") else { continue }
-            let tail = String(line[atRange.upperBound...]).trimmingCharacters(in: .whitespaces)
-            let parts = tail.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
+            guard inHeader, line.hasPrefix("//") else { continue }
+            let body = line.dropFirst(2).trimmingCharacters(in: .whitespaces)
+            guard body.hasPrefix("@") else { continue }
+            let parts = body.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
             guard let keySub = parts.first else { continue }
-            let key = keySub.lowercased()
+            let key = String(keySub).lowercased()
             let val = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespaces) : ""
+            if val.isEmpty { continue }
+
             switch key {
-            case "name": if !val.isEmpty { name = val }
-            case "namespace": if !val.isEmpty { ns = val }
-            case "version": if !val.isEmpty { version = val }
-            case "description": desc = val
-            case "match": if !val.isEmpty { matches.append(val) }
-            case "include": if !val.isEmpty { includes.append(val) }
-            case "exclude": if !val.isEmpty { excludes.append(val) }
-            case "run-at":
-                if val == "document-start" { runAt = .documentStart }
-                else if val == "document-idle" { runAt = .documentIdle }
-                else { runAt = .documentEnd }
-            case "grant": if !val.isEmpty { grants.append(val) }
-            case "updateurl", "downloadurl":
-                if updateURL.isEmpty && !val.isEmpty { updateURL = val }
-            default: break
+            case "@name", "@name:zh-cn", "@name:zh":
+                if key.contains(":zh") || name == "未命名脚本" {
+                    name = val
+                }
+            case "@version":
+                version = val
+            case "@description", "@description:zh-cn", "@description:zh":
+                if key.contains(":zh") || summary.isEmpty {
+                    summary = val
+                }
+            case "@match":
+                matches.append(val)
+            case "@include":
+                includes.append(val)
+            case "@exclude", "@exclude-match":
+                excludes.append(val)
+            case "@run-at":
+                if let parsed = UserscriptRunAt(rawValue: val.lowercased()) {
+                    runAt = parsed
+                }
+            case "@downloadurl", "@updateurl":
+                if updateURL.isEmpty { updateURL = val }
+            default:
+                break
             }
         }
 
-        return UserscriptMeta(
+        if matches.isEmpty && includes.isEmpty {
+            matches = ["*://*/*"]
+        }
+
+        return UserscriptItem(
             name: name,
-            namespace: ns,
             version: version,
-            description: desc,
+            summary: summary,
             matches: matches,
             includes: includes,
             excludes: excludes,
             runAt: runAt,
-            grants: grants,
-            updateURL: updateURL
+            sourceURL: updateURL,
+            code: source,
+            isEnabled: true,
+            isBuiltIn: false
         )
     }
 
-    static func matchesURL(_ urlString: String, script: UserscriptItem) -> Bool {
-        guard script.enabled, !urlString.isEmpty else { return false }
-        for ex in script.excludes {
-            if patternMatches(ex, urlString: urlString) { return false }
-        }
-        let positives = script.matches + script.includes
-        if positives.isEmpty { return true }
-        return positives.contains { patternMatches($0, urlString: urlString) }
-    }
+    // MARK: - URL Pattern Matching (@match / @include / @exclude)
 
-    static func patternMatches(_ pattern: String, urlString: String) -> Bool {
-        let p = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
-        if p.isEmpty { return false }
-        if p == "*" || p == "<all_urls>" || p == "*://*/*" { return true }
-
-        if p.hasPrefix("/") && p.hasSuffix("/") && p.count >= 2 {
-            let inner = String(p.dropFirst().dropLast())
-            if let re = try? NSRegularExpression(pattern: inner, options: []) {
-                let ns = urlString as NSString
-                return re.firstMatch(in: urlString, range: NSRange(location: 0, length: ns.length)) != nil
-            }
-        }
-
-        // Convert Chrome @match / @include wildcard expression into regex
-        var regexPattern = "^"
-        var i = p.startIndex
-        if p.hasPrefix("*://") {
-            regexPattern += "https?://"
-            i = p.index(p.startIndex, offsetBy: 4)
-        }
-        let remainder = String(p[i...])
-        if remainder.hasPrefix("*.") {
-            // Match optional subdomain in host part e.g. *.example.com
-            regexPattern += "(?:[^/]+\\.)?"
-            let afterSub = remainder.dropFirst(2)
-            regexPattern += globToRegex(String(afterSub))
-        } else {
-            regexPattern += globToRegex(remainder)
-        }
-        regexPattern += "$"
-
-        guard let re = try? NSRegularExpression(pattern: regexPattern, options: [.caseInsensitive]) else {
+    static func matchesURL(_ url: URL, item: UserscriptItem) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), (scheme == "http" || scheme == "https") else {
             return false
         }
-        let ns = urlString as NSString
-        return re.firstMatch(in: urlString, range: NSRange(location: 0, length: ns.length)) != nil
-    }
-
-    private static func globToRegex(_ str: String) -> String {
-        var out = ""
-        for ch in str {
-            switch ch {
-            case "*": out += ".*"
-            case "?": out += "."
-            case ".", "+", "(", ")", "[", "]", "{", "}", "^", "$", "|", "\\":
-                out += "\\" + String(ch)
-            default:
-                out += String(ch)
+        let full = url.absoluteString
+        for ex in item.excludes {
+            if patternMatches(pattern: ex, url: url, fullURL: full, isMatchSyntax: false) {
+                return false
             }
         }
-        return out
-    }
-
-    // MARK: - Persistence & CRUD
-
-    private func loadFromDisk() {
-        let path = UserscriptManager.indexPath
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-           let idx = try? JSONDecoder().decode(PersistedUserscriptIndex.self, from: data) {
-            self.seededDefaults = idx.seededDefaults
-            self.scripts = idx.scripts
+        for m in item.matches {
+            if patternMatches(pattern: m, url: url, fullURL: full, isMatchSyntax: true) {
+                return true
+            }
         }
-        if !seededDefaults {
-            seedBuiltInScripts()
-            seededDefaults = true
-            saveToDisk()
+        for inc in item.includes {
+            if patternMatches(pattern: inc, url: url, fullURL: full, isMatchSyntax: false) {
+                return true
+            }
         }
+        return false
     }
 
-    private func saveToDisk() {
-        let idx = PersistedUserscriptIndex(seededDefaults: seededDefaults, scripts: scripts)
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted]
-        guard let data = try? enc.encode(idx) else { return }
-        try? data.write(to: URL(fileURLWithPath: UserscriptManager.indexPath), options: [.atomic])
-    }
-
-    private func seedBuiltInScripts() {
-        let unlockCopy = #"""
-// ==UserScript==
-// @name         解除网页禁止复制与选中
-// @namespace    jetbrowser.builtin
-// @version      1.0.0
-// @description  解除禁止文本选中、复制与右键菜单拦截
-// @match        *://*/*
-// @run-at       document-end
-// @grant        GM_addStyle
-// ==/UserScript==
-GM_addStyle('* { -webkit-user-select: text !important; user-select: text !important; -webkit-touch-callout: default !important; }');
-['copy','cut','selectstart','contextmenu'].forEach(function(ev){
-  document.addEventListener(ev, function(e){ e.stopPropagation(); }, true);
-});
-"""#
-
-        let expandMobile = #"""
-// ==UserScript==
-// @name         移动端免跳 App 展开全文
-// @namespace    jetbrowser.builtin
-// @version      1.0.0
-// @description  自动展开常见移动端新闻/博客/问答折叠正文并移除遮罩
-// @match        *://*/*
-// @run-at       document-idle
-// @grant        GM_addStyle
-// ==/UserScript==
-GM_addStyle('.OpenInAppButton,.open-in-app,.openApp,.callapp-btn,.app-open-bar,.download-app-banner,.read-more-mask{display:none!important;}');
-try {
-  var selectors = ['.RichContent-inner','.article-content','.post-content','#article_content','.markdown-body'];
-  selectors.forEach(function(sel){
-    document.querySelectorAll(sel).forEach(function(el){
-      el.style.maxHeight = 'none';
-      el.style.height = 'auto';
-      el.style.overflow = 'visible';
-    });
-  });
-} catch(_) {}
-"""#
-
-        let forceZoom = #"""
-// ==UserScript==
-// @name         强制允许双指缩放
-// @namespace    jetbrowser.builtin
-// @version      1.0.0
-// @description  移除禁用页面双指缩放的 viewport 限制
-// @match        *://*/*
-// @run-at       document-end
-// @grant        none
-// ==/UserScript==
-(function(){
-  function unlock(){
-    var metas = document.querySelectorAll('meta[name="viewport"]');
-    if(!metas.length){ return; }
-    metas.forEach(function(m){
-      var c = m.getAttribute('content') || '';
-      var next = c.replace(/user-scalable\s*=\s*(no|0)/ig,'user-scalable=yes')
-                  .replace(/maximum-scale\s*=\s*[\d.]+/ig,'maximum-scale=5.0');
-      if(next !== c){ m.setAttribute('content', next); }
-    });
-  }
-  unlock();
-  if(document.head){
-    new MutationObserver(unlock).observe(document.head,{childList:true,subtree:true,attributes:true});
-  }
-})();
-"""#
-
-        let now = Date()
-        for code in [unlockCopy, expandMobile, forceZoom] {
-            let meta = UserscriptManager.parseMetadata(from: code)
-            scripts.append(UserscriptItem(
-                id: UUID().uuidString,
-                name: meta.name,
-                namespace: meta.namespace,
-                version: meta.version,
-                description: meta.description,
-                matches: meta.matches,
-                includes: meta.includes,
-                excludes: meta.excludes,
-                runAt: meta.runAt,
-                grants: meta.grants,
-                updateURL: meta.updateURL,
-                enabled: true,
-                isBuiltIn: true,
-                code: code,
-                updatedAt: now
-            ))
+    private static func patternMatches(pattern: String, url: URL, fullURL: String, isMatchSyntax: Bool) -> Bool {
+        let pat = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        if pat.isEmpty { return false }
+        if pat == "*://*/*" || pat == "<all_urls>" || pat == "*" || pat == "http*://*" {
+            return true
         }
-    }
-
-    @discardableResult
-    func upsertScript(code: String, existingId: String? = nil, sourceURL: String? = nil) -> UserscriptItem {
-        let meta = UserscriptManager.parseMetadata(from: code)
-        let now = Date()
-        let finalUpdateURL = meta.updateURL.isEmpty ? (sourceURL ?? "") : meta.updateURL
-
-        if let eid = existingId, let idx = scripts.firstIndex(where: { $0.id == eid }) {
-            scripts[idx].name = meta.name
-            scripts[idx].namespace = meta.namespace
-            scripts[idx].version = meta.version
-            scripts[idx].description = meta.description
-            scripts[idx].matches = meta.matches
-            scripts[idx].includes = meta.includes
-            scripts[idx].excludes = meta.excludes
-            scripts[idx].runAt = meta.runAt
-            scripts[idx].grants = meta.grants
-            scripts[idx].updateURL = finalUpdateURL
-            scripts[idx].code = code
-            scripts[idx].updatedAt = now
-            saveToDisk()
-            return scripts[idx]
+        // Regex include: /.../
+        if !isMatchSyntax && pat.count > 2 && pat.hasPrefix("/") && pat.hasSuffix("/") {
+            let body = String(pat.dropFirst().dropLast())
+            if let rx = try? NSRegularExpression(pattern: body, options: [.caseInsensitive]) {
+                let ns = fullURL as NSString
+                return rx.firstMatch(in: fullURL, options: [], range: NSRange(location: 0, length: ns.length)) != nil
+            }
+            return false
         }
 
-        if let idx = scripts.firstIndex(where: { $0.name == meta.name && $0.namespace == meta.namespace }) {
-            scripts[idx].version = meta.version
-            scripts[idx].description = meta.description
-            scripts[idx].matches = meta.matches
-            scripts[idx].includes = meta.includes
-            scripts[idx].excludes = meta.excludes
-            scripts[idx].runAt = meta.runAt
-            scripts[idx].grants = meta.grants
-            if !finalUpdateURL.isEmpty { scripts[idx].updateURL = finalUpdateURL }
-            scripts[idx].code = code
-            scripts[idx].enabled = true
-            scripts[idx].updatedAt = now
-            saveToDisk()
-            return scripts[idx]
+        if isMatchSyntax, let sepRange = pat.range(of: "://") {
+            let schemePat = String(pat[..<sepRange.lowerBound]).lowercased()
+            let curScheme = url.scheme?.lowercased() ?? ""
+            if schemePat != "*" && schemePat != "http*" && schemePat != curScheme {
+                return false
+            }
+            let rest = String(pat[sepRange.upperBound...])
+            let slashIdx = rest.firstIndex(of: "/") ?? rest.endIndex
+            let hostPat = String(rest[..<slashIdx]).lowercased()
+            let pathPat = slashIdx < rest.endIndex ? String(rest[slashIdx...]) : "/*"
+            let curHost = url.host?.lowercased() ?? ""
+
+            if hostPat != "*" {
+                if hostPat.hasPrefix("*.") {
+                    let baseDomain = String(hostPat.dropFirst(2))
+                    if curHost != baseDomain && !curHost.hasSuffix("." + baseDomain) {
+                        return false
+                    }
+                } else if curHost != hostPat {
+                    return false
+                }
+            }
+            var curPathAndQuery = url.path.isEmpty ? "/" : url.path
+            if let q = url.query, !q.isEmpty {
+                curPathAndQuery += "?" + q
+            }
+            return wildcardMatch(glob: pathPat, target: curPathAndQuery)
         }
 
-        let created = UserscriptItem(
-            id: UUID().uuidString,
-            name: meta.name,
-            namespace: meta.namespace,
-            version: meta.version,
-            description: meta.description,
-            matches: meta.matches,
-            includes: meta.includes,
-            excludes: meta.excludes,
-            runAt: meta.runAt,
-            grants: meta.grants,
-            updateURL: finalUpdateURL,
-            enabled: true,
-            isBuiltIn: false,
-            code: code,
-            updatedAt: now
-        )
-        scripts.append(created)
-        saveToDisk()
-        return created
+        return wildcardMatch(glob: pat, target: fullURL)
     }
 
-    func toggleEnabled(id: String) {
-        guard let idx = scripts.firstIndex(where: { $0.id == id }) else { return }
-        scripts[idx].enabled.toggle()
-        saveToDisk()
-    }
-
-    func deleteScript(id: String) {
-        scripts.removeAll { $0.id == id }
-        try? FileManager.default.removeItem(atPath: kvFilePath(for: id))
-        kvLock.lock()
-        kvStores.removeValue(forKey: id)
-        kvLock.unlock()
-        saveToDisk()
-    }
-
-    func installFromURL(_ urlString: String, completion: @escaping (Result<UserscriptItem, Error>) -> Void) {
-        let clean = JBURLHelper.normalize(urlString)
-        guard let url = URL(string: clean) else {
-            completion(.failure(NSError(domain: "JetBrowser.Userscript", code: -1, userInfo: [NSLocalizedDescriptionKey: "脚本地址无效"])))
-            return
+    private static func wildcardMatch(glob: String, target: String) -> Bool {
+        let escaped = NSRegularExpression.escapedPattern(for: glob)
+            .replacingOccurrences(of: "\\*", with: ".*")
+        guard let rx = try? NSRegularExpression(pattern: "^" + escaped + "$", options: [.caseInsensitive]) else {
+            return false
         }
-        var req = URLRequest(url: url, timeoutInterval: 20)
-        req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, err in
+        let ns = target as NSString
+        return rx.firstMatch(in: target, options: [], range: NSRange(location: 0, length: ns.length)) != nil
+    }
+
+    // MARK: - CRUD & Remote .user.js Install
+
+    static func isUserscriptURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), (scheme == "http" || scheme == "https") else {
+            return false
+        }
+        return url.path.lowercased().hasSuffix(".user.js")
+    }
+
+    static func normalizeRawUserscriptURL(_ url: URL) -> URL {
+        // Convert github.com/<owner>/<repo>/blob/<ref>/path.user.js -> raw.githubusercontent.com/<owner>/<repo>/<ref>/path.user.js
+        if url.host?.lowercased() == "github.com" {
+            let comps = url.pathComponents.filter { $0 != "/" }
+            if comps.count >= 5 && comps[2] == "blob" {
+                var rawParts = [comps[0], comps[1]]
+                rawParts.append(contentsOf: comps.dropFirst(3))
+                let rawStr = "https://raw.githubusercontent.com/" + rawParts.joined(separator: "/")
+                if let r = URL(string: rawStr) { return r }
+            }
+        }
+        return url
+    }
+
+    func fetchRemoteUserscript(from rawURL: URL, completion: @escaping (Result<UserscriptItem, Error>) -> Void) {
+        let targetURL = UserscriptManager.normalizeRawUserscriptURL(rawURL)
+        var req = URLRequest(url: targetURL)
+        req.setValue("JetBrowser/\(JBBridgeVersion())", forHTTPHeaderField: "User-Agent")
+        xhrSession.dataTask(with: req) { data, resp, err in
             if let err = err {
                 DispatchQueue.main.async { completion(.failure(err)) }
                 return
             }
-            guard let data = data, let code = String(data: data, encoding: .utf8), !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                DispatchQueue.main.async {
-                    completion(.failure(NSError(domain: "JetBrowser.Userscript", code: -2, userInfo: [NSLocalizedDescriptionKey: "脚本内容为空或编码不支持"])))
-                }
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200...299).contains(code),
+                  let data = data,
+                  let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                let e = NSError(domain: "JetBrowser.Userscript", code: code, userInfo: [NSLocalizedDescriptionKey: "下载油猴脚本失败 (HTTP \(code))"])
+                DispatchQueue.main.async { completion(.failure(e)) }
                 return
             }
+            let parsed = UserscriptManager.parseMetadata(from: text, sourceURL: targetURL.absoluteString)
             DispatchQueue.main.async {
-                guard let self = self else { return }
-                let item = self.upsertScript(code: code, sourceURL: clean)
-                JBLog("USERSCRIPT", "Installed/updated script name=\(item.name) v\(item.version)")
-                completion(.success(item))
+                completion(.success(parsed))
             }
         }.resume()
     }
 
-    // MARK: - GM Storage
+    func upsertScript(fromCode code: String, existingId: String? = nil, sourceURL: String = "") -> UserscriptItem {
+        var parsed = UserscriptManager.parseMetadata(from: code, sourceURL: sourceURL)
+        let now = Date().timeIntervalSince1970
+        parsed.updatedAt = now
 
-    private func kvFilePath(for scriptId: String) -> String {
-        let safe = scriptId.replacingOccurrences(of: "/", with: "_")
-        return (UserscriptManager.kvDir as NSString).appendingPathComponent("\(safe).json")
-    }
-
-    func loadKV(for scriptId: String) -> [String: String] {
-        kvLock.lock()
-        defer { kvLock.unlock() }
-        if let cached = kvStores[scriptId] { return cached }
-        let path = kvFilePath(for: scriptId)
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-           let dict = try? JSONDecoder().decode([String: String].self, from: data) {
-            kvStores[scriptId] = dict
-            return dict
+        if let existingId = existingId,
+           let idx = scripts.firstIndex(where: { $0.id == existingId }) {
+            parsed.id = existingId
+            parsed.isEnabled = scripts[idx].isEnabled
+            parsed.isBuiltIn = scripts[idx].isBuiltIn
+            if parsed.sourceURL.isEmpty { parsed.sourceURL = scripts[idx].sourceURL }
+            scripts[idx] = parsed
+        } else if let sameIdx = scripts.firstIndex(where: { !$0.isBuiltIn && $0.name == parsed.name }) {
+            parsed.id = scripts[sameIdx].id
+            scripts[sameIdx] = parsed
+        } else {
+            scripts.append(parsed)
         }
-        return [:]
+        saveScripts()
+        JBLog("USERSCRIPT", "Saved script '\(parsed.name)' v\(parsed.version)")
+        return parsed
     }
 
-    func setKV(scriptId: String, key: String, encodedValue: String) {
-        kvLock.lock()
-        var dict = kvStores[scriptId] ?? (try? JSONDecoder().decode([String: String].self, from: Data(contentsOf: URL(fileURLWithPath: kvFilePath(for: scriptId))))) ?? [:]
-        dict[key] = encodedValue
-        kvStores[scriptId] = dict
-        kvLock.unlock()
-        if let data = try? JSONEncoder().encode(dict) {
-            try? data.write(to: URL(fileURLWithPath: kvFilePath(for: scriptId)), options: [.atomic])
-        }
+    func setScriptEnabled(id: String, enabled: Bool) {
+        guard let idx = scripts.firstIndex(where: { $0.id == id }) else { return }
+        scripts[idx].isEnabled = enabled
+        scripts[idx].updatedAt = Date().timeIntervalSince1970
+        saveScripts()
     }
 
-    func deleteKV(scriptId: String, key: String) {
-        kvLock.lock()
-        var dict = kvStores[scriptId] ?? [:]
-        dict.removeValue(forKey: key)
-        kvStores[scriptId] = dict
-        kvLock.unlock()
-        if let data = try? JSONEncoder().encode(dict) {
-            try? data.write(to: URL(fileURLWithPath: kvFilePath(for: scriptId)), options: [.atomic])
-        }
+    func deleteScript(id: String) {
+        guard let idx = scripts.firstIndex(where: { $0.id == id && !$0.isBuiltIn }) else { return }
+        let removed = scripts.remove(at: idx)
+        kvStore.removeValue(forKey: removed.id)
+        saveKV()
+        saveScripts()
     }
 
-    // MARK: - Runtime Injection & Native XHR Bridge
+    // MARK: - WKUserScript Generation & GM_* Runtime Injection
 
-    static func gmBootstrapJS() -> String {
-        return #"""
-        (function(){
-        'use strict';
-        if(window.__jbGMBootstrapped)return;
-        window.__jbGMBootstrapped=true;
-        var postGM=function(payload){
-          try{
-            if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.jbGM){
-              window.webkit.messageHandlers.jbGM.postMessage(payload);
-            }
-          }catch(_){}
-        };
-        var xhrCallbacks={};
-        var menuCallbacks={};
-        var xhrSeq=1;
-        window.__jbGMInvokeMenu=function(cmdId){
-          var fn=menuCallbacks[cmdId];
-          if(typeof fn==='function'){try{fn();}catch(_){}}
-        };
-        window.__jbGMResolveXHR=function(reqId,kind,res){
-          var cb=xhrCallbacks[reqId];
-          if(!cb)return;
-          delete xhrCallbacks[reqId];
-          var fn=cb[kind];
-          if(typeof fn==='function'){try{fn(res);}catch(_){}}
-        };
-        window.__jbCreateGMContext=function(scriptId,scriptName,scriptVer,initialStore){
-          var store=Object.assign({},initialStore||{});
-          var GM_addStyle=function(css){
-            var s=document.createElement('style');
-            s.textContent=String(css||'');
-            (document.head||document.documentElement).appendChild(s);
-            return s;
-          };
-          var GM_getValue=function(key,defVal){
-            var k=String(key);
-            if(Object.prototype.hasOwnProperty.call(store,k)){
-              try{return JSON.parse(store[k]);}catch(_){return store[k];}
-            }
-            return defVal;
-          };
-          var GM_setValue=function(key,val){
-            var k=String(key);
-            var encoded=JSON.stringify(val===undefined?null:val);
-            store[k]=encoded;
-            postGM({op:'setValue',scriptId:scriptId,key:k,val:encoded});
-          };
-          var GM_deleteValue=function(key){
-            var k=String(key);
-            delete store[k];
-            postGM({op:'deleteValue',scriptId:scriptId,key:k});
-          };
-          var GM_listValues=function(){
-            return Object.keys(store);
-          };
-          var GM_registerMenuCommand=function(caption,fn){
-            var cmdId=scriptId+':'+Date.now()+':'+Math.random().toString(36).slice(2,7);
-            menuCallbacks[cmdId]=fn;
-            postGM({op:'registerMenu',scriptId:scriptId,cmdId:cmdId,title:String(caption||scriptName)});
-            return cmdId;
-          };
-          var GM_xmlhttpRequest=function(details){
-            var d=details||{};
-            var reqId='xhr_'+(xhrSeq++);
-            xhrCallbacks[reqId]={onload:d.onload,onerror:d.onerror,ontimeout:d.ontimeout};
-            postGM({
-              op:'xhr',
-              reqId:reqId,
-              url:String(d.url||''),
-              method:String(d.method||'GET').toUpperCase(),
-              headers:d.headers||{},
-              data:(d.data!==undefined&&d.data!==null)?String(d.data):'',
-              timeout:Number(d.timeout||20000)
-            });
-            return{abort:function(){delete xhrCallbacks[reqId];}};
-          };
-          var GM_info={script:{name:scriptName,version:scriptVer},scriptHandler:'JetBrowser',version:'0.1.0'};
-          var GM={
-            info:GM_info,
-            addStyle:function(c){return Promise.resolve(GM_addStyle(c));},
-            getValue:function(k,d){return Promise.resolve(GM_getValue(k,d));},
-            setValue:function(k,v){GM_setValue(k,v);return Promise.resolve();},
-            deleteValue:function(k){GM_deleteValue(k);return Promise.resolve();},
-            listValues:function(){return Promise.resolve(GM_listValues());},
-            xmlHttpRequest:GM_xmlhttpRequest
-          };
-          return{
-            GM_addStyle:GM_addStyle,
-            GM_getValue:GM_getValue,
-            GM_setValue:GM_setValue,
-            GM_deleteValue:GM_deleteValue,
-            GM_listValues:GM_listValues,
-            GM_registerMenuCommand:GM_registerMenuCommand,
-            GM_xmlhttpRequest:GM_xmlhttpRequest,
-            GM_info:GM_info,
-            GM:GM
-          };
-        };
-        window.__jbURLMatchesScript=function(url,matches,includes,excludes){
-          var matchOne=function(p){
-            p=String(p||'').trim();
-            if(!p)return false;
-            if(p==='*'||p==='<all_urls>'||p==='*://*/*')return true;
-            if(p.charAt(0)==='/'&&p.charAt(p.length-1)==='/'&&p.length>=2){
-              try{return new RegExp(p.slice(1,-1)).test(url);}catch(_){return false;}
-            }
-            var rx='^';
-            var rest=p;
-            if(p.indexOf('*://')===0){rx+='https?://';rest=p.slice(4);}
-            if(rest.indexOf('*.')===0){rx+='(?:[^/]+\\.)?';rest=rest.slice(2);}
-            rx+=rest.replace(/[.+()[\]{}^$|\\]/g,'\\$&').replace(/\*/g,'.*').replace(/\?/g,'.')+'$';
-            try{return new RegExp(rx,'i').test(url);}catch(_){return false;}
-          };
-          var i;
-          for(i=0;i<(excludes||[]).length;i++){if(matchOne(excludes[i]))return false;}
-          var pos=(matches||[]).concat(includes||[]);
-          if(!pos.length)return true;
-          for(i=0;i<pos.length;i++){if(matchOne(pos[i]))return true;}
-          return false;
-        };
-        })();
-        """#
-    }
+    func buildUserScripts(globalEnabled: Bool) -> [WKUserScript] {
+        guard globalEnabled else { return [] }
+        let active = scripts.filter { $0.isEnabled }
+        guard !active.isEmpty else { return [] }
 
-    func buildDocumentUserScripts() -> [WKUserScript] {
-        var out: [WKUserScript] = [
+        var result: [WKUserScript] = [
             WKUserScript(
-                source: UserscriptManager.gmBootstrapJS(),
+                source: gmRuntimeBootstrapJS(),
                 injectionTime: .atDocumentStart,
-                forMainFrameOnly: false,
+                forMainFrameOnly: true,
                 in: .page
             )
         ]
 
-        for s in scripts where s.enabled && (s.runAt == .documentStart || s.runAt == .documentEnd) {
-            let store = loadKV(for: s.id)
-            let storeData = (try? JSONEncoder().encode(store)) ?? Data("{}".utf8)
-            let storeJSON = String(data: storeData, encoding: .utf8) ?? "{}"
-            let matchesJSON = String(data: (try? JSONEncoder().encode(s.matches)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
-            let includesJSON = String(data: (try? JSONEncoder().encode(s.includes)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
-            let excludesJSON = String(data: (try? JSONEncoder().encode(s.excludes)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
-
-            let idLit = jsStringLiteral(s.id)
-            let nameLit = jsStringLiteral(s.name)
-            let verLit = jsStringLiteral(s.version)
-            let wrapped = """
-            (function(){
-            'use strict';
-            if(typeof window.__jbURLMatchesScript!=='function'||typeof window.__jbCreateGMContext!=='function')return;
-            if(!window.__jbURLMatchesScript(location.href,\(matchesJSON),\(includesJSON),\(excludesJSON)))return;
-            var __ctx=window.__jbCreateGMContext(\(idLit),\(nameLit),\(verLit),\(storeJSON));
-            var GM_addStyle=__ctx.GM_addStyle,GM_getValue=__ctx.GM_getValue,GM_setValue=__ctx.GM_setValue,GM_deleteValue=__ctx.GM_deleteValue,GM_listValues=__ctx.GM_listValues,GM_registerMenuCommand=__ctx.GM_registerMenuCommand,GM_xmlhttpRequest=__ctx.GM_xmlhttpRequest,GM_info=__ctx.GM_info,GM=__ctx.GM,unsafeWindow=window;
-            try{
-            \(s.code)
-            }catch(err){try{console.error('[JetBrowser Userscript:'+ \(nameLit) +']',err);}catch(_){}}
-            })();
-            """
-            out.append(WKUserScript(
+        for item in active {
+            let wrapped = wrapUserscript(item)
+            let wkTime: WKUserScriptInjectionTime = (item.runAt == .documentStart) ? .atDocumentStart : .atDocumentEnd
+            result.append(WKUserScript(
                 source: wrapped,
-                injectionTime: s.runAt == .documentStart ? .atDocumentStart : .atDocumentEnd,
+                injectionTime: wkTime,
                 forMainFrameOnly: true,
                 in: .page
             ))
         }
-        return out
+        return result
     }
 
-    func buildInjectionScript(for urlString: String, runAt: UserscriptRunAt) -> String? {
-        let matched = scripts.filter { $0.runAt == runAt && UserscriptManager.matchesURL(urlString, script: $0) }
-        guard !matched.isEmpty else { return nil }
+    private func gmRuntimeBootstrapJS() -> String {
+        return #"""
+(function() {
+  'use strict';
+  if (window.__jbGMRuntimeReady) return;
+  Object.defineProperty(window, '__jbGMRuntimeReady', { value: true, configurable: false, enumerable: false, writable: false });
+  var pendingXHR = Object.create(null);
+  var menuCallbacks = Object.create(null);
 
-        var blocks: [String] = []
-        for s in matched {
-            let store = loadKV(for: s.id)
-            let storeData = (try? JSONEncoder().encode(store)) ?? Data("{}".utf8)
-            let storeJSON = String(data: storeData, encoding: .utf8) ?? "{}"
-            let idLit = jsStringLiteral(s.id)
-            let nameLit = jsStringLiteral(s.name)
-            let verLit = jsStringLiteral(s.version)
-            let wrapped = """
-            (function(){
-            'use strict';
-            if(typeof window.__jbCreateGMContext!=='function')return;
-            var __ctx=window.__jbCreateGMContext(\(idLit),\(nameLit),\(verLit),\(storeJSON));
-            var GM_addStyle=__ctx.GM_addStyle,GM_getValue=__ctx.GM_getValue,GM_setValue=__ctx.GM_setValue,GM_deleteValue=__ctx.GM_deleteValue,GM_listValues=__ctx.GM_listValues,GM_registerMenuCommand=__ctx.GM_registerMenuCommand,GM_xmlhttpRequest=__ctx.GM_xmlhttpRequest,GM_info=__ctx.GM_info,GM=__ctx.GM,unsafeWindow=window;
-            try{
-            \(s.code)
-            }catch(err){try{console.error('[JetBrowser Userscript:'+ \(nameLit) +']',err);}catch(_){}}
-            })();
-            """
-            blocks.append(wrapped)
-        }
-        return blocks.joined(separator: "\n")
-    }
-
-    func performGMXHR(body: [String: Any], webView: WKWebView) {
-        guard let reqId = body["reqId"] as? String,
-              let urlStr = body["url"] as? String,
-              let url = URL(string: urlStr) else { return }
-        let method = (body["method"] as? String) ?? "GET"
-        let timeoutMs = (body["timeout"] as? NSNumber)?.doubleValue ?? 20000.0
-        let rawHeaders = body["headers"] as? [String: Any] ?? [:]
-        let postDataStr = (body["data"] as? String) ?? ""
-
-        var req = URLRequest(url: url, timeoutInterval: max(3.0, timeoutMs / 1000.0))
-        req.httpMethod = method
-        for (k, v) in rawHeaders {
-            if let sv = v as? String {
-                req.setValue(sv, forHTTPHeaderField: k)
-            }
-        }
-        if !postDataStr.isEmpty && method != "GET" && method != "HEAD" {
-            req.httpBody = postDataStr.data(using: .utf8)
-        }
-
-        URLSession.shared.dataTask(with: req) { [weak self, weak webView] data, resp, err in
-            guard let self = self, let webView = webView else { return }
-            let kind: String
-            var payloadObj: [String: Any] = [:]
-            if let err = err {
-                let nsErr = err as NSError
-                kind = (nsErr.code == NSURLErrorTimedOut) ? "ontimeout" : "onerror"
-                payloadObj = ["status": 0, "statusText": err.localizedDescription, "responseText": ""]
-            } else {
-                let http = resp as? HTTPURLResponse
-                let text = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                var hdrLines: [String] = []
-                if let fields = http?.allHeaderFields {
-                    for (k, v) in fields {
-                        hdrLines.append("\(k): \(v)")
-                    }
-                }
-                kind = "onload"
-                payloadObj = [
-                    "status": http?.statusCode ?? 200,
-                    "statusText": HTTPURLResponse.localizedString(forStatusCode: http?.statusCode ?? 200),
-                    "responseText": text,
-                    "responseHeaders": hdrLines.joined(separator: "\r\n"),
-                    "finalUrl": http?.url?.absoluteString ?? urlStr
-                ]
-            }
-            let jsonText: String
-            if let jd = try? JSONSerialization.data(withJSONObject: payloadObj),
-               let s = String(data: jd, encoding: .utf8) {
-                jsonText = s
-            } else {
-                jsonText = "{}"
-            }
-            let js = "if(window.__jbGMResolveXHR)window.__jbGMResolveXHR(\(self.jsStringLiteral(reqId)),\(self.jsStringLiteral(kind)),\(jsonText));"
-            DispatchQueue.main.async {
-                webView.evaluateJavaScript(js, in: nil, in: .page, completionHandler: nil)
-            }
-        }.resume()
+  Object.defineProperty(window, '__jbRegisterGMXHR', {
+    value: function(id, handlers) { pendingXHR[id] = handlers; },
+    configurable: false, enumerable: false, writable: false
+  });
+  Object.defineProperty(window, '__jbDeliverGMXHR', {
+    value: function(id, payload) {
+      var h = pendingXHR[id];
+      if (!h) return;
+      delete pendingXHR[id];
+      if (payload && payload.error) {
+        if (payload.timedOut && typeof h.ontimeout === 'function') h.ontimeout(payload);
+        else if (typeof h.onerror === 'function') h.onerror(payload);
+        if (typeof h.reject === 'function') h.reject(new Error(payload.error));
+      } else {
+        if (typeof h.onload === 'function') h.onload(payload);
+        if (typeof h.resolve === 'function') h.resolve(payload);
+      }
+    },
+    configurable: false, enumerable: false, writable: false
+  });
+  Object.defineProperty(window, '__jbBindMenuCallback', {
+    value: function(cmdId, fn) { menuCallbacks[cmdId] = fn; },
+    configurable: false, enumerable: false, writable: false
+  });
+  Object.defineProperty(window, '__jbInvokeMenuCommand', {
+    value: function(cmdId) {
+      var fn = menuCallbacks[cmdId];
+      if (typeof fn === 'function') fn();
+    },
+    configurable: false, enumerable: false, writable: false
+  });
+})();
+"""#
     }
 
     private func jsStringLiteral(_ str: String) -> String {
-        if let data = try? JSONSerialization.data(withJSONObject: [str]),
-           let arr = String(data: data, encoding: .utf8),
-           arr.count >= 2 {
-            return String(arr.dropFirst().dropLast())
+        if let d = try? JSONEncoder().encode(str), let s = String(data: d, encoding: .utf8) {
+            return s
         }
         return "\"\""
+    }
+
+    private func wrapUserscript(_ item: UserscriptItem) -> String {
+        let kvDict = kvStore[item.id] ?? [:]
+        let kvJSON: String
+        if let data = try? JSONSerialization.data(withJSONObject: kvDict, options: []),
+           let str = String(data: data, encoding: .utf8) {
+            kvJSON = str
+        } else {
+            kvJSON = "{}"
+        }
+
+        let matchesData = (try? JSONEncoder().encode(item.matches)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+        let includesData = (try? JSONEncoder().encode(item.includes)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+        let excludesData = (try? JSONEncoder().encode(item.excludes)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+        let scriptIdLit = jsStringLiteral(item.id)
+        let scriptNameLit = jsStringLiteral(item.name)
+        let scriptVerLit = jsStringLiteral(item.version)
+        let tokenLit = jsStringLiteral(bridgeSecretToken)
+        let isIdle = (item.runAt == .documentIdle) ? "true" : "false"
+
+        return """
+(function(__jbToken, __jbScriptId, __jbInitialKV, __jbMatches, __jbIncludes, __jbExcludes, __jbIdle) {
+  'use strict';
+  var locHref = String(location.href || '');
+  if (!/^https?:/i.test(locHref)) return;
+
+  function globToRegExp(g) {
+    var esc = g.replace(/[.+?^${}()|[\\]\\\\]/g, '\\\\$&').replace(/\\*/g, '.*');
+    return new RegExp('^' + esc + '$', 'i');
+  }
+  function checkPattern(pat, isMatch) {
+    if (!pat) return false;
+    if (pat === '*://*/*' || pat === '<all_urls>' || pat === '*' || pat === 'http*://*') return true;
+    if (!isMatch && pat.length > 2 && pat[0] === '/' && pat[pat.length - 1] === '/') {
+      try { return new RegExp(pat.slice(1, -1), 'i').test(locHref); } catch (_) { return false; }
+    }
+    if (isMatch && pat.indexOf('://') !== -1) {
+      var parts = pat.split('://');
+      var sp = parts[0].toLowerCase();
+      var curS = location.protocol.replace(':', '').toLowerCase();
+      if (sp !== '*' && sp !== 'http*' && sp !== curS) return false;
+      var rest = parts.slice(1).join('://');
+      var sl = rest.indexOf('/');
+      var hp = (sl === -1 ? rest : rest.slice(0, sl)).toLowerCase();
+      var pp = sl === -1 ? '/*' : rest.slice(sl);
+      var curH = location.hostname.toLowerCase();
+      if (hp !== '*') {
+        if (hp.indexOf('*.') === 0) {
+          var base = hp.slice(2);
+          if (curH !== base && curH.slice(-(base.length + 1)) !== '.' + base) return false;
+        } else if (curH !== hp) return false;
+      }
+      var curP = (location.pathname || '/') + (location.search || '');
+      return globToRegExp(pp).test(curP);
+    }
+    return globToRegExp(pat).test(locHref);
+  }
+
+  for (var ei = 0; ei < __jbExcludes.length; ei++) {
+    if (checkPattern(__jbExcludes[ei], false)) return;
+  }
+  var matched = false;
+  for (var mi = 0; mi < __jbMatches.length; mi++) {
+    if (checkPattern(__jbMatches[mi], true)) { matched = true; break; }
+  }
+  if (!matched) {
+    for (var ii = 0; ii < __jbIncludes.length; ii++) {
+      if (checkPattern(__jbIncludes[ii], false)) { matched = true; break; }
+    }
+  }
+  if (!matched) return;
+
+  function postNative(payload) {
+    try {
+      payload.token = __jbToken;
+      payload.scriptId = __jbScriptId;
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.jbUserscriptBridge) {
+        window.webkit.messageHandlers.jbUserscriptBridge.postMessage(payload);
+      }
+    } catch (_) {}
+  }
+
+  var kvCache = Object.assign(Object.create(null), __jbInitialKV || {});
+
+  function GM_addStyle(css) {
+    var el = document.createElement('style');
+    el.textContent = String(css || '');
+    var parent = document.head || document.documentElement;
+    if (parent) parent.appendChild(el);
+    else document.addEventListener('DOMContentLoaded', function() {
+      (document.head || document.documentElement).appendChild(el);
+    }, { once: true });
+    return el;
+  }
+
+  function GM_getValue(key, defaultValue) {
+    var k = String(key);
+    if (!(k in kvCache)) return defaultValue;
+    try { return JSON.parse(kvCache[k]); } catch (_) { return kvCache[k]; }
+  }
+
+  function GM_setValue(key, value) {
+    var k = String(key);
+    var encoded = JSON.stringify(value === undefined ? null : value);
+    kvCache[k] = encoded;
+    postNative({ type: 'kv_set', key: k, value: encoded });
+  }
+
+  function GM_deleteValue(key) {
+    var k = String(key);
+    delete kvCache[k];
+    postNative({ type: 'kv_del', key: k });
+  }
+
+  function GM_listValues() {
+    return Object.keys(kvCache);
+  }
+
+  var menuSeq = 0;
+  function GM_registerMenuCommand(caption, callback) {
+    var cmdId = __jbScriptId + '_cmd_' + (++menuSeq);
+    if (typeof window.__jbBindMenuCallback === 'function') {
+      window.__jbBindMenuCallback(cmdId, callback);
+    }
+    postNative({ type: 'menu_reg', cmdId: cmdId, caption: String(caption || '脚本命令') });
+    return cmdId;
+  }
+
+  function GM_setClipboard(text) {
+    postNative({ type: 'clipboard', text: String(text || '') });
+  }
+
+  function GM_openInTab(url, openInBg) {
+    postNative({ type: 'open_tab', url: String(url || ''), background: !!openInBg });
+  }
+
+  var xhrSeq = 0;
+  function GM_xmlhttpRequest(details) {
+    var d = details || {};
+    var reqId = __jbScriptId + '_xhr_' + Date.now() + '_' + (++xhrSeq);
+    var method = String(d.method || 'GET').toUpperCase();
+    var targetURL = String(d.url || '');
+    var headers = d.headers || {};
+    var body = (d.data !== undefined && d.data !== null) ? String(d.data) : '';
+    var timeoutMs = (typeof d.timeout === 'number' && d.timeout > 0) ? d.timeout : 20000;
+
+    var promiseResolve, promiseReject;
+    var p = new Promise(function(res, rej) { promiseResolve = res; promiseReject = rej; });
+    if (typeof window.__jbRegisterGMXHR === 'function') {
+      window.__jbRegisterGMXHR(reqId, {
+        onload: d.onload,
+        onerror: d.onerror,
+        ontimeout: d.ontimeout,
+        resolve: promiseResolve,
+        reject: promiseReject
+      });
+    }
+    postNative({
+      type: 'xhr',
+      reqId: reqId,
+      method: method,
+      url: targetURL,
+      headers: headers,
+      body: body,
+      timeoutMs: timeoutMs
+    });
+    return { abort: function() {}, promise: p };
+  }
+
+  var GM_info = { script: { name: \(scriptNameLit), version: \(scriptVerLit) }, scriptHandler: 'JetBrowser', version: \(jsStringLiteral(JBBridgeVersion())) };
+  var GM = {
+    info: GM_info,
+    addStyle: GM_addStyle,
+    getValue: function(k, defVal) { return Promise.resolve(GM_getValue(k, defVal)); },
+    setValue: function(k, v) { GM_setValue(k, v); return Promise.resolve(); },
+    deleteValue: function(k) { GM_deleteValue(k); return Promise.resolve(); },
+    listValues: function() { return Promise.resolve(GM_listValues()); },
+    registerMenuCommand: GM_registerMenuCommand,
+    setClipboard: GM_setClipboard,
+    openInTab: GM_openInTab,
+    xmlHttpRequest: function(d) { return GM_xmlhttpRequest(d).promise; }
+  };
+  var unsafeWindow = window;
+
+  function __jbRunUserCode() {
+    try {
+\(item.code)
+    } catch (err) {
+      console.error('[JetBrowser Userscript Error]', \(scriptNameLit), err);
+    }
+  }
+
+  if (__jbIdle && typeof window.requestIdleCallback === 'function') {
+    window.requestIdleCallback(__jbRunUserCode, { timeout: 1200 });
+  } else {
+    __jbRunUserCode();
+  }
+})(\(tokenLit), \(scriptIdLit), \(kvJSON), \(matchesData), \(includesData), \(excludesData), \(isIdle));
+"""
+    }
+
+    // MARK: - Native Message Bridge Handler
+
+    func resetMenuCommands(for webView: WKWebView) {
+        menuCommandsByWebView[ObjectIdentifier(webView)] = []
+    }
+
+    func menuCommands(for webView: WKWebView?) -> [UserscriptMenuCommand] {
+        guard let webView = webView else { return [] }
+        return menuCommandsByWebView[ObjectIdentifier(webView)] ?? []
+    }
+
+    func invokeMenuCommand(_ cmd: UserscriptMenuCommand, on webView: WKWebView?) {
+        guard let webView = webView else { return }
+        let arg = jsStringLiteral(cmd.id)
+        webView.evaluateJavaScript(
+            "window.__jbInvokeMenuCommand && window.__jbInvokeMenuCommand(\(arg));",
+            in: nil,
+            in: .page,
+            completionHandler: nil
+        )
+    }
+
+    func handleScriptMessage(
+        _ message: WKScriptMessage,
+        openTabHandler: @escaping (URL, Bool) -> Void
+    ) {
+        guard let body = message.body as? [String: Any],
+              let token = body["token"] as? String,
+              token == bridgeSecretToken,
+              let scriptId = body["scriptId"] as? String,
+              let type = body["type"] as? String else {
+            return
+        }
+
+        switch type {
+        case "kv_set":
+            guard let key = body["key"] as? String,
+                  let val = body["value"] as? String else { return }
+            kvStore[scriptId, default: [:]][key] = val
+            saveKV()
+
+        case "kv_del":
+            guard let key = body["key"] as? String else { return }
+            kvStore[scriptId]?[key] = nil
+            saveKV()
+
+        case "clipboard":
+            if let text = body["text"] as? String {
+                UIPasteboard.general.string = text
+            }
+
+        case "open_tab":
+            if let urlStr = body["url"] as? String,
+               let url = URL(string: JBURLHelper.sanitizePersistedURL(urlStr)) {
+                let inBg = (body["background"] as? Bool) ?? false
+                openTabHandler(url, inBg)
+            }
+
+        case "menu_reg":
+            guard let webView = message.webView,
+                  let cmdId = body["cmdId"] as? String,
+                  let caption = body["caption"] as? String else { return }
+            let oid = ObjectIdentifier(webView)
+            var list = menuCommandsByWebView[oid] ?? []
+            if !list.contains(where: { $0.id == cmdId }) {
+                list.append(UserscriptMenuCommand(id: cmdId, scriptId: scriptId, caption: caption))
+                menuCommandsByWebView[oid] = list
+            }
+
+        case "xhr":
+            guard let webView = message.webView,
+                  let reqId = body["reqId"] as? String,
+                  let urlStr = body["url"] as? String,
+                  let url = URL(string: urlStr),
+                  let scheme = url.scheme?.lowercased(),
+                  (scheme == "http" || scheme == "https") else {
+                return
+            }
+            let method = (body["method"] as? String) ?? "GET"
+            let headers = (body["headers"] as? [String: Any]) ?? [:]
+            let reqBody = (body["body"] as? String) ?? ""
+            let timeoutMs = (body["timeoutMs"] as? Double) ?? 20_000
+
+            var req = URLRequest(url: url)
+            req.httpMethod = method
+            req.timeoutInterval = max(2.0, min(60.0, timeoutMs / 1000.0))
+            for (hk, hv) in headers {
+                req.setValue("\(hv)", forHTTPHeaderField: hk)
+            }
+            if !reqBody.isEmpty && method != "GET" && method != "HEAD" {
+                req.httpBody = reqBody.data(using: .utf8)
+            }
+
+            xhrSession.dataTask(with: req) { [weak self, weak webView] data, resp, err in
+                guard let self = self, let webView = webView else { return }
+                var responseDict: [String: Any] = [:]
+                if let err = err as NSError? {
+                    responseDict["error"] = err.localizedDescription
+                    responseDict["timedOut"] = (err.domain == NSURLErrorDomain && err.code == NSURLErrorTimedOut)
+                } else {
+                    let http = resp as? HTTPURLResponse
+                    let code = http?.statusCode ?? 200
+                    var hdrLines: [String] = []
+                    if let allHeaders = http?.allHeaderFields {
+                        for (k, v) in allHeaders {
+                            hdrLines.append("\(k): \(v)")
+                        }
+                    }
+                    let text = data.flatMap { String(data: $0, encoding: .utf8) ?? String(data: $0, encoding: .isoLatin1) } ?? ""
+                    responseDict["status"] = code
+                    responseDict["statusText"] = HTTPURLResponse.localizedString(forStatusCode: code)
+                    responseDict["finalUrl"] = http?.url?.absoluteString ?? urlStr
+                    responseDict["responseHeaders"] = hdrLines.joined(separator: "\r\n")
+                    responseDict["responseText"] = text
+                    responseDict["response"] = text
+                    responseDict["readyState"] = 4
+                }
+
+                guard let jsonData = try? JSONSerialization.data(withJSONObject: responseDict, options: []),
+                      let jsonStr = String(data: jsonData, encoding: .utf8) else { return }
+                let idLit = self.jsStringLiteral(reqId)
+                DispatchQueue.main.async {
+                    webView.evaluateJavaScript(
+                        "window.__jbDeliverGMXHR && window.__jbDeliverGMXHR(\(idLit), \(jsonStr));",
+                        in: nil,
+                        in: .page,
+                        completionHandler: nil
+                    )
+                }
+            }.resume()
+
+        default:
+            break
+        }
+    }
+
+    // MARK: - 3 Built-In Practical Userscripts
+
+    private static func makeBuiltInScripts() -> [UserscriptItem] {
+        let copyUnlockCode = #"""
+// ==UserScript==
+// @name         解除网页禁止复制与选中限制
+// @version      1.0.0
+// @description  解除常见技术社区与文库禁止选中文本及复制小尾巴劫持
+// @match        *://*/*
+// @run-at       document-end
+// ==/UserScript==
+GM_addStyle('article, section, p, pre, code, .content, .markdown-body, #content_views { -webkit-user-select: text !important; user-select: text !important; }');
+['copy', 'cut'].forEach(function(evtName) {
+  document.addEventListener(evtName, function(e) {
+    var t = e.target;
+    if (t && (t.isContentEditable || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return;
+    e.stopImmediatePropagation();
+  }, true);
+});
+"""#
+
+        let mobileExpandCode = #"""
+// ==UserScript==
+// @name         移动端免跳 App 自动展开全文
+// @version      1.0.0
+// @description  自动展开知乎、CSDN、百家号、新浪等移动网页折叠正文并隐藏跳 App 遮罩
+// @match        *://*.zhihu.com/*
+// @match        *://*.csdn.net/*
+// @match        *://*.baidu.com/*
+// @match        *://*.sina.cn/*
+// @match        *://*.163.com/*
+// @match        *://*.sohu.com/*
+// @run-at       document-idle
+// ==/UserScript==
+GM_addStyle([
+  '.RichContent--unescapable.is-collapsed .RichContent-inner, #article_content, .article_content, .mainContent, .art_content, .article-body { max-height: none !important; height: auto !important; overflow: visible !important; -webkit-mask-image: none !important; mask-image: none !important; }',
+  '.ContentItem-expandButton, .readall_box, .hide-article-box, .btn-readmore, .open-app-banner, .OpenInAppButton, .MobileModalWrapper { display: none !important; }'
+].join('\n'));
+"""#
+
+        let pinchZoomCode = #"""
+// ==UserScript==
+// @name         强制允许网页双指缩放
+// @version      1.0.0
+// @description  移除移动端 viewport 中 user-scalable=no 与 maximum-scale=1 限制
+// @match        *://*/*
+// @run-at       document-end
+// ==/UserScript==
+var meta = document.querySelector('meta[name="viewport"]');
+if (meta) {
+  var c = meta.getAttribute('content') || '';
+  if (/user-scalable\s*=\s*(no|0)/i.test(c) || /maximum-scale\s*=\s*1(\.0+)?\b/i.test(c)) {
+    c = c.replace(/user-scalable\s*=\s*(no|0)\s*,?/gi, '')
+         .replace(/maximum-scale\s*=\s*[0-9.]+\s*,?/gi, '');
+    meta.setAttribute('content', (c ? c + ', ' : '') + 'user-scalable=yes, maximum-scale=5.0');
+  }
+}
+"""#
+
+        return [
+            UserscriptItem(
+                id: "builtin-unlock-copy",
+                name: "解除网页禁止复制与选中限制",
+                version: "1.0.0",
+                summary: "解除常见文档站与技术博客禁止选中文本及剪贴板劫持",
+                matches: ["*://*/*"],
+                runAt: .documentEnd,
+                code: copyUnlockCode,
+                isEnabled: true,
+                isBuiltIn: true
+            ),
+            UserscriptItem(
+                id: "builtin-mobile-expand",
+                name: "移动端免跳 App 自动展开全文",
+                version: "1.0.0",
+                summary: "自动展开知乎 / CSDN / 百家号 / 门户折叠正文并隐藏打开 App 遮罩",
+                matches: [
+                    "*://*.zhihu.com/*",
+                    "*://*.csdn.net/*",
+                    "*://*.baidu.com/*",
+                    "*://*.sina.cn/*",
+                    "*://*.163.com/*",
+                    "*://*.sohu.com/*"
+                ],
+                runAt: .documentIdle,
+                code: mobileExpandCode,
+                isEnabled: true,
+                isBuiltIn: true
+            ),
+            UserscriptItem(
+                id: "builtin-pinch-zoom",
+                name: "强制允许网页双指缩放",
+                version: "1.0.0",
+                summary: "移除移动端网页禁止双指放大阅读的 viewport 限制",
+                matches: ["*://*/*"],
+                runAt: .documentEnd,
+                code: pinchZoomCode,
+                isEnabled: true,
+                isBuiltIn: true
+            )
+        ]
     }
 }

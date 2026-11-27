@@ -1,304 +1,72 @@
 import UIKit
 
-final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
-    var onSelectTab: ((BrowserTab) -> Void)?
-    var onCloseTab: ((BrowserTab) -> Void)?
-    var onNewTab: ((BrowserSpace) -> Void)?
-    var onSwitchSpace: ((BrowserSpace) -> Void)?
-    var onTogglePin: ((BrowserTab) -> Void)?
-    var onToggleHibernate: ((BrowserTab) -> Void)?
-    var onMoveTabToSpace: ((BrowserTab, BrowserSpace) -> Void)?
-    var onHibernateBackgroundTabs: ((BrowserSpace) -> Void)?
-    var onClearIncognito: (() -> Void)?
+final class TabCardCell: UICollectionViewCell {
+    static let reuseID = "TabCardCell"
 
-    private var config: BrowserConfig
-    private var runtime: JBRuntimeState
-    private var displayedSpace: BrowserSpace
+    var onTapClose: (() -> Void)?
 
-    private let headerGlass = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
-    private let spaceSegment = UISegmentedControl(items: BrowserSpace.allCases.map(\.title))
-    private let spaceHintLabel = UILabel()
-    private var collectionView: UICollectionView!
-    private let bottomGlass = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
-    private let actionBtn = UIButton(type: .system)
+    private let cardView = UIView()
+    private let avatar = JBSquircleAvatarView(frame: .zero)
+    private let titleLabel = UILabel()
+    private let domainLabel = UILabel()
+    private let pinIcon = UIImageView()
+    private let statusPill = UIView()
+    private let statusLabel = UILabel()
+    private let closeButton = UIButton(type: .system)
 
-    private var spaceTabs: [BrowserTab] {
-        config.tabs(in: displayedSpace)
-    }
-
-    init(config: BrowserConfig, runtime: JBRuntimeState) {
-        self.config = config
-        self.runtime = runtime
-        self.displayedSpace = config.activeSpace
-        super.init(nibName: nil, bundle: nil)
-        modalPresentationStyle = .pageSheet
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        setupCell()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = .systemGroupedBackground
-        setupUI()
-        refreshData()
-    }
-
-    private func setupUI() {
-        headerGlass.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(headerGlass)
-
-        if let idx = BrowserSpace.allCases.firstIndex(of: displayedSpace) {
-            spaceSegment.selectedSegmentIndex = idx
-        }
-        spaceSegment.translatesAutoresizingMaskIntoConstraints = false
-        spaceSegment.addTarget(self, action: #selector(spaceChanged), for: .valueChanged)
-        headerGlass.contentView.addSubview(spaceSegment)
-
-        spaceHintLabel.translatesAutoresizingMaskIntoConstraints = false
-        spaceHintLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
-        spaceHintLabel.textColor = .secondaryLabel
-        spaceHintLabel.textAlignment = .center
-        headerGlass.contentView.addSubview(spaceHintLabel)
-
-        let layout = UICollectionViewFlowLayout()
-        layout.minimumInteritemSpacing = 12
-        layout.minimumLineSpacing = 12
-        layout.sectionInset = UIEdgeInsets(top: 14, left: 14, bottom: 18, right: 14)
-
-        collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
-        collectionView.translatesAutoresizingMaskIntoConstraints = false
-        collectionView.backgroundColor = .clear
-        collectionView.alwaysBounceVertical = true
-        collectionView.dataSource = self
-        collectionView.delegate = self
-        collectionView.register(TabCardCell.self, forCellWithReuseIdentifier: "TabCardCell")
-        view.addSubview(collectionView)
-
-        bottomGlass.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(bottomGlass)
-
-        let newBtn = UIButton(type: .system)
-        var newCfg = UIButton.Configuration.filled()
-        newCfg.title = "新建标签"
-        newCfg.image = UIImage(systemName: "plus", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .bold))
-        newCfg.imagePadding = 5
-        newCfg.cornerStyle = .capsule
-        newCfg.contentInsets = NSDirectionalEdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 16)
-        newBtn.configuration = newCfg
-        newBtn.addTarget(self, action: #selector(newTabTapped), for: .touchUpInside)
-
-        actionBtn.addTarget(self, action: #selector(secondaryActionTapped), for: .touchUpInside)
-
-        let doneBtn = UIButton(type: .system)
-        doneBtn.setTitle("完成", for: .normal)
-        doneBtn.titleLabel?.font = .systemFont(ofSize: 15.5, weight: .bold)
-        doneBtn.addTarget(self, action: #selector(doneTapped), for: .touchUpInside)
-
-        let bottomRow = UIStackView(arrangedSubviews: [actionBtn, UIView(), newBtn, UIView(), doneBtn])
-        bottomRow.translatesAutoresizingMaskIntoConstraints = false
-        bottomRow.axis = .horizontal
-        bottomRow.alignment = .center
-        bottomGlass.contentView.addSubview(bottomRow)
-
-        NSLayoutConstraint.activate([
-            headerGlass.topAnchor.constraint(equalTo: view.topAnchor),
-            headerGlass.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            headerGlass.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-
-            spaceSegment.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
-            spaceSegment.leadingAnchor.constraint(equalTo: headerGlass.contentView.leadingAnchor, constant: 16),
-            spaceSegment.trailingAnchor.constraint(equalTo: headerGlass.contentView.trailingAnchor, constant: -16),
-
-            spaceHintLabel.topAnchor.constraint(equalTo: spaceSegment.bottomAnchor, constant: 7),
-            spaceHintLabel.leadingAnchor.constraint(equalTo: headerGlass.contentView.leadingAnchor, constant: 16),
-            spaceHintLabel.trailingAnchor.constraint(equalTo: headerGlass.contentView.trailingAnchor, constant: -16),
-            spaceHintLabel.bottomAnchor.constraint(equalTo: headerGlass.contentView.bottomAnchor, constant: -10),
-
-            collectionView.topAnchor.constraint(equalTo: headerGlass.bottomAnchor),
-            collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            collectionView.bottomAnchor.constraint(equalTo: bottomGlass.topAnchor),
-
-            bottomGlass.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            bottomGlass.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            bottomGlass.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-
-            bottomRow.topAnchor.constraint(equalTo: bottomGlass.contentView.topAnchor, constant: 10),
-            bottomRow.leadingAnchor.constraint(equalTo: bottomGlass.contentView.leadingAnchor, constant: 16),
-            bottomRow.trailingAnchor.constraint(equalTo: bottomGlass.contentView.trailingAnchor, constant: -16),
-            bottomRow.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8)
-        ])
-    }
-
-    func refreshData() {
-        switch displayedSpace {
-        case .defaultSpace:
-            spaceHintLabel.text = "默认共享空间 · \(spaceTabs.count) 个标签"
-            actionBtn.setTitle("休眠后台", for: .normal)
-            actionBtn.tintColor = .systemIndigo
-        case .profile1:
-            spaceHintLabel.text = "分身空间 1（独立 Cookie 与本地存储）· \(spaceTabs.count) 个标签"
-            actionBtn.setTitle("休眠后台", for: .normal)
-            actionBtn.tintColor = .systemIndigo
-        case .profile2:
-            spaceHintLabel.text = "分身空间 2（独立 Cookie 与本地存储）· \(spaceTabs.count) 个标签"
-            actionBtn.setTitle("休眠后台", for: .normal)
-            actionBtn.tintColor = .systemIndigo
-        case .incognito:
-            spaceHintLabel.text = "无痕隐私空间（不写历史与会话，关闭即焚）· \(spaceTabs.count) 个标签"
-            actionBtn.setTitle("清空无痕", for: .normal)
-            actionBtn.tintColor = .systemRed
-        }
-        actionBtn.titleLabel?.font = .systemFont(ofSize: 14.5, weight: .semibold)
-        collectionView.reloadData()
-    }
-
-    @objc private func spaceChanged() {
-        let idx = spaceSegment.selectedSegmentIndex
-        guard idx >= 0 && idx < BrowserSpace.allCases.count else { return }
-        displayedSpace = BrowserSpace.allCases[idx]
-        onSwitchSpace?(displayedSpace)
-        refreshData()
-    }
-
-    @objc private func newTabTapped() {
-        onNewTab?(displayedSpace)
-        dismiss(animated: true)
-    }
-
-    @objc private func secondaryActionTapped() {
-        if displayedSpace.isIncognito {
-            onClearIncognito?()
-        } else {
-            onHibernateBackgroundTabs?(displayedSpace)
-        }
-        refreshData()
-    }
-
-    @objc private func doneTapped() {
-        dismiss(animated: true)
-    }
-
-    func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
-        spaceTabs.count
-    }
-
-    func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
-        let cell = collectionView.dequeueReusableCell(withReuseIdentifier: "TabCardCell", for: indexPath) as! TabCardCell
-        let tab = spaceTabs[indexPath.item]
-        let isSelected = (config.activeSpace == displayedSpace && config.selectedTabId == tab.id)
-        let pid = runtime.webPIDsByTabId[tab.id] ?? 0
-        let memMB = (pid > 0) ? (runtime.liveStatuses[pid]?.footprintMB ?? 0) : 0
-        cell.configure(tab: tab, selected: isSelected, memMB: memMB)
-        cell.onClose = { [weak self] in
-            self?.onCloseTab?(tab)
-            self?.refreshData()
-        }
-        return cell
-    }
-
-    func collectionView(_ collectionView: UICollectionView, layout collectionViewLayout: UICollectionViewLayout, sizeForItemAt indexPath: IndexPath) -> CGSize {
-        let totalW = collectionView.bounds.width - 14 - 14 - 12
-        let w = floor(max(130, totalW / 2.0))
-        return CGSize(width: w, height: 150)
-    }
-
-    func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
-        let tab = spaceTabs[indexPath.item]
-        onSelectTab?(tab)
-        dismiss(animated: true)
-    }
-
-    func collectionView(
-        _ collectionView: UICollectionView,
-        contextMenuConfigurationForItemAt indexPath: IndexPath,
-        point: CGPoint
-    ) -> UIContextMenuConfiguration? {
-        let tab = spaceTabs[indexPath.item]
-        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
-            var actions: [UIAction] = []
-            actions.append(UIAction(
-                title: tab.isPinned ? "取消固定常驻" : "固定常驻标签 (防自动休眠)",
-                image: UIImage(systemName: tab.isPinned ? "pin.slash" : "pin.fill")
-            ) { _ in
-                self?.onTogglePin?(tab)
-                self?.refreshData()
-            })
-            if !tab.isStartPage {
-                actions.append(UIAction(
-                    title: tab.isHibernated ? "唤醒并打开" : "休眠释放内存 (保留位置)",
-                    image: UIImage(systemName: tab.isHibernated ? "bolt.fill" : "moon.zzz.fill")
-                ) { _ in
-                    self?.onToggleHibernate?(tab)
-                    self?.refreshData()
-                })
-            }
-            let spaceMenus = BrowserSpace.allCases.filter { $0 != tab.space }.map { targetSpace in
-                UIAction(title: "移动到「\(targetSpace.fullTitle)」", image: UIImage(systemName: targetSpace.symbolName)) { _ in
-                    self?.onMoveTabToSpace?(tab, targetSpace)
-                    self?.refreshData()
-                }
-            }
-            if !spaceMenus.isEmpty {
-                actions.append(contentsOf: spaceMenus)
-            }
-            actions.append(UIAction(
-                title: "关闭此标签",
-                image: UIImage(systemName: "xmark"),
-                attributes: .destructive
-            ) { _ in
-                self?.onCloseTab?(tab)
-                self?.refreshData()
-            })
-            return UIMenu(title: tab.title, children: actions)
-        }
-    }
-}
-
-private final class TabCardCell: UICollectionViewCell {
-    var onClose: (() -> Void)?
-
-    private let cardView = UIView()
-    private let avatar = JBSquircleAvatarView(frame: .zero)
-    private let titleLabel = UILabel()
-    private let urlLabel = UILabel()
-    private let badgeLabel = UILabel()
-    private let closeBtn = UIButton(type: .system)
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
+    private func setupCell() {
         cardView.translatesAutoresizingMaskIntoConstraints = false
         cardView.backgroundColor = .secondarySystemGroupedBackground
         cardView.layer.cornerRadius = 18
         cardView.layer.cornerCurve = .continuous
-        cardView.clipsToBounds = true
         contentView.addSubview(cardView)
 
-        closeBtn.translatesAutoresizingMaskIntoConstraints = false
-        closeBtn.setImage(UIImage(systemName: "xmark.circle.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .medium)), for: .normal)
-        closeBtn.tintColor = .tertiaryLabel
-        closeBtn.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
-        cardView.addSubview(closeBtn)
+        cardView.addSubview(avatar)
+
+        pinIcon.translatesAutoresizingMaskIntoConstraints = false
+        pinIcon.image = UIImage(systemName: "pin.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .bold))
+        pinIcon.tintColor = .systemOrange
+        pinIcon.isHidden = true
+        cardView.addSubview(pinIcon)
+
+        closeButton.translatesAutoresizingMaskIntoConstraints = false
+        closeButton.setImage(
+            UIImage(systemName: "xmark.circle.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)),
+            for: .normal
+        )
+        closeButton.tintColor = .tertiaryLabel
+        closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
+        cardView.addSubview(closeButton)
 
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.font = .systemFont(ofSize: 14.5, weight: .bold)
+        titleLabel.font = .systemFont(ofSize: 14, weight: .bold)
+        titleLabel.textColor = .label
         titleLabel.numberOfLines = 2
         cardView.addSubview(titleLabel)
 
-        urlLabel.translatesAutoresizingMaskIntoConstraints = false
-        urlLabel.font = .systemFont(ofSize: 11.5)
-        urlLabel.textColor = .secondaryLabel
-        urlLabel.lineBreakMode = .byTruncatingMiddle
-        cardView.addSubview(urlLabel)
+        domainLabel.translatesAutoresizingMaskIntoConstraints = false
+        domainLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        domainLabel.textColor = .secondaryLabel
+        domainLabel.lineBreakMode = .byTruncatingTail
+        cardView.addSubview(domainLabel)
 
-        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
-        badgeLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .bold)
-        badgeLabel.textAlignment = .left
-        cardView.addSubview(badgeLabel)
+        statusPill.translatesAutoresizingMaskIntoConstraints = false
+        statusPill.layer.cornerRadius = 7
+        statusPill.layer.cornerCurve = .continuous
+        cardView.addSubview(statusPill)
 
-        cardView.addSubview(avatar)
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        statusLabel.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        statusPill.addSubview(statusLabel)
 
         NSLayoutConstraint.activate([
             cardView.topAnchor.constraint(equalTo: contentView.topAnchor),
@@ -311,69 +79,363 @@ private final class TabCardCell: UICollectionViewCell {
             avatar.widthAnchor.constraint(equalToConstant: 32),
             avatar.heightAnchor.constraint(equalToConstant: 32),
 
-            closeBtn.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 8),
-            closeBtn.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -8),
-            closeBtn.widthAnchor.constraint(equalToConstant: 28),
-            closeBtn.heightAnchor.constraint(equalToConstant: 28),
+            closeButton.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 8),
+            closeButton.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -8),
+            closeButton.widthAnchor.constraint(equalToConstant: 30),
+            closeButton.heightAnchor.constraint(equalToConstant: 30),
+
+            pinIcon.centerYAnchor.constraint(equalTo: closeButton.centerYAnchor),
+            pinIcon.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -4),
 
             titleLabel.topAnchor.constraint(equalTo: avatar.bottomAnchor, constant: 10),
             titleLabel.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 12),
             titleLabel.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -12),
 
-            urlLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 4),
-            urlLabel.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 12),
-            urlLabel.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -12),
+            domainLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 4),
+            domainLabel.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 12),
+            domainLabel.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -12),
 
-            badgeLabel.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 12),
-            badgeLabel.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -12),
-            badgeLabel.bottomAnchor.constraint(equalTo: cardView.bottomAnchor, constant: -10)
+            statusPill.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 12),
+            statusPill.bottomAnchor.constraint(equalTo: cardView.bottomAnchor, constant: -11),
+
+            statusLabel.topAnchor.constraint(equalTo: statusPill.topAnchor, constant: 3),
+            statusLabel.bottomAnchor.constraint(equalTo: statusPill.bottomAnchor, constant: -3),
+            statusLabel.leadingAnchor.constraint(equalTo: statusPill.leadingAnchor, constant: 7),
+            statusLabel.trailingAnchor.constraint(equalTo: statusPill.trailingAnchor, constant: -7)
         ])
+    }
+
+    func configure(tab: TabItem, isSelected: Bool, isLiveLoaded: Bool) {
+        let domain = tab.isStartPage ? "原生起始页" : JBURLHelper.displayDomain(tab.urlString)
+        titleLabel.text = tab.title.isEmpty ? domain : tab.title
+        domainLabel.text = domain
+        pinIcon.isHidden = !tab.isPinned
+        closeButton.isHidden = tab.isPinned
+
+        if tab.isStartPage {
+            avatar.configureWithSymbol(
+                "sparkles",
+                topColor: UIColor(red: 0.14, green: 0.52, blue: 0.96, alpha: 1.0),
+                bottomColor: UIColor(red: 0.10, green: 0.72, blue: 0.90, alpha: 1.0),
+                pointSize: 15
+            )
+            statusPill.backgroundColor = JBGlassPalette.pillBackground(for: .emerald)
+            statusLabel.textColor = JBGlassPalette.foreground(for: .emerald)
+            statusLabel.text = "0 MB 原生页"
+        } else {
+            avatar.configureWithTitle(titleLabel.text ?? "W", seedKey: domain, fontSize: 15)
+            if tab.isHibernated || !isLiveLoaded {
+                statusPill.backgroundColor = JBGlassPalette.pillBackground(for: .amber)
+                statusLabel.textColor = JBGlassPalette.foreground(for: .amber)
+                statusLabel.text = "已脱水 · 0 MB"
+            } else {
+                statusPill.backgroundColor = JBGlassPalette.pillBackground(for: .cobalt)
+                statusLabel.textColor = JBGlassPalette.foreground(for: .cobalt)
+                statusLabel.text = "活跃驻留"
+            }
+        }
+
+        let accent: UIColor = tab.space.isIncognito ? .systemPurple : .systemBlue
+        cardView.layer.borderWidth = isSelected ? 2.2 : (1.0 / UIScreen.main.scale)
+        cardView.layer.borderColor = isSelected
+            ? accent.cgColor
+            : UIColor.separator.withAlphaComponent(0.30).cgColor
+    }
+
+    @objc private func closeTapped() {
+        onTapClose?()
+    }
+}
+
+// MARK: - Multi-Space & Incognito Two-Column Tab Switcher Sheet
+
+final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
+    var tabsProvider: ((BrowserSpace) -> [TabItem])?
+    var selectedTabIdProvider: ((BrowserSpace) -> String?)?
+    var isTabLiveProvider: ((String) -> Bool)?
+
+    var onSwitchSpace: ((BrowserSpace) -> Void)?
+    var onSelectTab: ((TabItem) -> Void)?
+    var onCloseTab: ((String) -> Void)?
+    var onTogglePinTab: ((String) -> Void)?
+    var onDehydrateTab: ((String) -> Void)?
+    var onDehydrateAllBackground: (() -> Void)?
+    var onCloseAllUnpinnedInSpace: ((BrowserSpace) -> Void)?
+    var onWipeIncognitoSpace: (() -> Void)?
+    var onCreateNewTabInSpace: ((BrowserSpace) -> Void)?
+    var onCloneTabToSpace: ((TabItem, BrowserSpace) -> Void)?
+
+    private var activeSpace: BrowserSpace
+    private var spaceItems: [TabItem] = []
+
+    private let segmented = UISegmentedControl(items: BrowserSpace.allCases.map { $0.shortTitle })
+    private let spaceHintLabel = UILabel()
+    private let wipeIncognitoButton = UIButton(type: .system)
+    private var collectionView: UICollectionView!
+
+    init(initialSpace: BrowserSpace) {
+        self.activeSpace = initialSpace
+        super.init(nibName: nil, bundle: nil)
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(tab: BrowserTab, selected: Bool, memMB: Int) {
-        if tab.isStartPage {
-            avatar.configureWithSymbol(
-                tab.space.symbolName,
-                topColor: UIColor(red: 0.16, green: 0.50, blue: 0.98, alpha: 1.0),
-                bottomColor: UIColor(red: 0.08, green: 0.72, blue: 0.72, alpha: 1.0),
-                pointSize: 15
-            )
-            titleLabel.text = "起始页"
-            urlLabel.text = "原生零内存 · 待访问"
-        } else {
-            avatar.configureWithTitle(tab.title, fontSize: 14)
-            titleLabel.text = tab.title
-            urlLabel.text = JBURLHelper.displayHost(tab.urlString)
-        }
-
-        var badgeParts: [String] = []
-        if tab.isPinned { badgeParts.append("📌 固定") }
-        if tab.isStartPage {
-            badgeParts.append("0 MB")
-            badgeLabel.textColor = .systemGreen
-        } else if tab.isHibernated {
-            badgeParts.append("🌙 休眠 · 0 MB")
-            badgeLabel.textColor = .systemIndigo
-        } else if memMB > 0 {
-            badgeParts.append("\(memMB) MB")
-            badgeLabel.textColor = memMB > 450 ? .systemOrange : .systemGreen
-        } else {
-            badgeParts.append("就绪")
-            badgeLabel.textColor = .secondaryLabel
-        }
-        badgeLabel.text = badgeParts.joined(separator: " · ")
-
-        cardView.layer.borderWidth = selected ? 2.2 : (1.0 / UIScreen.main.scale)
-        cardView.layer.borderColor = selected
-            ? (tab.space.isIncognito ? UIColor.systemPurple.cgColor : UIColor.systemBlue.cgColor)
-            : UIColor.separator.withAlphaComponent(0.3).cgColor
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemGroupedBackground
+        buildLayout()
+        reloadSpaceTabs()
     }
 
-    @objc private func closeTapped() {
-        onClose?()
+    private func buildLayout() {
+        let headerStack = UIStackView()
+        headerStack.translatesAutoresizingMaskIntoConstraints = false
+        headerStack.axis = .vertical
+        headerStack.spacing = 8
+        view.addSubview(headerStack)
+
+        let topTitleRow = UIStackView()
+        topTitleRow.axis = .horizontal
+        topTitleRow.alignment = .center
+
+        let titleLbl = UILabel()
+        titleLbl.text = "多空间标签管理"
+        titleLbl.font = .systemFont(ofSize: 18, weight: .bold)
+
+        var wipeCfg = UIButton.Configuration.filled()
+        wipeCfg.title = "一键销毁无痕"
+        wipeCfg.image = UIImage(systemName: "flame.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .bold))
+        wipeCfg.imagePadding = 4
+        wipeCfg.baseBackgroundColor = .systemPurple
+        wipeCfg.cornerStyle = .capsule
+        wipeCfg.buttonSize = .mini
+        wipeIncognitoButton.configuration = wipeCfg
+        wipeIncognitoButton.addTarget(self, action: #selector(wipeIncognitoTapped), for: .touchUpInside)
+
+        let doneBtn = UIButton(type: .system)
+        doneBtn.setTitle("完成", for: .normal)
+        doneBtn.titleLabel?.font = .systemFont(ofSize: 15.5, weight: .bold)
+        doneBtn.addTarget(self, action: #selector(doneTapped), for: .touchUpInside)
+
+        topTitleRow.addArrangedSubview(titleLbl)
+        topTitleRow.addArrangedSubview(UIView())
+        topTitleRow.addArrangedSubview(wipeIncognitoButton)
+        topTitleRow.setCustomSpacing(10, after: wipeIncognitoButton)
+        topTitleRow.addArrangedSubview(doneBtn)
+        headerStack.addArrangedSubview(topTitleRow)
+
+        if let idx = BrowserSpace.allCases.firstIndex(of: activeSpace) {
+            segmented.selectedSegmentIndex = idx
+        }
+        segmented.addTarget(self, action: #selector(spaceSegmentChanged), for: .valueChanged)
+        headerStack.addArrangedSubview(segmented)
+
+        spaceHintLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        spaceHintLabel.textColor = .secondaryLabel
+        spaceHintLabel.numberOfLines = 2
+        headerStack.addArrangedSubview(spaceHintLabel)
+
+        let layout = UICollectionViewFlowLayout()
+        layout.minimumInteritemSpacing = 12
+        layout.minimumLineSpacing = 12
+        layout.sectionInset = UIEdgeInsets(top: 6, left: 16, bottom: 16, right: 16)
+
+        collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
+        collectionView.translatesAutoresizingMaskIntoConstraints = false
+        collectionView.backgroundColor = .clear
+        collectionView.alwaysBounceVertical = true
+        collectionView.dataSource = self
+        collectionView.delegate = self
+        collectionView.register(TabCardCell.self, forCellWithReuseIdentifier: TabCardCell.reuseID)
+        view.addSubview(collectionView)
+
+        // Bottom Toolbar
+        let bottomBar = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+        bottomBar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(bottomBar)
+
+        let dehydrateBtn = UIButton(type: .system)
+        var dhCfg = UIButton.Configuration.tinted()
+        dhCfg.title = "脱水省内存"
+        dhCfg.image = UIImage(systemName: "moon.zzz.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold))
+        dhCfg.imagePadding = 5
+        dhCfg.cornerStyle = .capsule
+        dhCfg.buttonSize = .small
+        dehydrateBtn.configuration = dhCfg
+        dehydrateBtn.addTarget(self, action: #selector(dehydrateAllTapped), for: .touchUpInside)
+
+        let newTabBtn = UIButton(type: .system)
+        var newCfg = UIButton.Configuration.filled()
+        newCfg.title = "新建标签"
+        newCfg.image = UIImage(systemName: "plus", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12.5, weight: .bold))
+        newCfg.imagePadding = 5
+        newCfg.cornerStyle = .capsule
+        newCfg.buttonSize = .medium
+        newTabBtn.configuration = newCfg
+        newTabBtn.addTarget(self, action: #selector(newTabTapped), for: .touchUpInside)
+
+        let clearBtn = UIButton(type: .system)
+        var clrCfg = UIButton.Configuration.plain()
+        clrCfg.title = "清理非固定"
+        clrCfg.baseForegroundColor = .systemRed
+        clrCfg.buttonSize = .small
+        clearBtn.configuration = clrCfg
+        clearBtn.addTarget(self, action: #selector(closeUnpinnedTapped), for: .touchUpInside)
+
+        let barStack = UIStackView(arrangedSubviews: [dehydrateBtn, UIView(), newTabBtn, UIView(), clearBtn])
+        barStack.translatesAutoresizingMaskIntoConstraints = false
+        barStack.axis = .horizontal
+        barStack.alignment = .center
+        bottomBar.contentView.addSubview(barStack)
+
+        NSLayoutConstraint.activate([
+            headerStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 14),
+            headerStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            headerStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+
+            collectionView.topAnchor.constraint(equalTo: headerStack.bottomAnchor, constant: 8),
+            collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            collectionView.bottomAnchor.constraint(equalTo: bottomBar.topAnchor),
+
+            bottomBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            bottomBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            bottomBar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            barStack.topAnchor.constraint(equalTo: bottomBar.contentView.topAnchor, constant: 10),
+            barStack.leadingAnchor.constraint(equalTo: bottomBar.contentView.leadingAnchor, constant: 16),
+            barStack.trailingAnchor.constraint(equalTo: bottomBar.contentView.trailingAnchor, constant: -16),
+            barStack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8)
+        ])
+    }
+
+    func reloadSpaceTabs() {
+        spaceItems = tabsProvider?(activeSpace) ?? []
+        wipeIncognitoButton.isHidden = !activeSpace.isIncognito
+
+        switch activeSpace {
+        case .standard:
+            spaceHintLabel.text = "默认空间：共享系统主存储与钥匙串自动填充（长按卡片可固定或脱水休眠）"
+        case .persona1:
+            spaceHintLabel.text = "分身空间 1：独立持久化 WKWebsiteDataStore 容器，支持同网站双开登录"
+        case .persona2:
+            spaceHintLabel.text = "分身空间 2：第二套物理隔离持久化存储空间，Cookie / IndexedDB 互不串号"
+        case .incognito:
+            spaceHintLabel.text = "无痕隐私空间：纯内存非持久沙盒，不写历史记录，点击右上角可瞬间销毁"
+        }
+        collectionView?.reloadData()
+    }
+
+    @objc private func spaceSegmentChanged() {
+        let idx = segmented.selectedSegmentIndex
+        guard idx >= 0 && idx < BrowserSpace.allCases.count else { return }
+        activeSpace = BrowserSpace.allCases[idx]
+        onSwitchSpace?(activeSpace)
+        reloadSpaceTabs()
+    }
+
+    @objc private func newTabTapped() {
+        onCreateNewTabInSpace?(activeSpace)
+        dismiss(animated: true)
+    }
+
+    @objc private func dehydrateAllTapped() {
+        onDehydrateAllBackground?()
+        reloadSpaceTabs()
+    }
+
+    @objc private func closeUnpinnedTapped() {
+        onCloseAllUnpinnedInSpace?(activeSpace)
+        reloadSpaceTabs()
+    }
+
+    @objc private func wipeIncognitoTapped() {
+        onWipeIncognitoSpace?()
+        reloadSpaceTabs()
+    }
+
+    @objc private func doneTapped() {
+        dismiss(animated: true)
+    }
+
+    // MARK: - UICollectionView
+
+    func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
+        spaceItems.count
+    }
+
+    func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
+        guard let cell = collectionView.dequeueReusableCell(withReuseIdentifier: TabCardCell.reuseID, for: indexPath) as? TabCardCell else {
+            return UICollectionViewCell()
+        }
+        let tab = spaceItems[indexPath.item]
+        let selId = selectedTabIdProvider?(activeSpace)
+        let isLive = isTabLiveProvider?(tab.id) ?? false
+        cell.configure(tab: tab, isSelected: tab.id == selId, isLiveLoaded: isLive)
+        cell.onTapClose = { [weak self] in
+            self?.onCloseTab?(tab.id)
+            self?.reloadSpaceTabs()
+        }
+        return cell
+    }
+
+    func collectionView(
+        _ collectionView: UICollectionView,
+        layout collectionViewLayout: UICollectionViewLayout,
+        sizeForItemAt indexPath: IndexPath
+    ) -> CGSize {
+        let avail = collectionView.bounds.width - 16 * 2 - 12
+        let colW = floor(max(130, avail / 2.0))
+        return CGSize(width: colW, height: 146)
+    }
+
+    func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
+        let tab = spaceItems[indexPath.item]
+        onSelectTab?(tab)
+        dismiss(animated: true)
+    }
+
+    func collectionView(
+        _ collectionView: UICollectionView,
+        contextMenuConfigurationForItemAt indexPath: IndexPath,
+        point: CGPoint
+    ) -> UIContextMenuConfiguration? {
+        let tab = spaceItems[indexPath.item]
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+            var actions: [UIMenuElement] = []
+
+            let pinTitle = tab.isPinned ? "取消固定常驻" : "固定为常驻标签"
+            let pinIcon = tab.isPinned ? "pin.slash" : "pin.fill"
+            actions.append(UIAction(title: pinTitle, image: UIImage(systemName: pinIcon)) { _ in
+                self?.onTogglePinTab?(tab.id)
+                self?.reloadSpaceTabs()
+            })
+
+            if !tab.isStartPage && !tab.isHibernated {
+                actions.append(UIAction(title: "立即脱水休眠（省内存）", image: UIImage(systemName: "moon.zzz.fill")) { _ in
+                    self?.onDehydrateTab?(tab.id)
+                    self?.reloadSpaceTabs()
+                })
+            }
+
+            if !tab.isStartPage {
+                let otherSpaces = BrowserSpace.allCases.filter { $0 != tab.space }
+                let spaceSubActions = otherSpaces.map { targetSpace in
+                    UIAction(title: "在「\(targetSpace.displayName)」打开", image: UIImage(systemName: targetSpace.symbolName)) { _ in
+                        self?.onCloneTabToSpace?(tab, targetSpace)
+                        self?.dismiss(animated: true)
+                    }
+                }
+                actions.append(UIMenu(title: "跨空间分身打开", image: UIImage(systemName: "person.2"), children: spaceSubActions))
+            }
+
+            actions.append(UIAction(title: "关闭此标签", image: UIImage(systemName: "trash"), attributes: .destructive) { _ in
+                self?.onCloseTab?(tab.id)
+                self?.reloadSpaceTabs()
+            })
+            return UIMenu(title: tab.title, children: actions)
+        }
     }
 }

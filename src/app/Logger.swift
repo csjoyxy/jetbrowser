@@ -1,5 +1,86 @@
 import Foundation
 
+enum JBStoragePaths {
+    static let preferredTrollStoreDir = "/var/mobile/Library/JetBrowser"
+    static let pilotDir = "/var/mobile/Library/JetPilot"
+    static let safariBookmarksDB = "/var/mobile/Library/Safari/Bookmarks.db"
+
+    private static var cachedEffectiveDir: String?
+    private static let dirLock = NSLock()
+
+    static func effectiveDir() -> String {
+        dirLock.lock()
+        defer { dirLock.unlock() }
+        if let cached = cachedEffectiveDir {
+            return cached
+        }
+
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: preferredTrollStoreDir, isDirectory:&isDir), isDir.boolValue,
+           fm.isWritableFile(atPath: preferredTrollStoreDir) {
+            cachedEffectiveDir = preferredTrollStoreDir
+            return preferredTrollStoreDir
+        }
+
+        do {
+            try fm.createDirectory(atPath: preferredTrollStoreDir, withIntermediateDirectories: true, attributes: nil)
+            let probePath = (preferredTrollStoreDir as NSString).appendingPathComponent(".probe")
+            let ok = fm.createFile(atPath: probePath, contents: Data(), attributes: nil)
+            if ok {
+                try? fm.removeItem(atPath: probePath)
+                cachedEffectiveDir = preferredTrollStoreDir
+                return preferredTrollStoreDir
+            }
+        } catch {}
+
+        let base = NSSearchPathForDirectoriesInDomains(.applicationSupportDirectory, .userDomainMask, true).first
+            ?? NSTemporaryDirectory()
+        let fallback = (base as NSString).appendingPathComponent("JetBrowser")
+        try? fm.createDirectory(atPath: fallback, withIntermediateDirectories: true, attributes: nil)
+        cachedEffectiveDir = fallback
+        return fallback
+    }
+
+    static var configPath: String {
+        (effectiveDir() as NSString).appendingPathComponent("config.json")
+    }
+
+    static var bookmarksPath: String {
+        (effectiveDir() as NSString).appendingPathComponent("bookmarks.json")
+    }
+
+    static var historyPath: String {
+        (effectiveDir() as NSString).appendingPathComponent("history.json")
+    }
+
+    static var userscriptsPath: String {
+        (effectiveDir() as NSString).appendingPathComponent("userscripts.json")
+    }
+
+    static var userscriptKVPath: String {
+        (effectiveDir() as NSString).appendingPathComponent("userscript_kv.json")
+    }
+
+    static var isolatedStoresFallbackDir: String {
+        let p = (effectiveDir() as NSString).appendingPathComponent("IsolatedDataStores")
+        try? FileManager.default.createDirectory(atPath: p, withIntermediateDirectories: true, attributes: nil)
+        return p
+    }
+
+    static var bgEpochPath: String {
+        (effectiveDir() as NSString).appendingPathComponent("bg_epoch.txt")
+    }
+
+    static var downloadsDir: String {
+        let docs = NSSearchPathForDirectoriesInDomains(.documentDirectory, .userDomainMask, true).first
+            ?? effectiveDir()
+        let dir = (docs as NSString).appendingPathComponent("Downloads")
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: nil)
+        return dir
+    }
+}
+
 final class JBLogger {
     static let shared = JBLogger()
 
@@ -18,11 +99,11 @@ final class JBLogger {
     }
 
     static var logFilePath: String {
-        return (BrowserConfig.effectiveDir() as NSString).appendingPathComponent("jetbrowser.log")
+        (JBStoragePaths.effectiveDir() as NSString).appendingPathComponent("jetbrowser.log")
     }
 
     static var prevLogFilePath: String {
-        return (BrowserConfig.effectiveDir() as NSString).appendingPathComponent("jetbrowser.prev.log")
+        (JBStoragePaths.effectiveDir() as NSString).appendingPathComponent("jetbrowser.prev.log")
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -60,7 +141,8 @@ final class JBLogger {
             }
 
             let ts = self.formatter.string(from: now)
-            let cleanMsg = message.replacingOccurrences(of: "\r", with: " ")
+            let cleanMsg = message
+                .replacingOccurrences(of: "\r", with: " ")
                 .replacingOccurrences(of: "\n", with: " ⏎ ")
             let line = "\(ts) [\(tag)] \(cleanMsg)\n"
             guard let data = line.data(using: .utf8) else { return }

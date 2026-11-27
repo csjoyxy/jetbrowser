@@ -1,913 +1,852 @@
 import Foundation
 import WebKit
 
-final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
-    weak var target: WKScriptMessageHandler?
-
-    init(target: WKScriptMessageHandler) {
-        self.target = target
-        super.init()
-    }
-
-    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        target?.userContentController(userContentController, didReceive: message)
-    }
-}
-
 enum WebCompatEngine {
-    static func userAgent(for mode: UserAgentMode) -> String? {
+    static let safari18MobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1"
+    static let safari18DesktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15"
+
+    // Domains known to rely on exact native iOS WebKit UA (e.g. Apple system captive/icloud flows)
+    private static let builtInNativeUADomains: Set<String> = [
+        "captive.apple.com"
+    ]
+
+    static func effectiveUAMode(
+        forURL urlString: String?,
+        defaultMode: UAMode,
+        siteOverrides: [String: SitePolicyOverride]
+    ) -> UAMode {
+        let host = JBURLHelper.hostKey(urlString)
+        if !host.isEmpty, let ov = siteOverrides[host] {
+            if let explicit = UAMode(rawValue: ov.uaMode) {
+                return explicit
+            }
+        }
+        if !host.isEmpty, builtInNativeUADomains.contains(host) {
+            return .nativeIOS16
+        }
+        return defaultMode
+    }
+
+    static func customUserAgentString(for mode: UAMode) -> String? {
         switch mode {
-        case .autoSafari18:
-            return "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1"
-        case .macDesktop:
-            return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15"
-        case .ios16Native:
+        case .safari18Mobile:
+            return safari18MobileUA
+        case .desktopMac:
+            return safari18DesktopUA
+        case .nativeIOS16:
             return nil
         }
     }
 
-    static let modernWebCompatJS: String = #"""
-    (function(){
-    'use strict';
-    if(window.__jbCompatInstalled)return;
-    window.__jbCompatInstalled=true;
-    var def=function(obj,prop,val){
-      if(!obj)return;
-      try{Object.defineProperty(obj,prop,{configurable:true,writable:true,value:val});}catch(_){try{obj[prop]=val;}catch(__){}}
-    };
-
-    /* 1. requestIdleCallback / cancelIdleCallback */
-    try{
-      if(typeof window.requestIdleCallback!=='function'){
-        var ricMap=new Map(),ricSeq=1;
-        def(window,'requestIdleCallback',function requestIdleCallback(cb,opts){
-          if(typeof cb!=='function')throw new TypeError('Callback must be a function');
-          var id=ricSeq++,start=Date.now(),timeout=(opts&&typeof opts.timeout==='number')?opts.timeout:0;
-          var timer=setTimeout(function(){
-            ricMap.delete(id);
-            var elapsed=Date.now()-start;
-            cb({
-              didTimeout:timeout>0&&elapsed>=timeout,
-              timeRemaining:function(){return Math.max(0,50-(Date.now()-start));}
-            });
-          },1);
-          ricMap.set(id,timer);
-          return id;
-        });
-        def(window,'cancelIdleCallback',function cancelIdleCallback(id){
-          var t=ricMap.get(id);
-          if(t!==undefined){clearTimeout(t);ricMap.delete(id);}
-        });
-      }
-    }catch(_){}
-
-    /* 2. scheduler.postTask / scheduler.yield */
-    try{
-      if(typeof window.scheduler!=='object'||!window.scheduler){
-        def(window,'scheduler',{});
-      }
-      if(typeof window.scheduler.postTask!=='function'){
-        def(window.scheduler,'postTask',function postTask(cb,opts){
-          if(typeof cb!=='function')return Promise.reject(new TypeError('postTask requires a callback'));
-          var o=opts||{};
-          var signal=o.signal;
-          if(signal&&signal.aborted)return Promise.reject(signal.reason!==undefined?signal.reason:new DOMException('Aborted','AbortError'));
-          var delay=typeof o.delay==='number'&&o.delay>0?o.delay:0;
-          var prio=o.priority||'user-visible';
-          var prioDelay=delay||(prio==='background'?12:(prio==='user-blocking'?0:1));
-          return new Promise(function(resolve,reject){
-            var done=false;
-            var onAbort=function(){
-              if(done)return;done=true;
-              clearTimeout(tid);
-              reject(signal.reason!==undefined?signal.reason:new DOMException('Aborted','AbortError'));
-            };
-            if(signal&&signal.addEventListener)signal.addEventListener('abort',onAbort,{once:true});
-            var tid=setTimeout(function(){
-              if(done)return;done=true;
-              if(signal&&signal.removeEventListener)signal.removeEventListener('abort',onAbort);
-              try{resolve(cb());}catch(e){reject(e);}
-            },prioDelay);
-          });
-        });
-      }
-      if(typeof window.scheduler.yield!=='function'){
-        def(window.scheduler,'yield',function yieldToMain(){
-          return new Promise(function(resolve){setTimeout(resolve,0);});
-        });
-      }
-    }catch(_){}
-
-    /* 3. ReadableStream asyncIterator & values() */
-    try{
-      if(typeof ReadableStream==='function'&&ReadableStream.prototype){
-        var makeRSAsyncIter=function(options){
-          var preventCancel=!!(options&&options.preventCancel);
-          var reader=this.getReader();
-          var finished=false;
-          return{
-            next:function(){
-              if(finished)return Promise.resolve({done:true,value:undefined});
-              return reader.read().then(function(res){
-                if(res.done){finished=true;try{reader.releaseLock();}catch(_){}return{done:true,value:undefined};}
-                return{done:false,value:res.value};
-              },function(err){
-                finished=true;try{reader.releaseLock();}catch(_){}throw err;
-              });
-            },
-            'return':function(val){
-              if(finished)return Promise.resolve({done:true,value:val});
-              finished=true;
-              var finish=function(){try{reader.releaseLock();}catch(_){}return{done:true,value:val};};
-              if(!preventCancel&&typeof reader.cancel==='function'){
-                return reader.cancel(val).then(finish,finish);
-              }
-              return Promise.resolve(finish());
-            },
-            'throw':function(err){
-              finished=true;
-              try{reader.releaseLock();}catch(_){}
-              return Promise.reject(err);
-            },
-            [Symbol.asyncIterator]:function(){return this;}
-          };
-        };
-        if(typeof ReadableStream.prototype.values!=='function'){
-          def(ReadableStream.prototype,'values',makeRSAsyncIter);
-        }
-        if(typeof Symbol==='function'&&Symbol.asyncIterator&&typeof ReadableStream.prototype[Symbol.asyncIterator]!=='function'){
-          def(ReadableStream.prototype,Symbol.asyncIterator,function(){return this.values();});
-        }
-      }
-    }catch(_){}
-
-    /* 4. Promise.withResolvers & Promise.try */
-    try{
-      if(typeof Promise==='function'&&typeof Promise.withResolvers!=='function'){
-        def(Promise,'withResolvers',function withResolvers(){
-          var resolve,reject;
-          var promise=new this(function(res,rej){resolve=res;reject=rej;});
-          return{promise:promise,resolve:resolve,reject:reject};
-        });
-      }
-      if(typeof Promise==='function'&&typeof Promise.try!=='function'){
-        def(Promise,'try',function promiseTry(fn){
-          var args=Array.prototype.slice.call(arguments,1);
-          return new this(function(resolve){resolve(fn.apply(undefined,args));});
-        });
-      }
-    }catch(_){}
-
-    /* 5. Object.groupBy & Map.groupBy */
-    try{
-      if(typeof Object.groupBy!=='function'){
-        def(Object,'groupBy',function groupBy(items,cb){
-          var out=Object.create(null),idx=0;
-          for(var item of items){
-            var k=cb(item,idx++);
-            if(Object.prototype.hasOwnProperty.call(out,k))out[k].push(item);
-            else out[k]=[item];
-          }
-          return out;
-        });
-      }
-      if(typeof Map==='function'&&typeof Map.groupBy!=='function'){
-        def(Map,'groupBy',function groupBy(items,cb){
-          var out=new Map(),idx=0;
-          for(var item of items){
-            var k=cb(item,idx++),arr=out.get(k);
-            if(arr)arr.push(item);
-            else out.set(k,[item]);
-          }
-          return out;
-        });
-      }
-    }catch(_){}
-
-    /* 6. URL.parse & URL.canParse */
-    try{
-      if(typeof URL==='function'){
-        if(typeof URL.parse!=='function'){
-          def(URL,'parse',function parse(url,base){
-            try{return(arguments.length>1&&base!==undefined)?new URL(url,base):new URL(url);}catch(_){return null;}
-          });
-        }
-        if(typeof URL.canParse!=='function'){
-          def(URL,'canParse',function canParse(url,base){
-            try{if(arguments.length>1&&base!==undefined)new URL(url,base);else new URL(url);return true;}catch(_){return false;}
-          });
-        }
-      }
-    }catch(_){}
-
-    /* 7. AbortSignal.any & AbortSignal.timeout */
-    try{
-      if(typeof AbortSignal==='function'){
-        if(typeof AbortSignal.any!=='function'){
-          def(AbortSignal,'any',function any(signals){
-            var ctrl=new AbortController(),list=Array.from(signals||[]);
-            for(var i=0;i<list.length;i++){
-              if(list[i]&&list[i].aborted){ctrl.abort(list[i].reason);return ctrl.signal;}
-            }
-            var onAbort=function(ev){
-              ctrl.abort(ev&&ev.target?ev.target.reason:undefined);
-              for(var j=0;j<list.length;j++){if(list[j])list[j].removeEventListener('abort',onAbort);}
-            };
-            for(var k=0;k<list.length;k++){if(list[k])list[k].addEventListener('abort',onAbort,{once:true});}
-            return ctrl.signal;
-          });
-        }
-        if(typeof AbortSignal.timeout!=='function'){
-          def(AbortSignal,'timeout',function timeout(ms){
-            var ctrl=new AbortController();
-            setTimeout(function(){
-              var err=typeof DOMException==='function'?new DOMException('The operation timed out.','TimeoutError'):new Error('TimeoutError');
-              ctrl.abort(err);
-            },Math.max(0,Number(ms)||0));
-            return ctrl.signal;
-          });
-        }
-      }
-    }catch(_){}
-
-    /* 8. Set.prototype methods (ES2025) */
-    try{
-      if(typeof Set==='function'&&Set.prototype){
-        var toSetRecord=function(other){
-          if(!other||(typeof other!=='object'&&typeof other!=='function'))throw new TypeError('Set operation expects a Set-like object');
-          var sz=Number(other.size);
-          if(Number.isNaN(sz)||sz<0)throw new TypeError('Invalid Set-like size');
-          if(typeof other.has!=='function'||typeof other.keys!=='function')throw new TypeError('Set-like must implement has() and keys()');
-          return other;
-        };
-        var sp=Set.prototype;
-        if(typeof sp.union!=='function'){
-          def(sp,'union',function union(other){
-            var o=toSetRecord(other),res=new Set(this),it=o.keys();
-            for(var step=it.next();!step.done;step=it.next())res.add(step.value);
-            return res;
-          });
-        }
-        if(typeof sp.intersection!=='function'){
-          def(sp,'intersection',function intersection(other){
-            var o=toSetRecord(other),res=new Set();
-            if(this.size<=o.size){
-              this.forEach(function(v){if(o.has(v))res.add(v);});
-            }else{
-              var it=o.keys();
-              for(var step=it.next();!step.done;step=it.next()){if(this.has(step.value))res.add(step.value);}
-            }
-            return res;
-          });
-        }
-        if(typeof sp.difference!=='function'){
-          def(sp,'difference',function difference(other){
-            var o=toSetRecord(other),res=new Set(this);
-            if(this.size<=o.size){
-              this.forEach(function(v){if(o.has(v))res.delete(v);});
-            }else{
-              var it=o.keys();
-              for(var step=it.next();!step.done;step=it.next())res.delete(step.value);
-            }
-            return res;
-          });
-        }
-        if(typeof sp.symmetricDifference!=='function'){
-          def(sp,'symmetricDifference',function symmetricDifference(other){
-            var o=toSetRecord(other),res=new Set(this),it=o.keys();
-            for(var step=it.next();!step.done;step=it.next()){
-              if(this.has(step.value))res.delete(step.value);
-              else res.add(step.value);
-            }
-            return res;
-          });
-        }
-        if(typeof sp.isSubsetOf!=='function'){
-          def(sp,'isSubsetOf',function isSubsetOf(other){
-            var o=toSetRecord(other);
-            if(this.size>o.size)return false;
-            var ok=true;
-            this.forEach(function(v){if(ok&&!o.has(v))ok=false;});
-            return ok;
-          });
-        }
-        if(typeof sp.isSupersetOf!=='function'){
-          def(sp,'isSupersetOf',function isSupersetOf(other){
-            var o=toSetRecord(other);
-            if(this.size<o.size)return false;
-            var it=o.keys();
-            for(var step=it.next();!step.done;step=it.next()){if(!this.has(step.value))return false;}
-            return true;
-          });
-        }
-        if(typeof sp.isDisjointFrom!=='function'){
-          def(sp,'isDisjointFrom',function isDisjointFrom(other){
-            var o=toSetRecord(other);
-            if(this.size<=o.size){
-              var dis=true;
-              this.forEach(function(v){if(dis&&o.has(v))dis=false;});
-              return dis;
-            }else{
-              var it=o.keys();
-              for(var step=it.next();!step.done;step=it.next()){if(this.has(step.value))return false;}
-              return true;
-            }
-          });
-        }
-      }
-    }catch(_){}
-
-    /* 9. Iterator Helpers (ES2025) */
-    try{
-      var arrIterProto=Object.getPrototypeOf([].values());
-      var iterProto=arrIterProto?Object.getPrototypeOf(arrIterProto):null;
-      if(typeof window.Iterator!=='function'){
-        var JBIterator=function Iterator(){};
-        if(iterProto)JBIterator.prototype=iterProto;
-        def(window,'Iterator',JBIterator);
-      }
-      var IP=window.Iterator.prototype;
-      if(IP&&!IP[Symbol.iterator]){
-        def(IP,Symbol.iterator,function(){return this;});
-      }
-      var makeHelper=function(nextFn,returnFn){
-        var h=Object.create(IP||Object.prototype);
-        var done=false;
-        h.next=function(){
-          if(done)return{done:true,value:undefined};
-          var res=nextFn();
-          if(res&&res.done)done=true;
-          return res;
-        };
-        h['return']=function(){
-          if(!done){
-            done=true;
-            if(typeof returnFn==='function')try{returnFn();}catch(_){}
-          }
-          return{done:true,value:undefined};
-        };
-        h[Symbol.iterator]=function(){return this;};
-        return h;
-      };
-      var closeIter=function(it){
-        if(it&&typeof it['return']==='function'){try{it['return']();}catch(_){}}
-      };
-      if(typeof window.Iterator.from!=='function'){
-        def(window.Iterator,'from',function from(obj){
-          if(obj==null)throw new TypeError('Iterator.from requires an object or iterable');
-          if(typeof obj[Symbol.iterator]==='function'){
-            var it=obj[Symbol.iterator]();
-            if(IP&&IP.isPrototypeOf(it))return it;
-            return makeHelper(function(){return it.next();},function(){closeIter(it);});
-          }
-          if(typeof obj.next==='function'){
-            return makeHelper(function(){return obj.next();},function(){closeIter(obj);});
-          }
-          throw new TypeError('Object is not iterable or iterator-like');
-        });
-      }
-      if(IP){
-        if(typeof IP.map!=='function'){
-          def(IP,'map',function map(fn){
-            if(typeof fn!=='function')throw new TypeError('map requires a function');
-            var self=this,idx=0;
-            return makeHelper(function(){
-              var step=self.next();
-              if(step.done)return{done:true,value:undefined};
-              try{return{done:false,value:fn(step.value,idx++)};}catch(e){closeIter(self);throw e;}
-            },function(){closeIter(self);});
-          });
-        }
-        if(typeof IP.filter!=='function'){
-          def(IP,'filter',function filter(pred){
-            if(typeof pred!=='function')throw new TypeError('filter requires a function');
-            var self=this,idx=0;
-            return makeHelper(function(){
-              while(true){
-                var step=self.next();
-                if(step.done)return{done:true,value:undefined};
-                try{if(pred(step.value,idx++))return{done:false,value:step.value};}catch(e){closeIter(self);throw e;}
-              }
-            },function(){closeIter(self);});
-          });
-        }
-        if(typeof IP.take!=='function'){
-          def(IP,'take',function take(limit){
-            var n=Number(limit);
-            if(Number.isNaN(n)||n<0)throw new RangeError('take limit must be non-negative');
-            var self=this,rem=Math.floor(n);
-            return makeHelper(function(){
-              if(rem<=0){closeIter(self);return{done:true,value:undefined};}
-              rem--;
-              return self.next();
-            },function(){closeIter(self);});
-          });
-        }
-        if(typeof IP.drop!=='function'){
-          def(IP,'drop',function drop(limit){
-            var n=Number(limit);
-            if(Number.isNaN(n)||n<0)throw new RangeError('drop limit must be non-negative');
-            var self=this,rem=Math.floor(n);
-            return makeHelper(function(){
-              while(rem>0){
-                rem--;
-                var s=self.next();
-                if(s.done)return{done:true,value:undefined};
-              }
-              return self.next();
-            },function(){closeIter(self);});
-          });
-        }
-        if(typeof IP.flatMap!=='function'){
-          def(IP,'flatMap',function flatMap(fn){
-            if(typeof fn!=='function')throw new TypeError('flatMap requires a function');
-            var self=this,idx=0,inner=null;
-            return makeHelper(function(){
-              while(true){
-                if(inner){
-                  var s=inner.next();
-                  if(!s.done)return{done:false,value:s.value};
-                  inner=null;
-                }
-                var outer=self.next();
-                if(outer.done)return{done:true,value:undefined};
-                try{
-                  var mapped=fn(outer.value,idx++);
-                  inner=window.Iterator.from(mapped);
-                }catch(e){closeIter(self);throw e;}
-              }
-            },function(){closeIter(inner);closeIter(self);});
-          });
-        }
-        if(typeof IP.reduce!=='function'){
-          def(IP,'reduce',function reduce(fn){
-            if(typeof fn!=='function')throw new TypeError('reduce requires a function');
-            var hasInit=arguments.length>=2,acc=hasInit?arguments[1]:undefined,idx=0;
-            if(!hasInit){
-              var first=this.next();
-              if(first.done)throw new TypeError('Reduce of empty iterator with no initial value');
-              acc=first.value;idx=1;
-            }
-            try{
-              for(var step=this.next();!step.done;step=this.next()){
-                acc=fn(acc,step.value,idx++);
-              }
-              return acc;
-            }catch(e){closeIter(this);throw e;}
-          });
-        }
-        if(typeof IP.toArray!=='function'){
-          def(IP,'toArray',function toArray(){
-            var out=[];
-            for(var step=this.next();!step.done;step=this.next())out.push(step.value);
-            return out;
-          });
-        }
-        if(typeof IP.forEach!=='function'){
-          def(IP,'forEach',function forEach(fn){
-            if(typeof fn!=='function')throw new TypeError('forEach requires a function');
-            var idx=0;
-            try{
-              for(var step=this.next();!step.done;step=this.next())fn(step.value,idx++);
-            }catch(e){closeIter(this);throw e;}
-          });
-        }
-        if(typeof IP.some!=='function'){
-          def(IP,'some',function some(pred){
-            if(typeof pred!=='function')throw new TypeError('some requires a function');
-            var idx=0;
-            try{
-              for(var step=this.next();!step.done;step=this.next()){
-                if(pred(step.value,idx++)){closeIter(this);return true;}
-              }
-              return false;
-            }catch(e){closeIter(this);throw e;}
-          });
-        }
-        if(typeof IP.every!=='function'){
-          def(IP,'every',function every(pred){
-            if(typeof pred!=='function')throw new TypeError('every requires a function');
-            var idx=0;
-            try{
-              for(var step=this.next();!step.done;step=this.next()){
-                if(!pred(step.value,idx++)){closeIter(this);return false;}
-              }
-              return true;
-            }catch(e){closeIter(this);throw e;}
-          });
-        }
-        if(typeof IP.find!=='function'){
-          def(IP,'find',function find(pred){
-            if(typeof pred!=='function')throw new TypeError('find requires a function');
-            var idx=0;
-            try{
-              for(var step=this.next();!step.done;step=this.next()){
-                if(pred(step.value,idx++)){closeIter(this);return step.value;}
-              }
-              return undefined;
-            }catch(e){closeIter(this);throw e;}
-          });
-        }
-      }
-    }catch(_){}
-
-    /* 10. Array.prototype immutable & search methods */
-    try{
-      var AP=Array.prototype;
-      if(typeof AP.at!=='function'){
-        def(AP,'at',function at(n){
-          var len=this.length>>>0,k=Math.trunc(Number(n))||0;
-          if(k<0)k+=len;
-          return(k<0||k>=len)?undefined:this[k];
-        });
-      }
-      if(typeof AP.findLast!=='function'){
-        def(AP,'findLast',function findLast(pred,thisArg){
-          for(var i=this.length-1;i>=0;i--){if(pred.call(thisArg,this[i],i,this))return this[i];}
-          return undefined;
-        });
-      }
-      if(typeof AP.findLastIndex!=='function'){
-        def(AP,'findLastIndex',function findLastIndex(pred,thisArg){
-          for(var i=this.length-1;i>=0;i--){if(pred.call(thisArg,this[i],i,this))return i;}
-          return -1;
-        });
-      }
-      if(typeof AP.toReversed!=='function'){
-        def(AP,'toReversed',function toReversed(){return Array.prototype.slice.call(this).reverse();});
-      }
-      if(typeof AP.toSorted!=='function'){
-        def(AP,'toSorted',function toSorted(cmp){return Array.prototype.slice.call(this).sort(cmp);});
-      }
-      if(typeof AP.toSpliced!=='function'){
-        def(AP,'toSpliced',function toSpliced(){
-          var copy=Array.prototype.slice.call(this);
-          Array.prototype.splice.apply(copy,arguments);
-          return copy;
-        });
-      }
-      if(typeof AP.with!=='function'){
-        def(AP,'with',function arrayWith(index,value){
-          var len=this.length>>>0,k=Math.trunc(Number(index))||0;
-          if(k<0)k+=len;
-          if(k<0||k>=len)throw new RangeError('Invalid index');
-          var copy=Array.prototype.slice.call(this);
-          copy[k]=value;
-          return copy;
-        });
-      }
-    }catch(_){}
-
-    /* 11. RegExp.escape (ES2025) */
-    try{
-      if(typeof RegExp==='function'&&typeof RegExp.escape!=='function'){
-        var SYNTAX_RE=/[\\^$.*+?()[\]{}|/]/;
-        var CTRL_MAP={'\t':'\\t','\n':'\\n','\u000B':'\\v','\f':'\\f','\r':'\\r'};
-        var OTHER_ESC=new Set([' ','-',',',';','<','=','>','!','#','%','&',':','@','~','`','"',"'"]);
-        def(RegExp,'escape',function escape(str){
-          if(typeof str!=='string')throw new TypeError('RegExp.escape requires a string');
-          var out='',i=0;
-          for(var ch of str){
-            var cp=ch.codePointAt(0);
-            if(i===0&&((cp>=0x30&&cp<=0x39)||(cp>=0x41&&cp<=0x5A)||(cp>=0x61&&cp<=0x7A))){
-              out+='\\x'+cp.toString(16).padStart(2,'0');
-            }else if(CTRL_MAP[ch]){
-              out+=CTRL_MAP[ch];
-            }else if(SYNTAX_RE.test(ch)){
-              out+='\\'+ch;
-            }else if(OTHER_ESC.has(ch)){
-              out+='\\x'+cp.toString(16).padStart(2,'0');
-            }else if(cp<0x20||(cp>=0x7F&&cp<=0xA0)){
-              out+='\\x'+cp.toString(16).padStart(2,'0');
-            }else{
-              out+=ch;
-            }
-            i++;
-          }
-          return out;
-        });
-      }
-    }catch(_){}
-
-    /* 12. Error.isError */
-    try{
-      if(typeof Error==='function'&&typeof Error.isError!=='function'){
-        def(Error,'isError',function isError(arg){
-          if(!arg||typeof arg!=='object')return false;
-          if(arg instanceof Error)return true;
-          var tag=Object.prototype.toString.call(arg);
-          return tag==='[object Error]'||tag==='[object DOMException]';
-        });
-      }
-    }catch(_){}
-
-    /* 13. Uint8Array.fromBase64 / toBase64 / fromHex / toHex */
-    try{
-      if(typeof Uint8Array==='function'){
-        var B64_STD='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-        var B64_URL='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
-        if(typeof Uint8Array.prototype.toBase64!=='function'){
-          def(Uint8Array.prototype,'toBase64',function toBase64(opts){
-            var o=opts||{};
-            var alpha=o.alphabet==='base64url'?B64_URL:B64_STD;
-            var omitPad=!!o.omitPadding;
-            var out='',len=this.length;
-            for(var i=0;i<len;i+=3){
-              var b0=this[i],has1=i+1<len,has2=i+2<len;
-              var b1=has1?this[i+1]:0,b2=has2?this[i+2]:0;
-              var n=(b0<<16)|(b1<<8)|b2;
-              out+=alpha[(n>>18)&63]+alpha[(n>>12)&63];
-              out+=has1?alpha[(n>>6)&63]:(omitPad?'':'=');
-              out+=has2?alpha[n&63]:(omitPad?'':'=');
-            }
-            return out;
-          });
-        }
-        if(typeof Uint8Array.fromBase64!=='function'){
-          def(Uint8Array,'fromBase64',function fromBase64(str,opts){
-            if(typeof str!=='string')throw new TypeError('fromBase64 requires a string');
-            var o=opts||{};
-            var alpha=o.alphabet==='base64url'?B64_URL:B64_STD;
-            var clean=str.replace(/[\t\n\f\r ]+/g,'').replace(/=+$/,'');
-            var bytes=[];
-            for(var i=0;i<clean.length;i+=4){
-              var c0=alpha.indexOf(clean[i]);
-              var c1=i+1<clean.length?alpha.indexOf(clean[i+1]):-1;
-              if(c0<0||c1<0)throw new SyntaxError('Invalid base64');
-              var c2=i+2<clean.length?alpha.indexOf(clean[i+2]):-1;
-              var c3=i+3<clean.length?alpha.indexOf(clean[i+3]):-1;
-              bytes.push((c0<<2)|(c1>>4));
-              if(c2>=0){
-                bytes.push(((c1&15)<<4)|(c2>>2));
-                if(c3>=0)bytes.push(((c2&3)<<6)|c3);
-              }
-            }
-            return new Uint8Array(bytes);
-          });
-        }
-        if(typeof Uint8Array.prototype.toHex!=='function'){
-          def(Uint8Array.prototype,'toHex',function toHex(){
-            var out='';
-            for(var i=0;i<this.length;i++){out+=this[i].toString(16).padStart(2,'0');}
-            return out;
-          });
-        }
-        if(typeof Uint8Array.fromHex!=='function'){
-          def(Uint8Array,'fromHex',function fromHex(str){
-            if(typeof str!=='string')throw new TypeError('fromHex requires a string');
-            if(str.length%2!==0||!/^[0-9a-fA-F]*$/.test(str))throw new SyntaxError('Invalid hex string');
-            var out=new Uint8Array(str.length/2);
-            for(var i=0;i<str.length;i+=2){out[i/2]=parseInt(str.slice(i,i+2),16);}
-            return out;
-          });
-        }
-      }
-    }catch(_){}
-    })();
-    """#
-
-    static func compatPolyfillScript() -> WKUserScript {
+    static func makeCompatUserScript() -> WKUserScript {
         return WKUserScript(
-            source: modernWebCompatJS,
+            source: polyfillJavaScript,
             injectionTime: .atDocumentStart,
             forMainFrameOnly: false,
             in: .page
         )
     }
 
-    static func scrollRatioScript() -> WKUserScript {
-        let js = #"""
-        (function(){
-        'use strict';
-        if(window.__jbScrollRatioInstalled)return;
-        window.__jbScrollRatioInstalled=true;
-        window.__jbLastImgSrc='';
-        window.addEventListener('touchstart',function(ev){
-          try{
-            var t=ev&&ev.target;
-            if(t&&t.tagName==='IMG'&&t.currentSrc){window.__jbLastImgSrc=t.currentSrc;}
-            else if(t&&t.tagName==='IMG'&&t.src){window.__jbLastImgSrc=t.src;}
-            else{window.__jbLastImgSrc='';}
-          }catch(_){}
-        },{capture:true,passive:true});
-        window.__jbGetScrollRatio=function(){
-          try{
-            var se=document.scrollingElement||document.documentElement||document.body;
-            if(!se)return 0;
-            var maxScroll=Math.max(1,(se.scrollHeight||0)-(window.innerHeight||0));
-            if(maxScroll<=1)return 0;
-            var y=window.pageYOffset||se.scrollTop||0;
-            return Math.max(0,Math.min(1,y/maxScroll));
-          }catch(_){return 0;}
-        };
-        window.__jbSetScrollRatio=function(ratio){
-          try{
-            var r=Number(ratio);
-            if(!isFinite(r)||r<=0.005)return;
-            var apply=function(){
-              var se=document.scrollingElement||document.documentElement||document.body;
-              if(!se)return;
-              var maxScroll=Math.max(0,(se.scrollHeight||0)-(window.innerHeight||0));
-              if(maxScroll>20)window.scrollTo(0,Math.round(maxScroll*Math.min(1,r)));
-            };
-            apply();
-            setTimeout(apply,180);
-            setTimeout(apply,600);
-          }catch(_){}
-        };
-        })();
-        """#
+    static func makeInteractionHelperUserScript() -> WKUserScript {
         return WKUserScript(
-            source: js,
+            source: interactionHelperJavaScript,
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true,
             in: .page
         )
     }
 
-    static func inputContrastFixScript() -> WKUserScript {
-        let js = #"""
-        (function(){
-        'use strict';
-        if(window.__jbContrastFixInstalled)return;
-        window.__jbContrastFixInstalled=true;
-        var SKIP_TYPES={hidden:1,checkbox:1,radio:1,button:1,submit:1,reset:1,image:1,file:1,range:1,color:1};
-        var patched=new WeakMap();
-        function isTextInput(el){
-          if(!el||el.nodeType!==1)return false;
-          var tag=el.tagName;
-          if(tag==='TEXTAREA')return true;
-          if(tag==='INPUT'){var t=(el.getAttribute('type')||'text').toLowerCase();return !SKIP_TYPES[t];}
-          return false;
-        }
-        function parseColor(str){
-          if(!str||typeof str!=='string')return null;
-          str=str.trim().toLowerCase();
-          if(str==='transparent')return{r:0,g:0,b:0,a:0};
-          var m=str.match(/^rgba?\(([^)]+)\)$/);
-          if(m){
-            var body=m[1].trim(),alpha=1,slash=body.split('/');
-            if(slash.length===2){
-              var aStr=slash[1].trim();
-              alpha=aStr.endsWith('%')?parseFloat(aStr)/100:parseFloat(aStr);
-              body=slash[0].trim();
-            }
-            var parts=body.indexOf(',')!==-1?body.split(','):body.split(/\s+/);
-            if(parts.length<3)return null;
-            var r=parseFloat(parts[0]),g=parseFloat(parts[1]),b=parseFloat(parts[2]);
-            if(parts.length>=4&&slash.length===1){
-              var a4=parts[3].trim();
-              alpha=a4.endsWith('%')?parseFloat(a4)/100:parseFloat(a4);
-            }
-            if(isNaN(r)||isNaN(g)||isNaN(b)||isNaN(alpha))return null;
-            return{r:Math.max(0,Math.min(255,r)),g:Math.max(0,Math.min(255,g)),b:Math.max(0,Math.min(255,b)),a:Math.max(0,Math.min(1,alpha))};
-          }
-          return null;
-        }
-        function compositeOver(fg,bg){
-          var a=fg.a;
-          return{r:fg.r*a+bg.r*(1-a),g:fg.g*a+bg.g*(1-a),b:fg.b*a+bg.b*(1-a),a:1};
-        }
-        function baseCanvasColor(){
-          try{
-            var isDark=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches;
-            if(isDark&&document.documentElement){
-              var cs=(getComputedStyle(document.documentElement).colorScheme||'').toLowerCase();
-              if(cs.indexOf('dark')!==-1&&cs!=='only light')return{r:18,g:18,b:18,a:1};
-            }
-          }catch(_){}
-          return{r:255,g:255,b:255,a:1};
-        }
-        function effectiveBackground(el){
-          var layers=[],node=el,depth=0;
-          while(node&&node.nodeType===1&&depth<40){
-            var bg=parseColor(getComputedStyle(node).backgroundColor);
-            if(bg&&bg.a>0.01){layers.push(bg);if(bg.a>=0.99)break;}
-            var next=node.parentElement;
-            if(!next&&node.getRootNode){var rn=node.getRootNode();if(rn&&rn.host)next=rn.host;}
-            node=next;depth++;
-          }
-          var cur=(layers.length>0&&layers[layers.length-1].a>=0.99)?layers.pop():baseCanvasColor();
-          for(var i=layers.length-1;i>=0;i--){cur=compositeOver(layers[i],cur);}
-          return cur;
-        }
-        function luminance(c){
-          function lin(v){v/=255;return v<=0.03928?v/12.92:Math.pow((v+0.055)/1.055,2.4);}
-          return 0.2126*lin(c.r)+0.7152*lin(c.g)+0.0722*lin(c.b);
-        }
-        function contrastRatio(c1,c2){
-          var l1=luminance(c1),l2=luminance(c2);
-          return(Math.max(l1,l2)+0.05)/(Math.min(l1,l2)+0.05);
-        }
-        function checkAndFix(el){
-          try{
-            if(!isTextInput(el))return;
-            var cs=getComputedStyle(el);
-            if(!cs||cs.display==='none'||cs.visibility==='hidden')return;
-            var rect=el.getBoundingClientRect();
-            if(rect.width<=2||rect.height<=2)return;
-            var rawColor=parseColor(cs.color),rawFill=parseColor(cs.getPropertyValue('-webkit-text-fill-color'));
-            var fg=rawFill||rawColor;if(!fg)return;
-            var bg=effectiveBackground(el),effFg=(fg.a<0.99)?compositeOver(fg,bg):fg;
-            if(contrastRatio(effFg,bg)<2.6){
-              if(!patched.has(el))patched.set(el,true);
-              var target=luminance(bg)>0.35?'#111827':'#f8fafc';
-              el.style.setProperty('color',target,'important');
-              el.style.setProperty('-webkit-text-fill-color',target,'important');
-              el.style.setProperty('caret-color',target,'important');
-            }
-          }catch(_){}
-        }
-        document.addEventListener('focusin',function(ev){
-          var t=ev?ev.target:null;
-          if(!isTextInput(t))return;
-          checkAndFix(t);
-          requestAnimationFrame(function(){checkAndFix(t);});
-        },true);
-        window.__jbRecheckInputs=function(){
-          if(document.activeElement)checkAndFix(document.activeElement);
-        };
-        })();
-        """#
-        return WKUserScript(
-            source: js,
-            injectionTime: .atDocumentEnd,
-            forMainFrameOnly: false,
-            in: .defaultClient
-        )
-    }
+    // MARK: - ES2023 ~ ES2026 Zero-Overhead Polyfill Engine
 
-    static func memoryReliefHelperScript() -> WKUserScript {
-        let js = #"""
-        (function(){
-        'use strict';
-        if(window.__jbMemReliefInstalled)return;
-        window.__jbMemReliefInstalled=true;
-        window.__jbTrimPageMemory=function(opts){
-          try{
-            var o=opts||{};
-            if(window.performance){
-              if(typeof performance.clearResourceTimings==='function')performance.clearResourceTimings();
-              if(o.aggressive){
-                if(typeof performance.clearMarks==='function')performance.clearMarks();
-                if(typeof performance.clearMeasures==='function')performance.clearMeasures();
-              }
-            }
-            if(o.aggressive&&typeof console!=='undefined'&&console&&typeof console.clear==='function'){
-              try{console.clear();}catch(_){}
-            }
-            if(o.hiddenTab&&window.getSelection){
-              var ae=document.activeElement;
-              var tag=ae&&ae.tagName?ae.tagName:'';
-              var editing=!!(ae&&(tag==='INPUT'||tag==='TEXTAREA'||ae.isContentEditable));
-              if(!editing){
-                var sel=window.getSelection();
-                if(sel&&sel.rangeCount>0&&sel.isCollapsed){sel.removeAllRanges();}
-              }
-            }
-          }catch(_){}
-        };
-        })();
-        """#
-        return WKUserScript(
-            source: js,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: false,
-            in: .page
-        )
-    }
+    static let polyfillJavaScript: String = #"""
+(function() {
+  'use strict';
+  var g = typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : self);
+  if (!g || g.__jbWebCompatApplied) return;
+  try {
+    Object.defineProperty(g, '__jbWebCompatApplied', { value: true, configurable: false, enumerable: false, writable: false });
+  } catch (_) {
+    g.__jbWebCompatApplied = true;
+  }
 
-    static func diagnosticJSErrorScript() -> WKUserScript {
-        let js = #"""
-        (function(){
-        'use strict';
-        if(window.__jbDiagInstalled)return;
-        window.__jbDiagInstalled=true;
-        var count=0;
-        function post(kind,msg){
-          if(count>=25)return;
-          count++;
-          try{
-            if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.jbDiag){
-              window.webkit.messageHandlers.jbDiag.postMessage({k:kind,m:String(msg||'')});
-            }
-          }catch(_){}
-        }
-        window.addEventListener('error',function(ev){
-          var m=(ev&&ev.message?ev.message:'error')+(ev&&ev.filename?' @'+ev.filename+':'+(ev.lineno||0):'');
-          post('error',m);
+  function def(target, name, fn) {
+    if (!target || (name in target && typeof target[name] === 'function')) return;
+    try {
+      Object.defineProperty(target, name, {
+        value: fn,
+        writable: true,
+        configurable: true,
+        enumerable: false
+      });
+    } catch (_) {}
+  }
+
+  // 1. Object.hasOwn & structuredClone & crypto.randomUUID (iOS 15.0-15.3 safety net)
+  def(Object, 'hasOwn', function hasOwn(obj, prop) {
+    if (obj == null) throw new TypeError('Cannot convert undefined or null to object');
+    return Object.prototype.hasOwnProperty.call(Object(obj), prop);
+  });
+
+  if (typeof g.structuredClone !== 'function') {
+    def(g, 'structuredClone', function structuredClone(val) {
+      if (val === undefined || val === null || typeof val !== 'object') return val;
+      if (val instanceof Date) return new Date(val.getTime());
+      if (val instanceof RegExp) return new RegExp(val.source, val.flags);
+      if (val instanceof Map) {
+        var m = new Map();
+        val.forEach(function(v, k) { m.set(structuredClone(k), structuredClone(v)); });
+        return m;
+      }
+      if (val instanceof Set) {
+        var s = new Set();
+        val.forEach(function(v) { s.add(structuredClone(v)); });
+        return s;
+      }
+      if (ArrayBuffer.isView(val)) {
+        return new val.constructor(val.buffer.slice(val.byteOffset, val.byteOffset + val.byteLength));
+      }
+      if (val instanceof ArrayBuffer) return val.slice(0);
+      return JSON.parse(JSON.stringify(val));
+    });
+  }
+
+  if (g.crypto && typeof g.crypto.randomUUID !== 'function' && typeof g.crypto.getRandomValues === 'function') {
+    def(g.crypto, 'randomUUID', function randomUUID() {
+      var b = new Uint8Array(16);
+      g.crypto.getRandomValues(b);
+      b[6] = (b[6] & 0x0f) | 0x40;
+      b[8] = (b[8] & 0x3f) | 0x80;
+      var h = [];
+      for (var i = 0; i < 16; i++) h.push((b[i] + 0x100).toString(16).slice(1));
+      return h[0]+h[1]+h[2]+h[3]+'-'+h[4]+h[5]+'-'+h[6]+h[7]+'-'+h[8]+h[9]+'-'+h[10]+h[11]+h[12]+h[13]+h[14]+h[15];
+    });
+  }
+
+  // 2. requestIdleCallback / cancelIdleCallback & scheduler.postTask / scheduler.yield
+  var nowFn = (g.performance && typeof g.performance.now === 'function')
+    ? function() { return g.performance.now(); }
+    : function() { return Date.now(); };
+
+  if (typeof g.requestIdleCallback !== 'function') {
+    def(g, 'requestIdleCallback', function requestIdleCallback(cb, opts) {
+      if (typeof cb !== 'function') throw new TypeError('Callback must be a function');
+      var start = nowFn();
+      var timeout = (opts && typeof opts.timeout === 'number' && opts.timeout > 0) ? opts.timeout : 0;
+      var delay = timeout > 0 ? Math.min(timeout, 24) : 1;
+      return setTimeout(function() {
+        var didTimeout = timeout > 0 && (nowFn() - start) >= timeout;
+        cb({
+          didTimeout: didTimeout,
+          timeRemaining: function() {
+            return didTimeout ? 0 : Math.max(0, 16.6 - (nowFn() - start));
+          }
         });
-        window.addEventListener('unhandledrejection',function(ev){
-          var r=ev?ev.reason:null;
-          post('promise',r?(r.message||String(r)):'unhandledrejection');
-        });
-        })();
-        """#
-        return WKUserScript(
-            source: js,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: false,
-            in: .page
-        )
+      }, delay);
+    });
+    def(g, 'cancelIdleCallback', function cancelIdleCallback(id) {
+      clearTimeout(id);
+    });
+  }
+
+  if (!g.scheduler || typeof g.scheduler !== 'object') {
+    try {
+      Object.defineProperty(g, 'scheduler', { value: {}, writable: true, configurable: true, enumerable: true });
+    } catch (_) {
+      g.scheduler = {};
     }
+  }
+  if (g.scheduler) {
+    def(g.scheduler, 'yield', function yieldTask() {
+      return new Promise(function(resolve) { setTimeout(resolve, 0); });
+    });
+    def(g.scheduler, 'postTask', function postTask(cb, options) {
+      var opts = options || {};
+      var signal = opts.signal;
+      var delay = (typeof opts.delay === 'number' && opts.delay > 0) ? opts.delay : 0;
+      var prio = opts.priority || 'user-visible';
+      if (delay === 0 && prio === 'background') delay = 4;
+      return new Promise(function(resolve, reject) {
+        if (signal && signal.aborted) {
+          reject(signal.reason !== undefined ? signal.reason : new DOMException('The operation was aborted.', 'AbortError'));
+          return;
+        }
+        var timerId = null;
+        var onAbort = function() {
+          if (timerId !== null) clearTimeout(timerId);
+          reject(signal.reason !== undefined ? signal.reason : new DOMException('The operation was aborted.', 'AbortError'));
+        };
+        if (signal && typeof signal.addEventListener === 'function') {
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+        timerId = setTimeout(function() {
+          if (signal && typeof signal.removeEventListener === 'function') {
+            signal.removeEventListener('abort', onAbort);
+          }
+          try {
+            resolve(cb());
+          } catch (err) {
+            reject(err);
+          }
+        }, delay);
+      });
+    });
+  }
+
+  // 3. ReadableStream.prototype.values & [Symbol.asyncIterator] (AI streaming SSE/fetch support)
+  if (typeof g.ReadableStream === 'function' && g.ReadableStream.prototype && typeof Symbol !== 'undefined' && Symbol.asyncIterator) {
+    var rsProto = g.ReadableStream.prototype;
+    if (typeof rsProto.values !== 'function') {
+      def(rsProto, 'values', function values(options) {
+        var preventCancel = !!(options && options.preventCancel);
+        var stream = this;
+        var reader = stream.getReader();
+        var doneFlag = false;
+        var iter = {
+          next: function() {
+            if (doneFlag) return Promise.resolve({ value: undefined, done: true });
+            return reader.read().then(function(res) {
+              if (res.done) {
+                doneFlag = true;
+                try { reader.releaseLock(); } catch (_) {}
+                return { value: undefined, done: true };
+              }
+              return { value: res.value, done: false };
+            }, function(err) {
+              doneFlag = true;
+              try { reader.releaseLock(); } catch (_) {}
+              throw err;
+            });
+          },
+          return: function(val) {
+            if (!doneFlag) {
+              doneFlag = true;
+              if (!preventCancel) {
+                return Promise.resolve(reader.cancel(val)).then(function() {
+                  try { reader.releaseLock(); } catch (_) {}
+                  return { value: val, done: true };
+                });
+              }
+              try { reader.releaseLock(); } catch (_) {}
+            }
+            return Promise.resolve({ value: val, done: true });
+          }
+        };
+        iter[Symbol.asyncIterator] = function() { return this; };
+        return iter;
+      });
+    }
+    if (typeof rsProto[Symbol.asyncIterator] !== 'function') {
+      def(rsProto, Symbol.asyncIterator, rsProto.values);
+    }
+  }
+
+  // 4. Promise.withResolvers & Promise.try
+  def(Promise, 'withResolvers', function withResolvers() {
+    var resolve, reject;
+    var promise = new this(function(res, rej) {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise: promise, resolve: resolve, reject: reject };
+  });
+
+  def(Promise, 'try', function promiseTry(fn) {
+    var C = typeof this === 'function' ? this : Promise;
+    var args = Array.prototype.slice.call(arguments, 1);
+    return new C(function(resolve) {
+      resolve(fn.apply(undefined, args));
+    });
+  });
+
+  // 5. Object.groupBy & Map.groupBy
+  def(Object, 'groupBy', function groupBy(items, callbackFn) {
+    if (items == null) throw new TypeError('Object.groupBy requires an iterable');
+    if (typeof callbackFn !== 'function') throw new TypeError('callbackFn must be a function');
+    var out = Object.create(null);
+    var k = 0;
+    for (var item of items) {
+      var key = String(callbackFn(item, k++));
+      if (out[key] === undefined) out[key] = [item];
+      else out[key].push(item);
+    }
+    return out;
+  });
+
+  if (typeof Map === 'function') {
+    def(Map, 'groupBy', function groupBy(items, callbackFn) {
+      if (items == null) throw new TypeError('Map.groupBy requires an iterable');
+      if (typeof callbackFn !== 'function') throw new TypeError('callbackFn must be a function');
+      var map = new Map();
+      var k = 0;
+      for (var item of items) {
+        var key = callbackFn(item, k++);
+        var bucket = map.get(key);
+        if (bucket === undefined) map.set(key, [item]);
+        else bucket.push(item);
+      }
+      return map;
+    });
+  }
+
+  // 6. URL.canParse & URL.parse
+  if (typeof URL === 'function') {
+    def(URL, 'canParse', function canParse(url, base) {
+      try {
+        if (base !== undefined) new URL(url, base);
+        else new URL(url);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    });
+    def(URL, 'parse', function parse(url, base) {
+      try {
+        return base !== undefined ? new URL(url, base) : new URL(url);
+      } catch (_) {
+        return null;
+      }
+    });
+  }
+
+  // 7. AbortSignal.timeout & AbortSignal.any
+  if (typeof AbortSignal === 'function' && typeof AbortController === 'function') {
+    def(AbortSignal, 'timeout', function timeout(ms) {
+      var ctrl = new AbortController();
+      setTimeout(function() {
+        var reason;
+        try {
+          reason = new DOMException('The operation timed out.', 'TimeoutError');
+        } catch (_) {
+          reason = new Error('TimeoutError');
+          reason.name = 'TimeoutError';
+        }
+        ctrl.abort(reason);
+      }, Number(ms) || 0);
+      return ctrl.signal;
+    });
+
+    def(AbortSignal, 'any', function any(signals) {
+      if (signals == null || typeof signals[Symbol.iterator] !== 'function') {
+        throw new TypeError('AbortSignal.any requires an iterable of AbortSignals');
+      }
+      var list = Array.from(signals);
+      var ctrl = new AbortController();
+      for (var i = 0; i < list.length; i++) {
+        var sig = list[i];
+        if (!sig) continue;
+        if (sig.aborted) {
+          ctrl.abort(sig.reason);
+          return ctrl.signal;
+        }
+      }
+      var listeners = [];
+      var cleanup = function() {
+        for (var j = 0; j < listeners.length; j++) {
+          listeners[j].s.removeEventListener('abort', listeners[j].fn);
+        }
+        listeners.length = 0;
+      };
+      for (var k = 0; k < list.length; k++) {
+        (function(s) {
+          if (!s || typeof s.addEventListener !== 'function') return;
+          var fn = function() {
+            cleanup();
+            ctrl.abort(s.reason);
+          };
+          listeners.push({ s: s, fn: fn });
+          s.addEventListener('abort', fn, { once: true });
+        })(list[k]);
+      }
+      return ctrl.signal;
+    });
+  }
+
+  // 8. ES2025 Set.prototype methods
+  if (typeof Set === 'function' && Set.prototype) {
+    var sp = Set.prototype;
+    var toSetLike = function(other) {
+      if (other instanceof Set) return other;
+      if (other && typeof other === 'object' && typeof other.has === 'function' && typeof other.keys === 'function') {
+        return other;
+      }
+      throw new TypeError('Argument must be a Set or Set-like object');
+    };
+    def(sp, 'union', function union(other) {
+      var o = toSetLike(other);
+      var res = new Set(this);
+      var it = o.keys();
+      for (var step = it.next(); !step.done; step = it.next()) res.add(step.value);
+      return res;
+    });
+    def(sp, 'intersection', function intersection(other) {
+      var o = toSetLike(other);
+      var res = new Set();
+      this.forEach(function(v) { if (o.has(v)) res.add(v); });
+      return res;
+    });
+    def(sp, 'difference', function difference(other) {
+      var o = toSetLike(other);
+      var res = new Set();
+      this.forEach(function(v) { if (!o.has(v)) res.add(v); });
+      return res;
+    });
+    def(sp, 'symmetricDifference', function symmetricDifference(other) {
+      var o = toSetLike(other);
+      var res = new Set(this);
+      var it = o.keys();
+      for (var step = it.next(); !step.done; step = it.next()) {
+        var v = step.value;
+        if (this.has(v)) res.delete(v);
+        else res.add(v);
+      }
+      return res;
+    });
+    def(sp, 'isSubsetOf', function isSubsetOf(other) {
+      var o = toSetLike(other);
+      if (typeof o.size === 'number' && this.size > o.size) return false;
+      var it = this.values();
+      for (var step = it.next(); !step.done; step = it.next()) {
+        if (!o.has(step.value)) return false;
+      }
+      return true;
+    });
+    def(sp, 'isSupersetOf', function isSupersetOf(other) {
+      var o = toSetLike(other);
+      if (typeof o.size === 'number' && this.size < o.size) return false;
+      var it = o.keys();
+      for (var step = it.next(); !step.done; step = it.next()) {
+        if (!this.has(step.value)) return false;
+      }
+      return true;
+    });
+    def(sp, 'isDisjointFrom', function isDisjointFrom(other) {
+      var o = toSetLike(other);
+      var it = this.values();
+      for (var step = it.next(); !step.done; step = it.next()) {
+        if (o.has(step.value)) return false;
+      }
+      return true;
+    });
+  }
+
+  // 9. ES2025 Iterator Helpers (Iterator.from & IteratorPrototype methods)
+  try {
+    var iterProto = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
+    if (iterProto) {
+      var closeIter = function(it) {
+        if (it && typeof it.return === 'function') {
+          try { it.return(); } catch (_) {}
+        }
+      };
+      var wrapGen = function(genFn) {
+        return genFn;
+      };
+      def(iterProto, 'map', wrapGen(function* map(mapper) {
+        if (typeof mapper !== 'function') throw new TypeError('mapper must be a function');
+        var i = 0;
+        var it = this;
+        try {
+          while (true) {
+            var step = it.next();
+            if (step.done) return;
+            yield mapper(step.value, i++);
+          }
+        } catch (e) {
+          closeIter(it);
+          throw e;
+        }
+      }));
+      def(iterProto, 'filter', wrapGen(function* filter(predicate) {
+        if (typeof predicate !== 'function') throw new TypeError('predicate must be a function');
+        var i = 0;
+        var it = this;
+        try {
+          while (true) {
+            var step = it.next();
+            if (step.done) return;
+            if (predicate(step.value, i++)) yield step.value;
+          }
+        } catch (e) {
+          closeIter(it);
+          throw e;
+        }
+      }));
+      def(iterProto, 'take', wrapGen(function* take(limit) {
+        var rem = Math.floor(Number(limit));
+        if (Number.isNaN(rem) || rem < 0) throw new RangeError('Invalid take limit');
+        var it = this;
+        try {
+          while (rem > 0) {
+            rem--;
+            var step = it.next();
+            if (step.done) return;
+            yield step.value;
+          }
+          closeIter(it);
+        } catch (e) {
+          closeIter(it);
+          throw e;
+        }
+      }));
+      def(iterProto, 'drop', wrapGen(function* drop(limit) {
+        var rem = Math.floor(Number(limit));
+        if (Number.isNaN(rem) || rem < 0) throw new RangeError('Invalid drop limit');
+        var it = this;
+        try {
+          while (rem > 0) {
+            rem--;
+            var skip = it.next();
+            if (skip.done) return;
+          }
+          while (true) {
+            var step = it.next();
+            if (step.done) return;
+            yield step.value;
+          }
+        } catch (e) {
+          closeIter(it);
+          throw e;
+        }
+      }));
+      def(iterProto, 'flatMap', wrapGen(function* flatMap(mapper) {
+        if (typeof mapper !== 'function') throw new TypeError('mapper must be a function');
+        var i = 0;
+        var it = this;
+        try {
+          while (true) {
+            var step = it.next();
+            if (step.done) return;
+            var mapped = mapper(step.value, i++);
+            if (mapped != null && typeof mapped[Symbol.iterator] === 'function') {
+              yield* mapped;
+            } else if (mapped != null && typeof mapped.next === 'function') {
+              while (true) {
+                var inner = mapped.next();
+                if (inner.done) break;
+                yield inner.value;
+              }
+            } else {
+              throw new TypeError('Iterator.prototype.flatMap mapper must return an iterable or iterator');
+            }
+          }
+        } catch (e) {
+          closeIter(it);
+          throw e;
+        }
+      }));
+      def(iterProto, 'reduce', function reduce(reducer) {
+        if (typeof reducer !== 'function') throw new TypeError('reducer must be a function');
+        var hasInit = arguments.length >= 2;
+        var acc = arguments[1];
+        var i = 0;
+        var it = this;
+        if (!hasInit) {
+          var first = it.next();
+          if (first.done) throw new TypeError('Reduce of empty iterator with no initial value');
+          acc = first.value;
+          i = 1;
+        }
+        try {
+          while (true) {
+            var step = it.next();
+            if (step.done) return acc;
+            acc = reducer(acc, step.value, i++);
+          }
+        } catch (e) {
+          closeIter(it);
+          throw e;
+        }
+      });
+      def(iterProto, 'toArray', function toArray() {
+        var out = [];
+        while (true) {
+          var step = this.next();
+          if (step.done) return out;
+          out.push(step.value);
+        }
+      });
+      def(iterProto, 'forEach', function forEach(fn) {
+        if (typeof fn !== 'function') throw new TypeError('fn must be a function');
+        var i = 0;
+        try {
+          while (true) {
+            var step = this.next();
+            if (step.done) return;
+            fn(step.value, i++);
+          }
+        } catch (e) {
+          closeIter(this);
+          throw e;
+        }
+      });
+      def(iterProto, 'some', function some(predicate) {
+        if (typeof predicate !== 'function') throw new TypeError('predicate must be a function');
+        var i = 0;
+        try {
+          while (true) {
+            var step = this.next();
+            if (step.done) return false;
+            if (predicate(step.value, i++)) {
+              closeIter(this);
+              return true;
+            }
+          }
+        } catch (e) {
+          closeIter(this);
+          throw e;
+        }
+      });
+      def(iterProto, 'every', function every(predicate) {
+        if (typeof predicate !== 'function') throw new TypeError('predicate must be a function');
+        var i = 0;
+        try {
+          while (true) {
+            var step = this.next();
+            if (step.done) return true;
+            if (!predicate(step.value, i++)) {
+              closeIter(this);
+              return false;
+            }
+          }
+        } catch (e) {
+          closeIter(this);
+          throw e;
+        }
+      });
+      def(iterProto, 'find', function find(predicate) {
+        if (typeof predicate !== 'function') throw new TypeError('predicate must be a function');
+        var i = 0;
+        try {
+          while (true) {
+            var step = this.next();
+            if (step.done) return undefined;
+            if (predicate(step.value, i++)) {
+              closeIter(this);
+              return step.value;
+            }
+          }
+        } catch (e) {
+          closeIter(this);
+          throw e;
+        }
+      });
+
+      if (typeof g.Iterator !== 'function') {
+        var IterCtor = function Iterator() {
+          if (new.target === IterCtor || this instanceof IterCtor) {
+            throw new TypeError('Abstract class Iterator not directly constructable');
+          }
+        };
+        IterCtor.prototype = iterProto;
+        def(g, 'Iterator', IterCtor);
+      }
+      if (g.Iterator) {
+        def(g.Iterator, 'from', function from(O) {
+          if (O == null) throw new TypeError('Iterator.from requires an object');
+          if (typeof O[Symbol.iterator] === 'function') {
+            var iter = O[Symbol.iterator]();
+            if (iterProto.isPrototypeOf(iter)) return iter;
+            O = iter;
+          }
+          if (typeof O.next === 'function') {
+            if (iterProto.isPrototypeOf(O)) return O;
+            var wrapper = Object.create(iterProto);
+            wrapper.next = function(v) { return O.next(v); };
+            wrapper.return = function(v) {
+              return typeof O.return === 'function' ? O.return(v) : { value: v, done: true };
+            };
+            return wrapper;
+          }
+          throw new TypeError('Object is not iterable or an iterator');
+        });
+      }
+    }
+  } catch (_) {}
+
+  // 10. Array.prototype immutable & search methods fallback
+  var ap = Array.prototype;
+  def(ap, 'at', function at(index) {
+    var len = this.length >>> 0;
+    var k = Math.trunc(Number(index) || 0);
+    if (k < 0) k += len;
+    return (k < 0 || k >= len) ? undefined : this[k];
+  });
+  def(String.prototype, 'at', function at(index) {
+    var s = String(this);
+    var len = s.length;
+    var k = Math.trunc(Number(index) || 0);
+    if (k < 0) k += len;
+    return (k < 0 || k >= len) ? undefined : s.charAt(k);
+  });
+  def(ap, 'findLast', function findLast(pred, thisArg) {
+    if (typeof pred !== 'function') throw new TypeError('predicate must be a function');
+    for (var i = (this.length >>> 0) - 1; i >= 0; i--) {
+      var val = this[i];
+      if (pred.call(thisArg, val, i, this)) return val;
+    }
+    return undefined;
+  });
+  def(ap, 'findLastIndex', function findLastIndex(pred, thisArg) {
+    if (typeof pred !== 'function') throw new TypeError('predicate must be a function');
+    for (var i = (this.length >>> 0) - 1; i >= 0; i--) {
+      if (pred.call(thisArg, this[i], i, this)) return i;
+    }
+    return -1;
+  });
+  def(ap, 'toReversed', function toReversed() {
+    var len = this.length >>> 0;
+    var out = new Array(len);
+    for (var i = 0; i < len; i++) out[i] = this[len - 1 - i];
+    return out;
+  });
+  def(ap, 'toSorted', function toSorted(compareFn) {
+    if (compareFn !== undefined && typeof compareFn !== 'function') {
+      throw new TypeError('Comparator must be a function');
+    }
+    var copy = Array.from(this);
+    return compareFn ? copy.sort(compareFn) : copy.sort();
+  });
+  def(ap, 'toSpliced', function toSpliced(start, deleteCount) {
+    var copy = Array.from(this);
+    var args = Array.prototype.slice.call(arguments);
+    Array.prototype.splice.apply(copy, args);
+    return copy;
+  });
+  def(ap, 'with', function arrayWith(index, value) {
+    var len = this.length >>> 0;
+    var k = Math.trunc(Number(index) || 0);
+    if (k < 0) k += len;
+    if (k < 0 || k >= len) throw new RangeError('Invalid index');
+    var copy = Array.from(this);
+    copy[k] = value;
+    return copy;
+  });
+
+  // 11. RegExp.escape & Error.isError
+  def(RegExp, 'escape', function escape(str) {
+    if (typeof str !== 'string') throw new TypeError('RegExp.escape requires a string');
+    if (str.length === 0) return '';
+    var out = '';
+    for (var i = 0; i < str.length; i++) {
+      var ch = str[i];
+      var code = str.charCodeAt(i);
+      if (i === 0 && ((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122))) {
+        out += '\\x' + code.toString(16).padStart(2, '0');
+      } else if ('\\^$.*+?()[]{}|/'.indexOf(ch) !== -1) {
+        out += '\\' + ch;
+      } else if (ch === '-') {
+        out += '\\x2d';
+      } else if (ch === '\n') {
+        out += '\\n';
+      } else if (ch === '\r') {
+        out += '\\r';
+      } else if (ch === '\t') {
+        out += '\\t';
+      } else {
+        out += ch;
+      }
+    }
+    return out;
+  });
+
+  def(Error, 'isError', function isError(arg) {
+    if (!arg || typeof arg !== 'object') return false;
+    if (arg instanceof Error) return true;
+    var tag = Object.prototype.toString.call(arg);
+    return tag === '[object Error]' || tag === '[object DOMException]';
+  });
+
+  // 12. Uint8Array Base64 & Hex methods (ES2025/2026)
+  if (typeof Uint8Array === 'function') {
+    var b64Std = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    var b64Url = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+    def(Uint8Array.prototype, 'toBase64', function toBase64(options) {
+      if (!(this instanceof Uint8Array)) throw new TypeError('Expected Uint8Array');
+      var opts = options || {};
+      var alphabet = opts.alphabet === 'base64url' ? b64Url : b64Std;
+      var omitPad = !!opts.omitPadding;
+      var out = '';
+      var len = this.length;
+      for (var i = 0; i < len; i += 3) {
+        var b0 = this[i];
+        var has1 = (i + 1) < len;
+        var has2 = (i + 2) < len;
+        var b1 = has1 ? this[i + 1] : 0;
+        var b2 = has2 ? this[i + 2] : 0;
+        out += alphabet[b0 >> 2];
+        out += alphabet[((b0 & 3) << 4) | (b1 >> 4)];
+        if (has1) out += alphabet[((b1 & 15) << 2) | (b2 >> 6)];
+        else if (!omitPad) out += '=';
+        if (has2) out += alphabet[b2 & 63];
+        else if (!omitPad) out += '=';
+      }
+      return out;
+    });
+
+    def(Uint8Array, 'fromBase64', function fromBase64(str, options) {
+      if (typeof str !== 'string') throw new TypeError('Expected string');
+      var opts = options || {};
+      var isUrl = opts.alphabet === 'base64url';
+      var clean = str.replace(/[\r\n\t ]+/g, '');
+      if (isUrl) clean = clean.replace(/-/g, '+').replace(/_/g, '/');
+      while (clean.length % 4 !== 0) clean += '=';
+      var bin = g.atob(clean);
+      var out = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    });
+
+    def(Uint8Array.prototype, 'toHex', function toHex() {
+      if (!(this instanceof Uint8Array)) throw new TypeError('Expected Uint8Array');
+      var out = '';
+      for (var i = 0; i < this.length; i++) {
+        out += (this[i] + 0x100).toString(16).slice(1);
+      }
+      return out;
+    });
+
+    def(Uint8Array, 'fromHex', function fromHex(str) {
+      if (typeof str !== 'string') throw new TypeError('Expected string');
+      if (str.length % 2 !== 0 || /[^0-9a-fA-F]/.test(str)) {
+        throw new SyntaxError('Invalid hex string');
+      }
+      var out = new Uint8Array(str.length / 2);
+      for (var i = 0; i < out.length; i++) {
+        out[i] = parseInt(str.slice(i * 2, i * 2 + 2), 16);
+      }
+      return out;
+    });
+  }
+})();
+"""#
+
+    // MARK: - Passive Touch Gesture & Context-Menu Image Tracker
+
+    static let interactionHelperJavaScript: String = #"""
+(function() {
+  'use strict';
+  if (window.__jbInteractionReady) return;
+  window.__jbInteractionReady = true;
+  window.__jbLastUserGestureAt = 0;
+  window.__jbContextImgSrc = '';
+
+  function recordPoint(e) {
+    window.__jbLastUserGestureAt = Date.now();
+    var el = e.target;
+    var found = '';
+    for (var depth = 0; el && depth < 4; depth++, el = el.parentElement) {
+      if (el.tagName === 'IMG') {
+        found = el.currentSrc || el.src || '';
+        if (found) break;
+      }
+    }
+    window.__jbContextImgSrc = found;
+  }
+
+  document.addEventListener('touchstart', recordPoint, { capture: true, passive: true });
+  document.addEventListener('mousedown', recordPoint, { capture: true, passive: true });
+  document.addEventListener('contextmenu', recordPoint, { capture: true, passive: true });
+})();
+"""#
 }

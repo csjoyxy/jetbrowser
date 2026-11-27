@@ -1,0 +1,113 @@
+name: build-jetbrowser
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - "review/**"
+    tags:
+      - "v*"
+      - "jetbrowser-v*"
+    paths:
+      - "src/**"
+      - "scripts/**"
+      - ".github/workflows/build-jetbrowser.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ldid
+        run: brew install ldid
+
+      - name: Inject git commit into Info.plist
+        run: |
+          COMMIT="$(git rev-parse --short=7 HEAD)"
+          echo "JB_COMMIT=$COMMIT" >> $GITHUB_ENV
+          plutil -replace JBGitCommit -string "$COMMIT" src/app/Info.plist || plutil -insert JBGitCommit -string "$COMMIT" src/app/Info.plist
+
+      - name: Build jetbrowserctl root helper
+        working-directory: src
+        run: |
+          xcrun -sdk iphoneos clang -arch arm64 -O2 -Wall \
+            -miphoneos-version-min=15.0 \
+            jetbrowserctl.c -o jetbrowserctl
+          ldid -Sentitlements-helper.plist jetbrowserctl
+
+      - name: Build JetBrowser app (Swift UIKit + SwiftUI + C/ObjC Bridge)
+        working-directory: src
+        run: |
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun -sdk iphoneos clang -arch arm64 -O2 -Wall -fobjc-arc \
+            -miphoneos-version-min=15.0 \
+            -DJB_COMMIT=\"${{ env.JB_COMMIT }}\" \
+            -c app/JetBrowserBridge.m -o JetBrowserBridge.o
+          xcrun -sdk iphoneos swiftc \
+            -target arm64-apple-ios15.0 \
+            -sdk "$SDK_PATH" \
+            -O \
+            -import-objc-header app/JetBrowserBridge.h \
+            JetBrowserBridge.o \
+            app/Logger.swift \
+            app/Models.swift \
+            app/WebCompatEngine.swift \
+            app/BookmarkSyncEngine.swift \
+            app/UserscriptManager.swift \
+            app/DOMPurifier.swift \
+            app/GlassPalette.swift \
+            app/ErrorOverlayView.swift \
+            app/StartPageView.swift \
+            app/BottomBarView.swift \
+            app/TabSwitcherSheet.swift \
+            app/BrowserSettingsView.swift \
+            app/BrowserViewController.swift \
+            app/AppMain.swift \
+            -Xlinker -rpath -Xlinker /usr/lib/swift \
+            -lsqlite3 \
+            -framework UIKit -framework SwiftUI -framework Foundation -framework CoreFoundation -framework WebKit -framework Security -framework CoreGraphics -framework QuartzCore -framework UniformTypeIdentifiers \
+            -o JetBrowser
+          rm -f JetBrowserBridge.o
+          ldid -Sentitlements-app.plist JetBrowser
+
+      - name: Package JetBrowser.tipa
+        working-directory: src
+        run: |
+          rm -rf Payload JetBrowser.tipa JetBrowser.tipa.verification
+          mkdir -p Payload/JetBrowser.app
+          cp app/Info.plist Payload/JetBrowser.app/
+          cp app/Icon-*.png Payload/JetBrowser.app/
+          cp JetBrowser jetbrowserctl Payload/JetBrowser.app/
+          chmod 755 Payload/JetBrowser.app/JetBrowser Payload/JetBrowser.app/jetbrowserctl
+          zip -qr JetBrowser.tipa Payload
+
+      - name: Verify JetBrowser.tipa signature, entitlements and default browser metadata
+        run: python3 scripts/verify-jetbrowser.py --tipa src/JetBrowser.tipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JetBrowser
+          path: |
+            src/JetBrowser.tipa
+            src/JetBrowser.tipa.verification
+
+      - name: Check package verification status before release
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          STATUS_FILE="src/JetBrowser.tipa.verification"
+          if [ ! -f "$STATUS_FILE" ] || ! grep -q "^STATUS: VERIFIED$" "$STATUS_FILE"; then
+            echo "::error::JetBrowser package verification status is not VERIFIED!"
+            exit 1
+          fi
+
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: src/JetBrowser.tipa
+          generate_release_notes: true

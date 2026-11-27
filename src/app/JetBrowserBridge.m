@@ -426,11 +426,14 @@ void JBBridgeTrimWebViewMemory(WKWebView *webView, BOOL clearBFCache, BOOL suspe
     if (suspendMedia) {
         JBInvokeVoidSelectorSafely(webView, @"_suspendAllMediaPlayback");
     }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     WKProcessPool *pool = webView.configuration.processPool;
     if (pool) {
         JBInvokeVoidSelectorSafely(pool, @"_clearWebProcessCache");
         JBInvokeVoidSelectorSafely(pool, @"_garbageCollectJavaScriptObjectsForTesting");
     }
+#pragma clang diagnostic pop
 }
 
 void JBBridgeReleaseHostMemory(void) {

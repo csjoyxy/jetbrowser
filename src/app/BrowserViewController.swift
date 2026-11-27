@@ -1707,7 +1707,7 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
             teardownWebView(forTabId: t.id)
         }
         config.tabs.removeAll { $0.space == .incognito }
-        incognitoDataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: Date(timeIntervalSince1970: 0), completionHandler: nil)
+        incognitoDataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: Date(timeIntervalSince1970: 0)) {}
         incognitoDataStore = .nonPersistent()
         if config.activeSpace == .incognito {
             _ = createNewTab(in: .incognito, select: true)
@@ -2023,8 +2023,13 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         completionHandler: @escaping (UIContextMenuConfiguration?) -> Void
     ) {
         let linkURL = elementInfo.linkURL
-        webView.evaluateJavaScript("window.__jbLastImgSrc || '';", in: nil, in: .page) { [weak self, weak webView] val, _ in
-            let imgStr = (val as? String) ?? ""
+        webView.evaluateJavaScript("window.__jbLastImgSrc || '';", in: nil, in: .page) { [weak self, weak webView] result in
+            let imgStr: String
+            if case .success(let val) = result, let s = val as? String {
+                imgStr = s
+            } else {
+                imgStr = ""
+            }
             let imgURL = JBURLHelper.sanitizePersistedURL(imgStr)
             if linkURL == nil && imgURL.isEmpty {
                 completionHandler(nil)

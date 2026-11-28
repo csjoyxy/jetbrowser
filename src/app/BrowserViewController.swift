@@ -99,6 +99,9 @@ final class BrowserViewController: UIViewController,
     private var crashedReloadOnceSet: Set<String> = []
 
     private var unlockedWebKitFeaturesCount: Int = 0
+    private var systemLockdownEnabled: Bool = false
+    private var lockdownAppBypassIgnored: Bool = false
+    private var lockdownWhitelistedDomains: Set<String> = []
     private var lastUserTouchTime: TimeInterval = 0
     private var lastBarTransitionAt: TimeInterval = 0
     private var isAddressBarMinimized: Bool = false
@@ -349,9 +352,43 @@ final class BrowserViewController: UIViewController,
     }
 
     private func syncGlobalLockdownPolicy() {
+        systemLockdownEnabled = JBBridgeIsSystemLockdownModeEnabled()
+        lockdownAppBypassIgnored = JBBridgeIsLockdownBypassIgnored()
         let mode = JBLockdownPolicy.bridgeOverrideMode(for: config.lockdownGlobalPolicy)
         let exempt = JBBridgeSyncProcessLockdownState(mode)
-        JBLog("LOCKDOWN", "Global policy=\(config.lockdownGlobalPolicy) processExempt=\(exempt)")
+        let syncedDomains = JBBridgeLoadLockdownWhitelistedDomains()
+        lockdownWhitelistedDomains = Set(syncedDomains.map { $0.lowercased() })
+        JBLog(
+            "LOCKDOWN",
+            "Global policy=\(config.lockdownGlobalPolicy) sys=\(systemLockdownEnabled) appBypass=\(lockdownAppBypassIgnored) syncedSites=\(lockdownWhitelistedDomains.count) processExempt=\(exempt)"
+        )
+    }
+
+    private func shouldEnforceLockdown(forURL urlString: String?) -> Bool {
+        let host = JBURLHelper.hostKey(urlString)
+        let siteLockdown = config.siteOverrides[host]?.lockdownMode ?? JBLockdownPolicy.inherit
+        if siteLockdown == JBLockdownPolicy.enforce {
+            return true
+        }
+        if siteLockdown == JBLockdownPolicy.exempt {
+            return false
+        }
+
+        let globalPolicy = JBLockdownPolicy.normalizeGlobal(config.lockdownGlobalPolicy)
+        switch globalPolicy {
+        case JBLockdownPolicy.enforce:
+            return true
+        case JBLockdownPolicy.exempt:
+            return false
+        default:
+            // Auto linkage with system Lockdown Mode + lockdown-whitelist-ios (App cpmconfig_ignore + Safari PerSitePreferences.db)
+            guard systemLockdownEnabled else { return false }
+            if lockdownAppBypassIgnored { return false }
+            if JBLockdownPolicy.isHostWhitelisted(host, in: lockdownWhitelistedDomains) {
+                return false
+            }
+            return true
+        }
     }
 
     // MARK: - Wiring UI Callbacks
@@ -748,16 +785,7 @@ final class BrowserViewController: UIViewController,
         wkConfig.preferences.javaScriptCanOpenWindowsAutomatically = true
         wkConfig.defaultWebpagePreferences.allowsContentJavaScript = true
 
-        let host = JBURLHelper.hostKey(tab.urlString)
-        let siteLockdown = config.siteOverrides[host]?.lockdownMode ?? JBLockdownPolicy.inherit
-        let enforceLockdown: Bool
-        if siteLockdown == JBLockdownPolicy.enforce {
-            enforceLockdown = true
-        } else if siteLockdown == JBLockdownPolicy.exempt {
-            enforceLockdown = false
-        } else {
-            enforceLockdown = (config.lockdownGlobalPolicy == JBLockdownPolicy.enforce)
-        }
+        let enforceLockdown = shouldEnforceLockdown(forURL: tab.urlString)
         JBBridgeApplyWebpageLockdownPreference(wkConfig.defaultWebpagePreferences, enforceLockdown)
 
         if config.unlockExperimentalWebKit {
@@ -1198,6 +1226,7 @@ final class BrowserViewController: UIViewController,
         // Cancel any in-flight --bg-guard waves within <= 1s
         bgEpochCounter &+= 1
         writeBgEpoch(bgEpochCounter)
+        syncGlobalLockdownPolicy()
         startForegroundIdleTimer()
         if currentTab?.isStartPage == true {
             startPageView.refreshClipboardHint()
@@ -1936,6 +1965,7 @@ final class BrowserViewController: UIViewController,
         model.onApplyConfig = { [weak self] updated in
             guard let self = self else { return }
             let barChanged = (self.config.addressBarPosition != updated.addressBarPosition)
+            let lockdownPolicyChanged = (self.config.lockdownGlobalPolicy != updated.lockdownGlobalPolicy)
             self.config = updated
             self.applyAppearanceStyle()
             self.syncGlobalLockdownPolicy()
@@ -1946,7 +1976,17 @@ final class BrowserViewController: UIViewController,
                 self.rebuildDynamicViewportConstraints(animated: true)
             }
             self.refreshRuleListsOnLiveWebViews()
+            if lockdownPolicyChanged, let wv = self.currentWebView {
+                wv.reload()
+            }
             self.refreshAddressBarState()
+        }
+        model.onLockdownWhitelistChanged = { [weak self] in
+            guard let self = self else { return }
+            self.syncGlobalLockdownPolicy()
+            if let wv = self.currentWebView {
+                wv.reload()
+            }
         }
         model.onDefaultBrowserChanged = { [weak self] in
             self?.startPageView.refreshDefaultBrowserBanner()
@@ -2225,16 +2265,7 @@ final class BrowserViewController: UIViewController,
             )
             preferences.preferredContentMode = (uaMode == .desktopMac) ? .desktop : .mobile
 
-            let host = JBURLHelper.hostKey(url.absoluteString)
-            let siteLockdown = config.siteOverrides[host]?.lockdownMode ?? JBLockdownPolicy.inherit
-            let enforceLockdown: Bool
-            if siteLockdown == JBLockdownPolicy.enforce {
-                enforceLockdown = true
-            } else if siteLockdown == JBLockdownPolicy.exempt {
-                enforceLockdown = false
-            } else {
-                enforceLockdown = (config.lockdownGlobalPolicy == JBLockdownPolicy.enforce)
-            }
+            let enforceLockdown = shouldEnforceLockdown(forURL: url.absoluteString)
             JBBridgeApplyWebpageLockdownPreference(preferences, enforceLockdown)
         }
 

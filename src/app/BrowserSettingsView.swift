@@ -8,12 +8,14 @@ final class BrowserSettingsBridgeModel: ObservableObject {
     @Published var systemLockdownOn: Bool = false
     @Published var bypassMarkerFound: Bool = false
     @Published var processExemptActive: Bool = true
+    @Published var whitelistedDomains: [String] = []
     @Published var currentDefaultBrowserID: String = ""
     @Published var isSwitchingDefaultBrowser: Bool = false
     @Published var liveTabSummary: String = ""
     @Published var statusToast: String = ""
 
     var onApplyConfig: ((BrowserConfig) -> Void)?
+    var onLockdownWhitelistChanged: (() -> Void)?
     var onDefaultBrowserChanged: (() -> Void)?
     var onDehydrateAllBackground: (() -> Int)?
     var onRunKernelMemoryTrim: ((@escaping (String) -> Void) -> Void)?
@@ -32,6 +34,16 @@ final class BrowserSettingsBridgeModel: ObservableObject {
         return currentDefaultBrowserID
     }
 
+    var effectiveWebKitModeSummary: (text: String, color: Color) {
+        if processExemptActive {
+            return ("全局满血豁免 (JIT/Wasm 启用)", .green)
+        }
+        if config.lockdownGlobalPolicy == JBLockdownPolicy.auto && !whitelistedDomains.isEmpty {
+            return ("白名单 \(whitelistedDomains.count) 站满血 · 陌生站沙盒", .blue)
+        }
+        return ("受限沙盒", .orange)
+    }
+
     init(
         config: BrowserConfig,
         unlockedWebKitCount: Int
@@ -46,6 +58,7 @@ final class BrowserSettingsBridgeModel: ObservableObject {
         bypassMarkerFound = JBBridgeIsLockdownBypassIgnored()
         let mode = JBLockdownPolicy.bridgeOverrideMode(for: config.lockdownGlobalPolicy)
         processExemptActive = JBBridgeSyncProcessLockdownState(mode)
+        whitelistedDomains = JBBridgeLoadLockdownWhitelistedDomains()
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let defID = JBBridgeCurrentDefaultBrowserBundleID()
@@ -56,6 +69,19 @@ final class BrowserSettingsBridgeModel: ObservableObject {
                 self?.rootHelperOK = (code == 0)
             }
         }
+    }
+
+    func setSelfAppBypass(_ enabled: Bool) {
+        let ok = JBBridgeSetSelfLockdownBypassIgnored(enabled)
+        refreshSystemDiagnostics()
+        if ok {
+            statusToast = enabled
+                ? "已写入 JetBrowser 应用白名单标记（与安全模式白名单 App 双向同步）"
+                : "已移除应用级白名单标记（恢复按网站白名单精准豁免）"
+        } else {
+            statusToast = "写入容器白名单标记失败，请检查容器权限"
+        }
+        onLockdownWhitelistChanged?()
     }
 
     func switchDefaultBrowser(to bundleID: String) {
@@ -230,8 +256,8 @@ struct BrowserSettingsSheetView: View {
                 }
 
                 Section(
-                    header: Text("系统全局「锁定模式」实时豁免联动"),
-                    footer: Text("自动检测容器白名单 cpmconfig_ignore 并监听 WKCaptivePortalModeContainerConfigurationChanged；豁免开启后满血启用 JIT、WebAssembly、WebGL 与图标字体。")
+                    header: Text("系统全局「锁定模式」与安全模式白名单联动"),
+                    footer: Text("双向联动您的「安全模式白名单 App」：① 在「智能联动安全模式白名单」策略下，自动读取其网站白名单库（PerSitePreferences.db）对信任域名满血启用 JIT / WebAssembly / WebGL，未知陌生链接保持锁定沙盒防护；② 也可直接开启上方「应用级白名单标记」（或在安全模式白名单 App 切到「系统应用/全部」找到 JetBrowser 开启）实现整包豁免。")
                 ) {
                     HStack {
                         Text("iOS 全局锁定模式状态")
@@ -239,22 +265,72 @@ struct BrowserSettingsSheetView: View {
                         Text(model.systemLockdownOn ? "系统已开启" : "系统未开启")
                             .foregroundColor(model.systemLockdownOn ? .orange : .secondary)
                     }
-                    HStack {
-                        Text("LockdownBypass 白名单标记")
-                        Spacer()
-                        Text(model.bypassMarkerFound ? "已检测到忽略标记" : "未写入")
-                            .foregroundColor(model.bypassMarkerFound ? .green : .secondary)
+
+                    Toggle(
+                        isOn: Binding(
+                            get: { model.bypassMarkerFound },
+                            set: { newVal in model.setSelfAppBypass(newVal) }
+                        )
+                    ) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("应用级白名单标记 (cpmconfig_ignore)")
+                            Text(model.bypassMarkerFound ? "已写入容器（与安全模式白名单 App 同步）" : "未写入（关闭时按下方网站白名单精准豁免）")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(model.bypassMarkerFound ? .green : .secondary)
+                        }
                     }
-                    HStack {
-                        Text("当前 WebKit 进程运行态")
-                        Spacer()
-                        Text(model.processExemptActive ? "满血豁免 (JIT/Wasm 启用)" : "受限沙盒")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(model.processExemptActive ? .green : .orange)
+
+                    if model.whitelistedDomains.isEmpty {
+                        HStack {
+                            Text("安全模式白名单 App 网站库")
+                            Spacer()
+                            Button {
+                                model.refreshSystemDiagnostics()
+                                model.onLockdownWhitelistChanged?()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text("未检出豁免域名")
+                                    Image(systemName: "arrow.clockwise")
+                                }
+                                .font(.system(size: 13))
+                                .foregroundColor(.secondary)
+                            }
+                        }
+                    } else {
+                        DisclosureGroup {
+                            ForEach(model.whitelistedDomains, id: \.self) { dom in
+                                HStack {
+                                    Image(systemName: "checkmark.shield.fill")
+                                        .foregroundColor(.green)
+                                        .font(.system(size: 12))
+                                    Text(dom)
+                                        .font(.system(size: 13, design: .monospaced))
+                                    Spacer()
+                                }
+                            }
+                        } label: {
+                            HStack {
+                                Text("安全模式白名单 App 网站库")
+                                Spacer()
+                                Text("已联动 \(model.whitelistedDomains.count) 个域名")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundColor(.green)
+                            }
+                        }
                     }
+
+                    HStack {
+                        Text("当前 WebKit 运行态")
+                        Spacer()
+                        let summary = model.effectiveWebKitModeSummary
+                        Text(summary.text)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(summary.color)
+                    }
+
                     Picker("全局锁定模式策略", selection: $model.config.lockdownGlobalPolicy) {
                         Text("默认豁免（满血运行）").tag(JBLockdownPolicy.exempt)
-                        Text("智能联动 LockdownBypass").tag(JBLockdownPolicy.auto)
+                        Text("智能联动安全模式白名单").tag(JBLockdownPolicy.auto)
                         Text("全局强制锁定隔离").tag(JBLockdownPolicy.enforce)
                     }
                     .onChange(of: model.config.lockdownGlobalPolicy) { _ in model.commitChange() }

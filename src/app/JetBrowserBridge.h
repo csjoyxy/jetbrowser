@@ -44,6 +44,8 @@ FOUNDATION_EXPORT void JBBridgeConfigureWebViewModernExtras(WKWebView * _Nullabl
 
 FOUNDATION_EXPORT NSString *JBBridgeResolveDataContainerPath(void);
 FOUNDATION_EXPORT BOOL JBBridgeIsLockdownBypassIgnored(void);
+FOUNDATION_EXPORT BOOL JBBridgeSetSelfLockdownBypassIgnored(BOOL ignored);
+FOUNDATION_EXPORT NSArray<NSString *> *JBBridgeLoadLockdownWhitelistedDomains(void);
 FOUNDATION_EXPORT BOOL JBBridgeIsSystemLockdownModeEnabled(void);
 // overrideMode: 0 = auto (follow system + LockdownBypass cpmconfig_ignore), 1 = force exempt, 2 = force lockdown.
 // Returns YES when process-level Lockdown Mode exemption is active (_setCaptivePortalModeEnabledGloballyForTesting:NO).

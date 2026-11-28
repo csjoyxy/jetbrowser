@@ -44,5 +44,9 @@
 		<string>/var/mobile/Library/Safari/</string>
 		<string>/private/var/mobile/Library/Safari/</string>
 	</array>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.apple.safari</string>
+	</array>
 </dict>
 </plist>

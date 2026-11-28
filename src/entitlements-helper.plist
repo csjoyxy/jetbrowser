@@ -23,5 +23,9 @@
 	<key>com.apple.private.launchservices.changeurlschemehandler</key><true/>
 	<key>com.apple.private.memorystatus</key><true/>
 	<key>com.apple.private.jetsam.modify-priority</key><true/>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.apple.safari</string>
+	</array>
 </dict>
 </plist>

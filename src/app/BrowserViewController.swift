@@ -86,24 +86,20 @@ final class BrowserViewController: UIViewController,
 
     private var unlockedWebKitFeaturesCount: Int = 0
     private var lastUserTouchTime: TimeInterval = 0
-    private var lastBarShownAt: TimeInterval = 0
-    private var isAddressBarHidden: Bool = false
-    private var autoHideWorkItem: DispatchWorkItem?
+    private var lastBarTransitionAt: TimeInterval = 0
+    private var isAddressBarMinimized: Bool = false
     private var bgEpochCounter: UInt = 1
     private var idleDehydrateTimer: Timer?
 
-    // UI Hierarchy (JetWeb-aligned non-overlapping viewport + specular dock + floating island)
+    // UI Hierarchy (JetWeb-aligned non-overlapping viewport + Safari-interactive specular dock)
     private let webContainerView = UIView()
     private let startPageView = StartPageView(frame: .zero)
     private let errorOverlay = ErrorOverlayView(frame: .zero)
     private let addressBar = BottomBarView(frame: .zero)
-    private let floatingIsland = FloatingBrowserIslandView(frame: .zero)
     private let findBar = FindInPageBarView(frame: .zero)
     private let omnibarOverlay = AddressOmnibarOverlay(frame: .zero)
 
     private var dynamicLayoutConstraints: [NSLayoutConstraint] = []
-    private var floatingTrailingConstraint: NSLayoutConstraint!
-    private var floatingBottomConstraint: NSLayoutConstraint!
     private var queuedExternalURLs: [URL] = []
 
     override func viewDidLoad() {
@@ -141,18 +137,12 @@ final class BrowserViewController: UIViewController,
         }
     }
 
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        clampFloatingIslandPosition()
-    }
-
     deinit {
-        autoHideWorkItem?.cancel()
         idleDehydrateTimer?.invalidate()
         NotificationCenter.default.removeObserver(self)
     }
 
-    // MARK: - JetWeb-Aligned Non-Overlapping Viewport & Auto-Hiding Dock Layout
+    // MARK: - Non-Overlapping Viewport & Safari-Interactive Expand/Collapse Dock
 
     private func setupViewHierarchy() {
         webContainerView.translatesAutoresizingMaskIntoConstraints = false
@@ -163,18 +153,7 @@ final class BrowserViewController: UIViewController,
         view.addSubview(errorOverlay)
         view.addSubview(findBar)
         view.addSubview(addressBar)
-        view.addSubview(floatingIsland)
         view.addSubview(omnibarOverlay)
-
-        floatingIsland.isHidden = true
-        floatingTrailingConstraint = floatingIsland.trailingAnchor.constraint(
-            equalTo: view.safeAreaLayoutGuide.trailingAnchor,
-            constant: CGFloat(config.floatingPillTrailing ?? -14.0)
-        )
-        floatingBottomConstraint = floatingIsland.bottomAnchor.constraint(
-            equalTo: view.safeAreaLayoutGuide.bottomAnchor,
-            constant: CGFloat(config.floatingPillBottom ?? -18.0)
-        )
 
         NSLayoutConstraint.activate([
             webContainerView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -190,9 +169,6 @@ final class BrowserViewController: UIViewController,
 
             addressBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             addressBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-
-            floatingTrailingConstraint,
-            floatingBottomConstraint,
 
             findBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
             findBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
@@ -210,105 +186,60 @@ final class BrowserViewController: UIViewController,
         NSLayoutConstraint.deactivate(dynamicLayoutConstraints)
 
         let isStart = (currentTab?.isStartPage ?? true)
-        let effectiveBarHidden = !isStart && isAddressBarHidden
+        let effectiveMin = !isStart && (config.addressBarPosition == .bottom) && isAddressBarMinimized
 
-        addressBar.configureDockEdge(position: config.addressBarPosition, safeAreaGuide: view.safeAreaLayoutGuide)
-        addressBar.isHidden = effectiveBarHidden
-        floatingIsland.isHidden = !effectiveBarHidden
-        if effectiveBarHidden {
-            floatingIsland.pulseAndScheduleIdleDim()
-        }
+        addressBar.configureLayout(
+            position: config.addressBarPosition,
+            minimized: effectiveMin,
+            safeAreaGuide: view.safeAreaLayoutGuide
+        )
 
         var next: [NSLayoutConstraint] = []
         if config.addressBarPosition == .bottom {
             next.append(addressBar.bottomAnchor.constraint(equalTo: view.bottomAnchor))
             next.append(webContainerView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor))
+            next.append(webContainerView.bottomAnchor.constraint(equalTo: addressBar.topAnchor))
             next.append(startPageView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor))
             next.append(startPageView.bottomAnchor.constraint(equalTo: addressBar.topAnchor))
-
-            if effectiveBarHidden {
-                next.append(webContainerView.bottomAnchor.constraint(equalTo: view.bottomAnchor))
-                next.append(findBar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8))
-            } else {
-                next.append(webContainerView.bottomAnchor.constraint(equalTo: addressBar.topAnchor))
-                next.append(findBar.bottomAnchor.constraint(equalTo: addressBar.topAnchor, constant: -8))
-            }
+            next.append(findBar.bottomAnchor.constraint(equalTo: addressBar.topAnchor, constant: -8))
         } else {
             next.append(addressBar.topAnchor.constraint(equalTo: view.topAnchor))
+            next.append(webContainerView.topAnchor.constraint(equalTo: addressBar.bottomAnchor))
             next.append(webContainerView.bottomAnchor.constraint(equalTo: view.bottomAnchor))
             next.append(startPageView.topAnchor.constraint(equalTo: addressBar.bottomAnchor))
             next.append(startPageView.bottomAnchor.constraint(equalTo: view.bottomAnchor))
-
-            if effectiveBarHidden {
-                next.append(webContainerView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor))
-                next.append(findBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8))
-            } else {
-                next.append(webContainerView.topAnchor.constraint(equalTo: addressBar.bottomAnchor))
-                next.append(findBar.topAnchor.constraint(equalTo: addressBar.bottomAnchor, constant: 8))
-            }
+            next.append(findBar.topAnchor.constraint(equalTo: addressBar.bottomAnchor, constant: 8))
         }
 
         dynamicLayoutConstraints = next
         NSLayoutConstraint.activate(next)
 
         if animated {
-            UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .beginFromCurrentState]) {
+            UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]) {
                 self.view.layoutIfNeeded()
             }
         }
     }
 
-    private func setAddressBarHidden(_ hidden: Bool, animated: Bool) {
+    private func setAddressBarMinimized(_ minimized: Bool, animated: Bool) {
         let isStart = (currentTab?.isStartPage ?? true)
-        let targetHidden = isStart ? false : hidden
-        if !targetHidden {
-            lastBarShownAt = Date().timeIntervalSince1970
-        } else {
-            autoHideWorkItem?.cancel()
-            autoHideWorkItem = nil
-        }
-        guard isAddressBarHidden != targetHidden else {
-            rebuildDynamicViewportConstraints(animated: animated)
+        let canMin = !isStart && (config.addressBarPosition == .bottom)
+        let targetMin = canMin ? minimized : false
+        guard isAddressBarMinimized != targetMin else {
             return
         }
-        isAddressBarHidden = targetHidden
-        rebuildDynamicViewportConstraints(animated: animated)
-    }
-
-    private func scheduleAutoHideBar(after delay: TimeInterval = 2.6) {
-        autoHideWorkItem?.cancel()
-        autoHideWorkItem = nil
-        guard config.isAutoHideBarEnabled,
-              let tab = currentTab,
-              !tab.isStartPage,
-              !isAddressBarHidden,
-              omnibarOverlay.isHidden,
-              findBar.isHidden else {
-            return
-        }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self = self,
-                  self.config.isAutoHideBarEnabled,
-                  self.currentTab?.isStartPage == false,
-                  self.omnibarOverlay.isHidden,
-                  self.findBar.isHidden,
-                  self.presentedViewController == nil else {
-                return
+        isAddressBarMinimized = targetMin
+        lastBarTransitionAt = Date().timeIntervalSince1970
+        addressBar.configureLayout(
+            position: config.addressBarPosition,
+            minimized: targetMin,
+            safeAreaGuide: view.safeAreaLayoutGuide
+        )
+        if animated {
+            UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]) {
+                self.view.layoutIfNeeded()
             }
-            self.setAddressBarHidden(true, animated: true)
         }
-        autoHideWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-    }
-
-    private func clampFloatingIslandPosition() {
-        let w = view.bounds.width
-        let h = view.bounds.height
-        guard w > 120 && h > 160 else { return }
-        let minTrailing = -(w - 110)
-        let minBottom = -(h - 130)
-        floatingTrailingConstraint.constant = min(-8, max(minTrailing, floatingTrailingConstraint.constant))
-        floatingBottomConstraint.constant = min(-8, max(minBottom, floatingBottomConstraint.constant))
     }
 
     private func applyAppearanceStyle() {
@@ -479,38 +410,14 @@ final class BrowserViewController: UIViewController,
         addressBar.onTapMore = { [weak self] in
             self?.presentMoreControlSheet()
         }
-        addressBar.onTapHideBar = { [weak self] in
-            self?.setAddressBarHidden(true, animated: true)
+        addressBar.onRequestMinimize = { [weak self] in
+            self?.setAddressBarMinimized(true, animated: true)
         }
-        addressBar.onUserInteracted = { [weak self] in
-            self?.scheduleAutoHideBar(after: 5.0)
+        addressBar.onRequestExpand = { [weak self] in
+            self?.setAddressBarMinimized(false, animated: true)
         }
         addressBar.onSwipeAddressStep = { [weak self] step in
             self?.handleAddressSwipeStep(step)
-            self?.scheduleAutoHideBar(after: 4.5)
-        }
-
-        // JetWeb Draggable Floating Island (when address bar is auto-hidden)
-        floatingIsland.onTapExpand = { [weak self] in
-            guard let self = self else { return }
-            self.setAddressBarHidden(false, animated: true)
-            self.scheduleAutoHideBar(after: 4.8)
-        }
-        floatingIsland.onLongPressMenu = { [weak self] in
-            self?.presentMoreControlSheet()
-        }
-        floatingIsland.onDragDelta = { [weak self] delta in
-            guard let self = self else { return }
-            self.floatingTrailingConstraint.constant += delta.x
-            self.floatingBottomConstraint.constant += delta.y
-            self.clampFloatingIslandPosition()
-        }
-        floatingIsland.onDragEnded = { [weak self] in
-            guard let self = self else { return }
-            self.clampFloatingIslandPosition()
-            self.config.floatingPillTrailing = Double(self.floatingTrailingConstraint.constant)
-            self.config.floatingPillBottom = Double(self.floatingBottomConstraint.constant)
-            self.config.save()
         }
 
         // Omnibar
@@ -524,7 +431,6 @@ final class BrowserViewController: UIViewController,
         }
         omnibarOverlay.onCancel = { [weak self] in
             self?.omnibarOverlay.dismissOmnibar()
-            self?.scheduleAutoHideBar(after: 3.5)
         }
 
         // Find-in-page
@@ -537,7 +443,6 @@ final class BrowserViewController: UIViewController,
         findBar.onClose = { [weak self] in
             self?.clearFindInPage()
             self?.findBar.deactivate()
-            self?.scheduleAutoHideBar(after: 3.5)
         }
     }
 
@@ -870,7 +775,7 @@ final class BrowserViewController: UIViewController,
 
         if tab.isStartPage {
             startPageView.isHidden = false
-            setAddressBarHidden(false, animated: false)
+            setAddressBarMinimized(false, animated: false)
             startPageView.updateSpace(config.activeSpace)
             startPageView.reloadBookmarks()
             refreshAddressBarState()
@@ -896,14 +801,7 @@ final class BrowserViewController: UIViewController,
             config.save()
         }
 
-        if !config.isAutoHideBarEnabled {
-            setAddressBarHidden(false, animated: false)
-        } else {
-            rebuildDynamicViewportConstraints(animated: false)
-            if !isAddressBarHidden && !wv.isLoading {
-                scheduleAutoHideBar(after: 2.0)
-            }
-        }
+        setAddressBarMinimized(false, animated: false)
         refreshAddressBarState()
         applyForegroundJetsamProtectionSoon()
     }
@@ -949,10 +847,7 @@ final class BrowserViewController: UIViewController,
         injectConfiguredScriptsAndRules(into: wv.configuration.userContentController, forURL: url.absoluteString)
         wv.load(URLRequest(url: url))
 
-        rebuildDynamicViewportConstraints(animated: true)
-        if config.isAutoHideBarEnabled {
-            scheduleAutoHideBar(after: 2.4)
-        }
+        setAddressBarMinimized(false, animated: true)
         refreshAddressBarState()
     }
 
@@ -985,17 +880,10 @@ final class BrowserViewController: UIViewController,
                 progress: 0,
                 tabCount: max(1, spaceTabs.count)
             )
-            floatingIsland.updateInfo(
-                domain: "",
-                tabCount: max(1, spaceTabs.count),
-                isIncognito: config.activeSpace.isIncognito,
-                isBottomMode: config.addressBarPosition == .bottom
-            )
             return
         }
         let wv = webViews[tab.id]
         let urlStr = tab.isStartPage ? "" : (wv?.url?.absoluteString ?? tab.urlString)
-        let domain = urlStr.isEmpty ? "" : JBURLHelper.displayDomain(urlStr)
         addressBar.updateState(
             urlString: urlStr,
             space: config.activeSpace,
@@ -1004,12 +892,6 @@ final class BrowserViewController: UIViewController,
             isLoading: wv?.isLoading ?? false,
             progress: wv?.estimatedProgress ?? 0,
             tabCount: spaceTabs.count
-        )
-        floatingIsland.updateInfo(
-            domain: domain,
-            tabCount: spaceTabs.count,
-            isIncognito: config.activeSpace.isIncognito,
-            isBottomMode: config.addressBarPosition == .bottom
         )
     }
 
@@ -1530,19 +1412,15 @@ final class BrowserViewController: UIViewController,
                 self?.findBar.activate()
             },
             JBGlassTileItem(
-                symbol: isAddressBarHidden ? "rectangle.bottomthird.inset.filled" : "chevron.down.circle.fill",
-                title: isAddressBarHidden ? "展开底栏" : "沉浸全屏",
-                subtitle: isAddressBarHidden ? "恢复显示" : "收起底栏",
+                symbol: isAddressBarMinimized ? "rectangle.bottomthird.inset.filled" : "chevron.down.circle.fill",
+                title: isAddressBarMinimized ? "展开底栏" : "收缩底栏",
+                subtitle: isAddressBarMinimized ? "完整工具栏" : "极窄域名条",
                 tint: .systemTeal,
-                isActive: isAddressBarHidden,
-                isEnabled: hasLivePage
+                isActive: isAddressBarMinimized,
+                isEnabled: hasLivePage && config.addressBarPosition == .bottom
             ) { [weak self] in
                 guard let self = self else { return }
-                let nextHidden = !self.isAddressBarHidden
-                self.setAddressBarHidden(nextHidden, animated: true)
-                if !nextHidden && self.config.isAutoHideBarEnabled {
-                    self.scheduleAutoHideBar(after: 4.0)
-                }
+                self.setAddressBarMinimized(!self.isAddressBarMinimized, animated: true)
             }
         ]
 
@@ -1556,6 +1434,7 @@ final class BrowserViewController: UIViewController,
             )
             let siteForcedLockdown = (curSiteLockdown == JBLockdownPolicy.enforce)
             let nextSiteLockdown = siteForcedLockdown ? JBLockdownPolicy.inherit : JBLockdownPolicy.enforce
+            let siteAllowsPopups = config.siteOverrides[host]?.allowPopups ?? false
 
             var pageRows: [JBGlassRowItem] = [
                 JBGlassRowItem(
@@ -1581,6 +1460,15 @@ final class BrowserViewController: UIViewController,
                     showsChevron: true
                 ) { [weak self] in
                     self?.presentExternalBrowserPicker(for: pageURL)
+                },
+                JBGlassRowItem(
+                    symbol: "uiwindow.split.2x1",
+                    tint: .systemBlue,
+                    title: "允许此站点新窗口弹窗",
+                    trailingText: siteAllowsPopups ? "始终允许" : "跟随全局",
+                    isSelected: siteAllowsPopups
+                ) { [weak self] in
+                    self?.setSiteAllowPopups(host: host, allow: !siteAllowsPopups)
                 },
                 JBGlassRowItem(
                     symbol: "sparkles",
@@ -1723,6 +1611,20 @@ final class BrowserViewController: UIViewController,
             message: "\(host)：\(JBLockdownPolicy.siteTitle(for: policy))",
             symbol: "lock.shield.fill",
             tint: .systemOrange
+        )
+    }
+
+    private func setSiteAllowPopups(host: String, allow: Bool) {
+        guard !host.isEmpty else { return }
+        var ov = config.siteOverrides[host] ?? SitePolicyOverride()
+        ov.allowPopups = allow ? true : nil
+        config.siteOverrides[host] = ov.isDefault ? nil : ov
+        config.save()
+        JBToastBanner.show(
+            in: view,
+            message: allow ? "已始终允许 \(host) 打开新窗口" : "\(host) 已恢复默认弹窗策略",
+            symbol: allow ? "checkmark.shield.fill" : "hand.raised.fill",
+            tint: allow ? .systemGreen : .systemBlue
         )
     }
 
@@ -1925,15 +1827,14 @@ final class BrowserViewController: UIViewController,
         model.onApplyConfig = { [weak self] updated in
             guard let self = self else { return }
             let barChanged = (self.config.addressBarPosition != updated.addressBarPosition)
-            let autoHideChanged = (self.config.isAutoHideBarEnabled != updated.isAutoHideBarEnabled)
             self.config = updated
             self.applyAppearanceStyle()
             self.syncGlobalLockdownPolicy()
-            if !updated.isAutoHideBarEnabled {
-                self.setAddressBarHidden(false, animated: true)
-            } else if barChanged || autoHideChanged {
+            if !updated.isAutoHideBarEnabled || updated.addressBarPosition != .bottom {
+                self.setAddressBarMinimized(false, animated: true)
+            }
+            if barChanged {
                 self.rebuildDynamicViewportConstraints(animated: true)
-                self.scheduleAutoHideBar(after: 2.2)
             }
             self.refreshRuleListsOnLiveWebViews()
             self.refreshAddressBarState()
@@ -2040,11 +1941,8 @@ final class BrowserViewController: UIViewController,
     private func presentSystemShare(items: [Any]) {
         let act = UIActivityViewController(activityItems: items, applicationActivities: nil)
         if let pop = act.popoverPresentationController {
-            let anchorView: UIView = addressBar.isHidden
-                ? (floatingIsland.isHidden ? view : floatingIsland)
-                : addressBar
-            pop.sourceView = anchorView
-            pop.sourceRect = anchorView.bounds
+            pop.sourceView = addressBar
+            pop.sourceRect = addressBar.bounds
         }
         present(act, animated: true)
     }
@@ -2074,24 +1972,29 @@ final class BrowserViewController: UIViewController,
         }
     }
 
-    // MARK: - WKScriptMessageHandler (Passive Interaction & Userscript GM_* Bridge)
+    // MARK: - WKScriptMessageHandler (Unthrottled Gesture, Safari Scroll & Userscript GM_* Bridge)
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         if message.name == WebCompatEngine.interactionMessageHandlerName {
             let now = Date().timeIntervalSince1970
-            lastUserTouchTime = now
             let kind = (message.body as? String) ?? ""
-            if config.isAutoHideBarEnabled,
-               !isAddressBarHidden,
-               currentTab?.isStartPage == false,
-               omnibarOverlay.isHidden,
-               findBar.isHidden,
-               presentedViewController == nil {
-                if kind == "scroll" && (now - lastBarShownAt) > 0.45 {
-                    setAddressBarHidden(true, animated: true)
-                } else if kind == "touch" && (now - lastBarShownAt) > 1.2 {
-                    scheduleAutoHideBar(after: 1.6)
-                }
+            if kind == "gesture" {
+                lastUserTouchTime = now
+                return
+            }
+            guard config.isAutoHideBarEnabled,
+                  config.addressBarPosition == .bottom,
+                  currentTab?.isStartPage == false,
+                  omnibarOverlay.isHidden,
+                  findBar.isHidden,
+                  presentedViewController == nil,
+                  (now - lastBarTransitionAt) > 0.26 else {
+                return
+            }
+            if kind == "bar:collapse" && !isAddressBarMinimized {
+                setAddressBarMinimized(true, animated: true)
+            } else if kind == "bar:expand" && isAddressBarMinimized {
+                setAddressBarMinimized(false, animated: true)
             }
             return
         }
@@ -2277,9 +2180,6 @@ setTimeout(function() {
         }
         if webView === currentWebView {
             applyForegroundJetsamProtectionSoon()
-            if config.isAutoHideBarEnabled {
-                scheduleAutoHideBar(after: 1.8)
-            }
         }
     }
 
@@ -2402,17 +2302,112 @@ setTimeout(function() {
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
         guard let targetURL = navigationAction.request.url else { return nil }
-        let allowed = DOMPurifier.shouldAllowWindowOpen(
-            navigationAction: navigationAction,
-            lastNativeTouchTimestamp: lastUserTouchTime,
-            blockWithoutGesture: config.blockPopupsWithoutGesture
-        )
-        if !allowed {
-            JBToastBanner.show(in: view, message: "已拦截非手势触发弹窗", symbol: "hand.raised.fill")
+        let scheme = targetURL.scheme?.lowercased() ?? ""
+
+        // Non-web custom URL scheme opened via window.open (e.g. apple-magnifier://)
+        if !scheme.isEmpty && !["http", "https", "about", "blob", "data", "file"].contains(scheme) {
+            if webView === currentWebView, UIApplication.shared.canOpenURL(targetURL) {
+                let alert = UIAlertController(
+                    title: "允许打开外部应用？",
+                    message: "网页请求拉起「\(scheme)://」协议应用",
+                    preferredStyle: .alert
+                )
+                alert.addAction(UIAlertAction(title: "拦截", style: .cancel))
+                alert.addAction(UIAlertAction(title: "允许打开", style: .default) { _ in
+                    UIApplication.shared.open(targetURL, options: [:], completionHandler: nil)
+                })
+                present(alert, animated: true)
+            }
             return nil
         }
-        createNewTab(in: config.activeSpace, urlString: targetURL.absoluteString, selectImmediately: true)
+
+        let sourceHost = JBURLHelper.hostKey(webView.url?.absoluteString ?? currentTab?.urlString)
+        let siteTrusted = (!sourceHost.isEmpty && (config.siteOverrides[sourceHost]?.allowPopups == true))
+        let policy = config.effectivePopupPolicy
+
+        if policy == .allowAll
+            || siteTrusted
+            || DOMPurifier.isUserGestureInitiated(
+                navigationAction: navigationAction,
+                lastNativeTouchTimestamp: lastUserTouchTime
+            ) {
+            createNewTab(in: config.activeSpace, urlString: targetURL.absoluteString, selectImmediately: true)
+            return nil
+        }
+
+        if policy == .blockAuto {
+            JBToastBanner.show(
+                in: view,
+                message: "已静默拦截自动弹窗（可在设置切换为询问）",
+                symbol: "hand.raised.fill",
+                tint: .systemOrange
+            )
+            return nil
+        }
+
+        // Default (.ask): prompt user whether to open or trust site!
+        if webView === currentWebView {
+            presentPopupPermissionPrompt(targetURL: targetURL, sourceHost: sourceHost)
+        }
         return nil
+    }
+
+    private func presentPopupPermissionPrompt(targetURL: URL, sourceHost: String) {
+        if presentedViewController != nil {
+            createNewTab(in: config.activeSpace, urlString: targetURL.absoluteString, selectImmediately: true)
+            return
+        }
+
+        var allowRows: [JBGlassRowItem] = [
+            JBGlassRowItem(
+                symbol: "plus.square.fill",
+                tint: .systemBlue,
+                title: "允许打开新标签页"
+            ) { [weak self] in
+                guard let self = self else { return }
+                self.createNewTab(in: self.config.activeSpace, urlString: targetURL.absoluteString, selectImmediately: true)
+            },
+            JBGlassRowItem(
+                symbol: "plus.square.on.square",
+                tint: .systemTeal,
+                title: "在后台静默打开标签"
+            ) { [weak self] in
+                guard let self = self else { return }
+                self.createNewTab(in: self.config.activeSpace, urlString: targetURL.absoluteString, selectImmediately: false)
+                JBToastBanner.show(in: self.view, message: "已在后台打开新标签", symbol: "plus.square.on.square", tint: .systemTeal)
+            }
+        ]
+
+        if !sourceHost.isEmpty {
+            allowRows.append(
+                JBGlassRowItem(
+                    symbol: "checkmark.shield.fill",
+                    tint: .systemGreen,
+                    title: "始终允许 \(sourceHost) 打开弹窗"
+                ) { [weak self] in
+                    guard let self = self else { return }
+                    self.setSiteAllowPopups(host: sourceHost, allow: true)
+                    self.createNewTab(in: self.config.activeSpace, urlString: targetURL.absoluteString, selectImmediately: true)
+                }
+            )
+        }
+
+        let blockRows: [JBGlassRowItem] = [
+            JBGlassRowItem(
+                symbol: "hand.raised.fill",
+                tint: .systemRed,
+                title: "拦截此次弹窗",
+                isDestructive: true
+            ) {}
+        ]
+
+        let sheet = JBGlassSheetController(
+            icon: .symbol(name: "uiwindow.split.2x1", top: .systemBlue, bottom: .systemIndigo),
+            title: "网页请求打开新窗口",
+            subtitle: targetURL.absoluteString,
+            sections: [allowRows, blockRows]
+        )
+        present(sheet, animated: false)
     }
 
     func webViewDidClose(_ webView: WKWebView) {

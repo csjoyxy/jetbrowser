@@ -167,7 +167,7 @@ struct BrowserSettingsSheetView: View {
 
                 Section(
                     header: Text("单手交互与搜索引擎"),
-                    footer: Text("开启「浏览网页时自动隐藏地址栏」后，进入网站会自动收起底栏释放 100% 全屏视野，仅留可自由拖动的半透明微胶囊（轻点展开底栏，长按直开控制中心）。")
+                    footer: Text("对齐原生 iOS Safari 交互：向下滚动网页（或向下轻扫地址栏）时底栏平滑下沉为贴底极窄域名条，往回上滑网页或轻点底边即可展开完整地址栏，无任何遮挡视野的悬浮球。")
                 ) {
                     Picker("地址栏布局", selection: $model.config.addressBarPosition) {
                         ForEach(AddressBarPosition.allCases, id: \.self) { pos in
@@ -176,8 +176,10 @@ struct BrowserSettingsSheetView: View {
                     }
                     .onChange(of: model.config.addressBarPosition) { _ in model.commitChange() }
 
-                    Toggle("浏览网页时自动隐藏地址栏", isOn: $model.config.isAutoHideBarEnabled)
-                        .onChange(of: model.config.isAutoHideBarEnabled) { _ in model.commitChange() }
+                    if model.config.addressBarPosition == .bottom {
+                        Toggle("下滑网页自动收缩底栏（Safari 交互）", isOn: $model.config.isAutoHideBarEnabled)
+                            .onChange(of: model.config.isAutoHideBarEnabled) { _ in model.commitChange() }
+                    }
 
                     Picker("默认搜索引擎", selection: $model.config.searchEngine) {
                         ForEach(SearchEngine.allCases, id: \.self) { eng in
@@ -259,13 +261,19 @@ struct BrowserSettingsSheetView: View {
                 }
 
                 Section(
-                    header: Text("Loon 互补网页净化"),
-                    footer: Text("绝不内置臃肿域名规则库；仅使用零内存开销原生 WKContentRuleList 折叠广告被 Loon REJECT 后的空白占位框，并拦截无手势恶意弹窗。")
+                    header: Text("Loon 互补网页净化与弹窗控制"),
+                    footer: Text("绝不内置臃肿域名规则库；折叠广告被 Loon REJECT 后的空白占位框。新窗口弹窗默认「拦截时弹窗询问」，正常点击直接放行，可疑或延迟弹窗会弹出确认面板由您决定允许或始终信任。")
                 ) {
                     Toggle("折叠残留广告空白占位框", isOn: $model.config.domPurifierEnabled)
                         .onChange(of: model.config.domPurifierEnabled) { _ in model.commitChange() }
-                    Toggle("拦截非用户手势恶意弹窗", isOn: $model.config.blockPopupsWithoutGesture)
-                        .onChange(of: model.config.blockPopupsWithoutGesture) { _ in model.commitChange() }
+
+                    Picker("新窗口弹窗策略", selection: $model.config.effectivePopupPolicy) {
+                        ForEach(PopupPolicy.allCases, id: \.self) { pol in
+                            Text(pol.displayName).tag(pol)
+                        }
+                    }
+                    .onChange(of: model.config.effectivePopupPolicy) { _ in model.commitChange() }
+
                     Toggle("启用油猴脚本注入引擎", isOn: $model.config.userscriptsEnabled)
                         .onChange(of: model.config.userscriptsEnabled) { _ in model.commitChange() }
                 }

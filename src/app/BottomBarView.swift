@@ -1,6 +1,6 @@
 import UIKit
 
-// MARK: - JetWeb-Style Specular Frosted Glass Dock Bar (Bottom & Top Modes + Swipe Tab Switch + One-Tap Hide)
+// MARK: - Safari-Interactive Specular Frosted Glass Dock Bar (Expandable & Ultra-Slim Mini Domain Strip)
 
 final class BottomBarView: UIView {
     var onTapBack: (() -> Void)?
@@ -12,16 +12,19 @@ final class BottomBarView: UIView {
     var onQuickNewIncognitoTab: (() -> Void)?
     var onQuickCloseCurrentTab: (() -> Void)?
     var onTapMore: (() -> Void)?
-    var onTapHideBar: (() -> Void)?
-    var onUserInteracted: (() -> Void)?
+    var onRequestMinimize: (() -> Void)?
+    var onRequestExpand: (() -> Void)?
     /// direction: -1 = swipe right (previous tab), +1 = swipe left (next tab or create new at rightmost)
     var onSwipeAddressStep: ((Int) -> Void)?
+
+    private(set) var isMinimized: Bool = false
 
     private let ambientTintView = UIView()
     private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
     private let edgeHighlight = UIView()
-    private let barRow = UIView()
 
+    // Full Expanded Row
+    private let barRow = UIView()
     private let navCapsule = UIView()
     private let backButton = UIButton(type: .system)
     private let forwardButton = UIButton(type: .system)
@@ -36,7 +39,12 @@ final class BottomBarView: UIView {
     private let tabCountButton = UIButton(type: .system)
     private let tabCountLabel = UILabel()
     private let moreButton = UIButton(type: .system)
-    private let hideBarButton = UIButton(type: .system)
+
+    // Safari Collapsed Ultra-Slim Bottom Strip (20pt above Home Indicator — tap or swipe up to expand)
+    private let miniStripControl = UIControl()
+    private let miniSecurityIcon = UIImageView()
+    private let miniDomainLabel = UILabel()
+    private let miniProgressView = UIProgressView(progressViewStyle: .bar)
 
     private var edgeHighlightPositionConstraint: NSLayoutConstraint?
     private var rowPinConstraints: [NSLayoutConstraint] = []
@@ -59,6 +67,7 @@ final class BottomBarView: UIView {
         addSubview(ambientTintView)
 
         blurView.translatesAutoresizingMaskIntoConstraints = false
+        blurView.clipsToBounds = true
         addSubview(blurView)
 
         edgeHighlight.translatesAutoresizingMaskIntoConstraints = false
@@ -67,6 +76,15 @@ final class BottomBarView: UIView {
 
         barRow.translatesAutoresizingMaskIntoConstraints = false
         blurView.contentView.addSubview(barRow)
+
+        miniStripControl.translatesAutoresizingMaskIntoConstraints = false
+        miniStripControl.alpha = 0
+        miniStripControl.isUserInteractionEnabled = false
+        miniStripControl.addTarget(self, action: #selector(miniStripTapped), for: .touchUpInside)
+        let miniSwipeUp = UISwipeGestureRecognizer(target: self, action: #selector(miniStripTapped))
+        miniSwipeUp.direction = .up
+        miniStripControl.addGestureRecognizer(miniSwipeUp)
+        blurView.contentView.addSubview(miniStripControl)
 
         let hairline = 1.0 / UIScreen.main.scale
 
@@ -87,7 +105,52 @@ final class BottomBarView: UIView {
 
             barRow.leadingAnchor.constraint(equalTo: blurView.contentView.leadingAnchor, constant: 10),
             barRow.trailingAnchor.constraint(equalTo: blurView.contentView.trailingAnchor, constant: -10),
-            barRow.heightAnchor.constraint(equalToConstant: 44)
+            barRow.heightAnchor.constraint(equalToConstant: 44),
+
+            miniStripControl.leadingAnchor.constraint(equalTo: blurView.contentView.leadingAnchor),
+            miniStripControl.trailingAnchor.constraint(equalTo: blurView.contentView.trailingAnchor),
+            miniStripControl.heightAnchor.constraint(equalToConstant: 21)
+        ])
+
+        // Mini Strip Subviews (Safari-style centered tiny lock + domain)
+        miniSecurityIcon.translatesAutoresizingMaskIntoConstraints = false
+        miniSecurityIcon.contentMode = .scaleAspectFit
+        miniSecurityIcon.tintColor = .secondaryLabel
+        miniSecurityIcon.isUserInteractionEnabled = false
+
+        miniDomainLabel.translatesAutoresizingMaskIntoConstraints = false
+        miniDomainLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        miniDomainLabel.textColor = .secondaryLabel
+        miniDomainLabel.lineBreakMode = .byTruncatingTail
+        miniDomainLabel.isUserInteractionEnabled = false
+
+        let miniStack = UIStackView(arrangedSubviews: [miniSecurityIcon, miniDomainLabel])
+        miniStack.translatesAutoresizingMaskIntoConstraints = false
+        miniStack.axis = .horizontal
+        miniStack.alignment = .center
+        miniStack.spacing = 4
+        miniStack.isUserInteractionEnabled = false
+        miniStripControl.addSubview(miniStack)
+
+        miniProgressView.translatesAutoresizingMaskIntoConstraints = false
+        miniProgressView.trackTintColor = .clear
+        miniProgressView.progressTintColor = .systemBlue
+        miniProgressView.isHidden = true
+        miniProgressView.isUserInteractionEnabled = false
+        miniStripControl.addSubview(miniProgressView)
+
+        NSLayoutConstraint.activate([
+            miniSecurityIcon.widthAnchor.constraint(equalToConstant: 10),
+            miniSecurityIcon.heightAnchor.constraint(equalToConstant: 10),
+            miniStack.centerXAnchor.constraint(equalTo: miniStripControl.centerXAnchor),
+            miniStack.centerYAnchor.constraint(equalTo: miniStripControl.centerYAnchor),
+            miniStack.leadingAnchor.constraint(greaterThanOrEqualTo: miniStripControl.leadingAnchor, constant: 24),
+            miniStack.trailingAnchor.constraint(lessThanOrEqualTo: miniStripControl.trailingAnchor, constant: -24),
+
+            miniProgressView.topAnchor.constraint(equalTo: miniStripControl.topAnchor),
+            miniProgressView.leadingAnchor.constraint(equalTo: miniStripControl.leadingAnchor),
+            miniProgressView.trailingAnchor.constraint(equalTo: miniStripControl.trailingAnchor),
+            miniProgressView.heightAnchor.constraint(equalToConstant: 1.5)
         ])
 
         // 1. Left Navigation Capsule (< >)
@@ -96,8 +159,8 @@ final class BottomBarView: UIView {
         navCapsule.layer.cornerCurve = .continuous
         barRow.addSubview(navCapsule)
 
-        configureIconButton(backButton, symbol: "chevron.left", pointSize: 14.5, width: 31, action: #selector(backTapped))
-        configureIconButton(forwardButton, symbol: "chevron.right", pointSize: 14.5, width: 31, action: #selector(forwardTapped))
+        configureIconButton(backButton, symbol: "chevron.left", pointSize: 14.5, width: 32, action: #selector(backTapped))
+        configureIconButton(forwardButton, symbol: "chevron.right", pointSize: 14.5, width: 32, action: #selector(forwardTapped))
 
         let navStack = UIStackView(arrangedSubviews: [backButton, forwardButton])
         navStack.translatesAutoresizingMaskIntoConstraints = false
@@ -106,7 +169,7 @@ final class BottomBarView: UIView {
         navStack.spacing = 0
         navCapsule.addSubview(navStack)
 
-        // 2. Center Specular Address Capsule (with Horizontal Swipe Tab Switch)
+        // 2. Center Specular Address Capsule (Horizontal Swipe Tab Switch + Vertical Swipe Down Collapse)
         addressCapsule.translatesAutoresizingMaskIntoConstraints = false
         addressCapsule.layer.cornerRadius = 19
         addressCapsule.layer.cornerCurve = .continuous
@@ -121,7 +184,7 @@ final class BottomBarView: UIView {
         addressCapsule.addSubview(securityIcon)
 
         domainLabel.translatesAutoresizingMaskIntoConstraints = false
-        domainLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        domainLabel.font = .systemFont(ofSize: 14, weight: .semibold)
         domainLabel.textColor = .label
         domainLabel.textAlignment = .center
         domainLabel.lineBreakMode = .byTruncatingTail
@@ -142,7 +205,7 @@ final class BottomBarView: UIView {
         let swipePan = UIPanGestureRecognizer(target: self, action: #selector(handleCapsulePan(_:)))
         addressCapsule.addGestureRecognizer(swipePan)
 
-        // 3. Right Tools Capsule ([N]  •••  ⌄)
+        // 3. Right Tools Capsule ([N]  Control-Center)
         toolsCapsule.translatesAutoresizingMaskIntoConstraints = false
         toolsCapsule.layer.cornerRadius = 19
         toolsCapsule.layer.cornerCurve = .continuous
@@ -179,14 +242,13 @@ final class BottomBarView: UIView {
         tabCountLabel.text = "1"
         badgeBox.addSubview(tabCountLabel)
 
-        configureIconButton(moreButton, symbol: "slider.horizontal.3", pointSize: 14, width: 32, action: #selector(moreTapped))
-        configureIconButton(hideBarButton, symbol: "chevron.down", pointSize: 13.5, width: 30, action: #selector(hideBarTapped))
+        configureIconButton(moreButton, symbol: "slider.horizontal.3", pointSize: 14.5, width: 34, action: #selector(moreTapped))
 
-        let rightStack = UIStackView(arrangedSubviews: [tabCountButton, moreButton, hideBarButton])
+        let rightStack = UIStackView(arrangedSubviews: [tabCountButton, moreButton])
         rightStack.translatesAutoresizingMaskIntoConstraints = false
         rightStack.axis = .horizontal
         rightStack.alignment = .center
-        rightStack.spacing = 1
+        rightStack.spacing = 2
         toolsCapsule.addSubview(rightStack)
 
         NSLayoutConstraint.activate([
@@ -206,7 +268,7 @@ final class BottomBarView: UIView {
             rightStack.trailingAnchor.constraint(equalTo: toolsCapsule.trailingAnchor, constant: -3),
             rightStack.centerYAnchor.constraint(equalTo: toolsCapsule.centerYAnchor),
 
-            tabCountButton.widthAnchor.constraint(equalToConstant: 31),
+            tabCountButton.widthAnchor.constraint(equalToConstant: 32),
             tabCountButton.heightAnchor.constraint(equalToConstant: 36),
             badgeBox.centerXAnchor.constraint(equalTo: tabCountButton.centerXAnchor),
             badgeBox.centerYAnchor.constraint(equalTo: tabCountButton.centerYAnchor),
@@ -215,21 +277,21 @@ final class BottomBarView: UIView {
             tabCountLabel.centerXAnchor.constraint(equalTo: badgeBox.centerXAnchor),
             tabCountLabel.centerYAnchor.constraint(equalTo: badgeBox.centerYAnchor),
 
-            addressCapsule.leadingAnchor.constraint(equalTo: navCapsule.trailingAnchor, constant: 7),
-            addressCapsule.trailingAnchor.constraint(equalTo: toolsCapsule.leadingAnchor, constant: -7),
+            addressCapsule.leadingAnchor.constraint(equalTo: navCapsule.trailingAnchor, constant: 8),
+            addressCapsule.trailingAnchor.constraint(equalTo: toolsCapsule.leadingAnchor, constant: -8),
             addressCapsule.centerYAnchor.constraint(equalTo: barRow.centerYAnchor),
             addressCapsule.heightAnchor.constraint(equalToConstant: 38),
 
-            securityIcon.leadingAnchor.constraint(equalTo: addressCapsule.leadingAnchor, constant: 10),
+            securityIcon.leadingAnchor.constraint(equalTo: addressCapsule.leadingAnchor, constant: 11),
             securityIcon.centerYAnchor.constraint(equalTo: addressCapsule.centerYAnchor),
             securityIcon.widthAnchor.constraint(equalToConstant: 13),
             securityIcon.heightAnchor.constraint(equalToConstant: 13),
 
             domainLabel.leadingAnchor.constraint(equalTo: securityIcon.trailingAnchor, constant: 5),
-            domainLabel.trailingAnchor.constraint(equalTo: reloadStopButton.leadingAnchor, constant: -3),
+            domainLabel.trailingAnchor.constraint(equalTo: reloadStopButton.leadingAnchor, constant: -4),
             domainLabel.centerYAnchor.constraint(equalTo: addressCapsule.centerYAnchor),
 
-            reloadStopButton.trailingAnchor.constraint(equalTo: addressCapsule.trailingAnchor, constant: -5),
+            reloadStopButton.trailingAnchor.constraint(equalTo: addressCapsule.trailingAnchor, constant: -6),
             reloadStopButton.centerYAnchor.constraint(equalTo: addressCapsule.centerYAnchor),
             reloadStopButton.widthAnchor.constraint(equalToConstant: 26),
             reloadStopButton.heightAnchor.constraint(equalToConstant: 26),
@@ -243,32 +305,47 @@ final class BottomBarView: UIView {
         updateReloadIcon(loading: false)
     }
 
-    func configureDockEdge(position: AddressBarPosition, safeAreaGuide: UILayoutGuide) {
+    func configureLayout(position: AddressBarPosition, minimized: Bool, safeAreaGuide: UILayoutGuide) {
+        let effectiveMin = (position == .bottom) && minimized
+        isMinimized = effectiveMin
+
         NSLayoutConstraint.deactivate(rowPinConstraints)
         edgeHighlightPositionConstraint?.isActive = false
 
         if position == .bottom {
             let hl = edgeHighlight.topAnchor.constraint(equalTo: blurView.contentView.topAnchor)
             edgeHighlightPositionConstraint = hl
-            rowPinConstraints = [
-                hl,
-                barRow.topAnchor.constraint(equalTo: blurView.contentView.topAnchor, constant: 5),
-                barRow.bottomAnchor.constraint(equalTo: safeAreaGuide.bottomAnchor, constant: -2)
-            ]
-            let cfg = UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
-            hideBarButton.setImage(UIImage(systemName: "chevron.down", withConfiguration: cfg), for: .normal)
+            if effectiveMin {
+                rowPinConstraints = [
+                    hl,
+                    miniStripControl.topAnchor.constraint(equalTo: blurView.contentView.topAnchor, constant: 2),
+                    miniStripControl.bottomAnchor.constraint(equalTo: safeAreaGuide.bottomAnchor),
+                    barRow.topAnchor.constraint(equalTo: blurView.contentView.topAnchor, constant: 6)
+                ]
+            } else {
+                rowPinConstraints = [
+                    hl,
+                    barRow.topAnchor.constraint(equalTo: blurView.contentView.topAnchor, constant: 5),
+                    barRow.bottomAnchor.constraint(equalTo: safeAreaGuide.bottomAnchor, constant: -2),
+                    miniStripControl.bottomAnchor.constraint(equalTo: safeAreaGuide.bottomAnchor)
+                ]
+            }
         } else {
             let hl = edgeHighlight.bottomAnchor.constraint(equalTo: blurView.contentView.bottomAnchor)
             edgeHighlightPositionConstraint = hl
             rowPinConstraints = [
                 hl,
                 barRow.topAnchor.constraint(equalTo: safeAreaGuide.topAnchor, constant: 2),
-                barRow.bottomAnchor.constraint(equalTo: blurView.contentView.bottomAnchor, constant: -5)
+                barRow.bottomAnchor.constraint(equalTo: blurView.contentView.bottomAnchor, constant: -5),
+                miniStripControl.bottomAnchor.constraint(equalTo: blurView.contentView.bottomAnchor)
             ]
-            let cfg = UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
-            hideBarButton.setImage(UIImage(systemName: "chevron.up", withConfiguration: cfg), for: .normal)
         }
         NSLayoutConstraint.activate(rowPinConstraints)
+
+        barRow.alpha = effectiveMin ? 0.0 : 1.0
+        barRow.isUserInteractionEnabled = !effectiveMin
+        miniStripControl.alpha = effectiveMin ? 1.0 : 0.0
+        miniStripControl.isUserInteractionEnabled = effectiveMin
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
@@ -346,32 +423,47 @@ final class BottomBarView: UIView {
 
         let isStart = urlString.isEmpty
         reloadStopButton.isHidden = isStart
-        hideBarButton.isHidden = isStart
         let domain = isStart ? "搜索或输入网址" : JBURLHelper.displayDomain(urlString)
         domainLabel.text = domain
         domainLabel.textColor = isStart ? .secondaryLabel : .label
+        miniDomainLabel.text = domain
 
         let iconCfg = UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        let miniIconCfg = UIImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
         if space.isIncognito {
             securityIcon.image = UIImage(systemName: "eye.slash.fill", withConfiguration: iconCfg)
             securityIcon.tintColor = .systemPurple
+            miniSecurityIcon.image = UIImage(systemName: "eye.slash.fill", withConfiguration: miniIconCfg)
+            miniSecurityIcon.tintColor = .systemPurple
         } else if isStart {
             securityIcon.image = UIImage(systemName: "magnifyingglass", withConfiguration: iconCfg)
             securityIcon.tintColor = .secondaryLabel
+            miniSecurityIcon.image = UIImage(systemName: "magnifyingglass", withConfiguration: miniIconCfg)
+            miniSecurityIcon.tintColor = .secondaryLabel
         } else if urlString.lowercased().hasPrefix("https://") {
+            let fg = JBGlassPalette.foreground(for: .emerald)
             securityIcon.image = UIImage(systemName: "lock.fill", withConfiguration: iconCfg)
-            securityIcon.tintColor = JBGlassPalette.foreground(for: .emerald)
+            securityIcon.tintColor = fg
+            miniSecurityIcon.image = UIImage(systemName: "lock.fill", withConfiguration: miniIconCfg)
+            miniSecurityIcon.tintColor = .secondaryLabel
         } else {
             securityIcon.image = UIImage(systemName: "exclamationmark.triangle.fill", withConfiguration: iconCfg)
             securityIcon.tintColor = .systemOrange
+            miniSecurityIcon.image = UIImage(systemName: "exclamationmark.triangle.fill", withConfiguration: miniIconCfg)
+            miniSecurityIcon.tintColor = .systemOrange
         }
 
         if isLoading && progress < 0.99 {
+            let p = Float(max(0.06, progress))
             progressView.isHidden = false
-            progressView.setProgress(Float(max(0.06, progress)), animated: true)
+            progressView.setProgress(p, animated: true)
+            miniProgressView.isHidden = false
+            miniProgressView.setProgress(p, animated: true)
         } else {
             progressView.isHidden = true
             progressView.setProgress(0, animated: false)
+            miniProgressView.isHidden = true
+            miniProgressView.setProgress(0, animated: false)
         }
 
         tabCountLabel.text = tabCount > 99 ? "99" : "\(max(1, tabCount))"
@@ -382,18 +474,23 @@ final class BottomBarView: UIView {
     }
 
     @objc private func handleCapsulePan(_ pan: UIPanGestureRecognizer) {
-        let tx = pan.translation(in: addressCapsule).x
+        let tr = pan.translation(in: addressCapsule)
         switch pan.state {
         case .began:
             didTriggerSwipeInGesture = false
-            onUserInteracted?()
         case .changed:
-            let damped = max(-26, min(26, tx * 0.35))
-            domainLabel.transform = CGAffineTransform(translationX: damped, y: 0)
-            if !didTriggerSwipeInGesture && abs(tx) >= 46 {
+            if !didTriggerSwipeInGesture && tr.y >= 22 && abs(tr.y) > abs(tr.x) * 1.25 {
                 didTriggerSwipeInGesture = true
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                onSwipeAddressStep?(tx < 0 ? 1 : -1)
+                onRequestMinimize?()
+                return
+            }
+            let damped = max(-26, min(26, tr.x * 0.35))
+            domainLabel.transform = CGAffineTransform(translationX: damped, y: 0)
+            if !didTriggerSwipeInGesture && abs(tr.x) >= 46 && abs(tr.x) > abs(tr.y) {
+                didTriggerSwipeInGesture = true
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                onSwipeAddressStep?(tr.x < 0 ? 1 : -1)
             }
         case .ended, .cancelled, .failed:
             UIView.animate(withDuration: 0.18) {
@@ -404,199 +501,17 @@ final class BottomBarView: UIView {
         }
     }
 
-    @objc private func backTapped() {
-        onUserInteracted?()
-        onTapBack?()
-    }
-    @objc private func forwardTapped() {
-        onUserInteracted?()
-        onTapForward?()
-    }
-    @objc private func addressTapped() {
-        onUserInteracted?()
-        onTapAddress?()
-    }
-    @objc private func reloadStopTapped() {
-        onUserInteracted?()
-        onTapReloadOrStop?()
-    }
-    @objc private func tabsTapped() {
-        onUserInteracted?()
-        onTapTabs?()
-    }
-    @objc private func moreTapped() {
-        onUserInteracted?()
-        onTapMore?()
-    }
-    @objc private func hideBarTapped() {
+    @objc private func miniStripTapped() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        onTapHideBar?()
-    }
-}
-
-// MARK: - JetWeb Draggable Translucent Floating Glass Pill (Shown When Address Bar Auto-Hides)
-
-final class FloatingBrowserIslandView: UIView {
-    var onTapExpand: (() -> Void)?
-    var onLongPressMenu: (() -> Void)?
-    var onDragDelta: ((CGPoint) -> Void)?
-    var onDragEnded: (() -> Void)?
-
-    private let pillBlur = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
-    private let dotView = UIView()
-    private let titleLabel = UILabel()
-    private let expandIcon = UIImageView()
-    private var idleFadeWorkItem: DispatchWorkItem?
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        translatesAutoresizingMaskIntoConstraints = false
-        layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.16
-        layer.shadowRadius = 14
-        layer.shadowOffset = CGSize(width: 0, height: 5)
-
-        pillBlur.translatesAutoresizingMaskIntoConstraints = false
-        pillBlur.layer.cornerRadius = 18
-        pillBlur.layer.cornerCurve = .continuous
-        pillBlur.clipsToBounds = true
-        addSubview(pillBlur)
-
-        dotView.translatesAutoresizingMaskIntoConstraints = false
-        dotView.layer.cornerRadius = 3.5
-        dotView.backgroundColor = .systemGreen
-        dotView.isUserInteractionEnabled = false
-
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
-        titleLabel.textColor = .label
-        titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.text = "展开底栏"
-
-        expandIcon.translatesAutoresizingMaskIntoConstraints = false
-        expandIcon.image = UIImage(
-            systemName: "chevron.up",
-            withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .bold)
-        )
-        expandIcon.tintColor = .secondaryLabel
-        expandIcon.contentMode = .scaleAspectFit
-        expandIcon.setContentHuggingPriority(.required, for: .horizontal)
-        expandIcon.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        let stack = UIStackView(arrangedSubviews: [dotView, titleLabel, expandIcon])
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.axis = .horizontal
-        stack.alignment = .center
-        stack.spacing = 6
-        stack.isUserInteractionEnabled = false
-        pillBlur.contentView.addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 36),
-            widthAnchor.constraint(lessThanOrEqualToConstant: 176),
-
-            pillBlur.topAnchor.constraint(equalTo: topAnchor),
-            pillBlur.leadingAnchor.constraint(equalTo: leadingAnchor),
-            pillBlur.trailingAnchor.constraint(equalTo: trailingAnchor),
-            pillBlur.bottomAnchor.constraint(equalTo: bottomAnchor),
-
-            dotView.widthAnchor.constraint(equalToConstant: 7),
-            dotView.heightAnchor.constraint(equalToConstant: 7),
-
-            stack.leadingAnchor.constraint(equalTo: pillBlur.contentView.leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: pillBlur.contentView.trailingAnchor, constant: -11),
-            stack.centerYAnchor.constraint(equalTo: pillBlur.contentView.centerYAnchor)
-        ])
-
-        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
-        pillBlur.addGestureRecognizer(tap)
-
-        let lp = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
-        lp.minimumPressDuration = 0.38
-        pillBlur.addGestureRecognizer(lp)
-
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
-        pillBlur.addGestureRecognizer(pan)
-
-        updateSpecularBorder()
+        onRequestExpand?()
     }
 
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        if bounds.width > 0 {
-            layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: 18).cgPath
-        }
-    }
-
-    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
-        super.traitCollectionDidChange(previousTraitCollection)
-        updateSpecularBorder()
-    }
-
-    func updateSpecularBorder() {
-        let isDark = (traitCollection.userInterfaceStyle == .dark)
-        pillBlur.layer.borderWidth = 1.0 / UIScreen.main.scale
-        pillBlur.layer.borderColor = UIColor.white.withAlphaComponent(isDark ? 0.20 : 0.76).cgColor
-    }
-
-    func updateInfo(domain: String, tabCount: Int, isIncognito: Bool, isBottomMode: Bool) {
-        let shortHost = domain.isEmpty ? "底栏" : domain
-        titleLabel.text = "\(shortHost) · \(max(1, tabCount))"
-        dotView.backgroundColor = isIncognito ? .systemPurple : .systemGreen
-        let sym = isBottomMode ? "chevron.up" : "chevron.down"
-        expandIcon.image = UIImage(
-            systemName: sym,
-            withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .bold)
-        )
-    }
-
-    func pulseAndScheduleIdleDim() {
-        idleFadeWorkItem?.cancel()
-        UIView.animate(withDuration: 0.16) {
-            self.alpha = 0.96
-        }
-        let work = DispatchWorkItem { [weak self] in
-            UIView.animate(withDuration: 0.35) {
-                self?.alpha = 0.68
-            }
-        }
-        idleFadeWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4, execute: work)
-    }
-
-    @objc private func handleTap() {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        onTapExpand?()
-    }
-
-    @objc private func handleLongPress(_ gr: UILongPressGestureRecognizer) {
-        if gr.state == .began {
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-            pulseAndScheduleIdleDim()
-            onLongPressMenu?()
-        }
-    }
-
-    @objc private func handlePan(_ pan: UIPanGestureRecognizer) {
-        let delta = pan.translation(in: superview)
-        pan.setTranslation(.zero, in: superview)
-        switch pan.state {
-        case .began:
-            idleFadeWorkItem?.cancel()
-            alpha = 1.0
-        case .changed:
-            onDragDelta?(delta)
-        case .ended, .cancelled, .failed:
-            onDragEnded?()
-            pulseAndScheduleIdleDim()
-        default:
-            break
-        }
-    }
+    @objc private func backTapped() { onTapBack?() }
+    @objc private func forwardTapped() { onTapForward?() }
+    @objc private func addressTapped() { onTapAddress?() }
+    @objc private func reloadStopTapped() { onTapReloadOrStop?() }
+    @objc private func tabsTapped() { onTapTabs?() }
+    @objc private func moreTapped() { onTapMore?() }
 }
 
 // MARK: - Find-in-Page Floating Bar

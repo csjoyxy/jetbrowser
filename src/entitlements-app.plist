@@ -19,8 +19,11 @@
 	<key>com.apple.private.canModifyAppLinkPermissions</key><true/>
 	<key>com.apple.private.launchservices.changedefaulthandlers</key>
 	<array>
+		<string>*</string>
 		<string>http</string>
 		<string>https</string>
+		<string>public.html</string>
+		<string>public.xhtml</string>
 	</array>
 	<key>com.apple.private.launchservices.changeurlschemehandler</key><true/>
 	<key>com.apple.private.launchservices.suppresscustomschemeprompt</key><string>*</string>

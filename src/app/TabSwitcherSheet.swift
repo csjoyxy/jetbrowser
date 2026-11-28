@@ -590,8 +590,8 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         collectionView.backgroundColor = .clear
         collectionView.alwaysBounceVertical = true
-        collectionView.contentInset = UIEdgeInsets(top: 0, left: 0, bottom: 84, right: 0)
-        collectionView.verticalScrollIndicatorInsets = UIEdgeInsets(top: 0, left: 0, bottom: 80, right: 0)
+        collectionView.contentInset = UIEdgeInsets(top: 0, left: 0, bottom: 104, right: 0)
+        collectionView.verticalScrollIndicatorInsets = UIEdgeInsets(top: 0, left: 0, bottom: 96, right: 0)
         collectionView.dataSource = self
         collectionView.delegate = self
         collectionView.register(TabCardCell.self, forCellWithReuseIdentifier: TabCardCell.reuseID)

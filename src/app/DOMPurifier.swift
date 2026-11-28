@@ -78,7 +78,7 @@ final class DOMPurifier {
             return true
         }
         let elapsed = Date().timeIntervalSince1970 - lastNativeTouchTimestamp
-        return elapsed >= -0.1 && elapsed <= 2.6
+        return elapsed >= -0.1 && elapsed <= 4.0
     }
 
     // Compact CSS-display-none rules complementing Loon network REJECT (0 domain bloat)

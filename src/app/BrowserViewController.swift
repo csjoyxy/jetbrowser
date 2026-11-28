@@ -93,6 +93,7 @@ final class BrowserViewController: UIViewController,
     // Live WKWebViews keyed by TabItem.id (StartPage & Dehydrated tabs are NOT in this map -> 0 MB!)
     private var webViews: [String: WKWebView] = [:]
     private var kvoTokens: [String: [NSKeyValueObservation]] = [:]
+    private var popupOpenerTabIds: [String: String] = [:]
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
     private var pendingScrollRestoreRatio: [String: Double] = [:]
     private var crashedReloadOnceSet: Set<String> = []
@@ -655,6 +656,8 @@ final class BrowserViewController: UIViewController,
     private func closeTab(id: String) {
         guard let idx = config.tabs.firstIndex(where: { $0.id == id }) else { return }
         let removed = config.tabs.remove(at: idx)
+        let openerId = popupOpenerTabIds.removeValue(forKey: id)
+        popupOpenerTabIds = popupOpenerTabIds.filter { $0.value != id }
         destroyWebView(forTabId: id)
 
         let remaining = tabs(in: removed.space)
@@ -663,7 +666,11 @@ final class BrowserViewController: UIViewController,
             config.tabs.append(replacement)
             config.selectedTabIdsBySpace[removed.space.rawValue] = replacement.id
         } else if config.selectedTabIdsBySpace[removed.space.rawValue] == id {
-            config.selectedTabIdsBySpace[removed.space.rawValue] = remaining.last?.id
+            if let openerId = openerId, remaining.contains(where: { $0.id == openerId }) {
+                config.selectedTabIdsBySpace[removed.space.rawValue] = openerId
+            } else {
+                config.selectedTabIdsBySpace[removed.space.rawValue] = remaining.last?.id
+            }
         }
         config.save()
         renderActiveTab()
@@ -731,9 +738,11 @@ final class BrowserViewController: UIViewController,
         ])
     }
 
-    private func buildWebView(for tab: TabItem) -> WKWebView {
-        let wkConfig = WKWebViewConfiguration()
-        wkConfig.websiteDataStore = dataStore(for: tab.space)
+    private func buildWebView(for tab: TabItem, inheritedConfiguration: WKWebViewConfiguration? = nil) -> WKWebView {
+        let wkConfig = inheritedConfiguration ?? WKWebViewConfiguration()
+        if inheritedConfiguration == nil {
+            wkConfig.websiteDataStore = dataStore(for: tab.space)
+        }
         wkConfig.allowsInlineMediaPlayback = true
         wkConfig.mediaTypesRequiringUserActionForPlayback = [.audio]
         wkConfig.preferences.javaScriptCanOpenWindowsAutomatically = true
@@ -867,7 +876,7 @@ final class BrowserViewController: UIViewController,
             wv.removeFromSuperview()
         }
 
-        if tab.isStartPage {
+        if tab.isStartPage && webViews[tab.id] == nil {
             startPageView.isHidden = false
             setAddressBarMinimized(false, animated: false)
             startPageView.updateSpace(config.activeSpace)
@@ -1006,6 +1015,9 @@ final class BrowserViewController: UIViewController,
 
     @discardableResult
     private func dehydrateTab(id: String, reason: String) -> Bool {
+        if reason != "manual" && popupOpenerTabIds.values.contains(id) {
+            return false
+        }
         guard let idx = config.tabs.firstIndex(where: { $0.id == id }),
               !config.tabs[idx].isStartPage,
               let wv = webViews[id] else {
@@ -1385,6 +1397,7 @@ final class BrowserViewController: UIViewController,
 
         if let pc = sheet.sheetPresentationController {
             pc.detents = [.medium(), .large()]
+            pc.selectedDetentIdentifier = .large
             pc.prefersGrabberVisible = true
         }
         present(sheet, animated: true)
@@ -2389,17 +2402,63 @@ setTimeout(function() {
 
     // MARK: - WKUIDelegate (Popup Filter, Context Menu Save Image, Media & JS Dialogs)
 
+    private func createChildPopupWebView(
+        openerWebView: WKWebView,
+        configuration: WKWebViewConfiguration,
+        targetURL: URL?,
+        sourceHost: String
+    ) -> WKWebView {
+        let openerEntry = webViews.first(where: { $0.value === openerWebView })
+        let openerTabId = openerEntry?.key
+        let openerSpace = openerTabId.flatMap { id in
+            config.tabs.first(where: { $0.id == id })?.space
+        } ?? config.activeSpace
+
+        let rawURL = targetURL?.absoluteString ?? ""
+        let cleanURL = JBURLHelper.sanitizePersistedURL(rawURL)
+        let displayTitle: String
+        if !cleanURL.isEmpty {
+            displayTitle = JBURLHelper.displayDomain(cleanURL)
+        } else if !sourceHost.isEmpty {
+            displayTitle = "\(sourceHost) 窗口"
+        } else {
+            displayTitle = "新窗口"
+        }
+
+        let item = TabItem(
+            space: openerSpace,
+            title: displayTitle,
+            urlString: cleanURL
+        )
+        if let openerTabId = openerTabId {
+            popupOpenerTabIds[item.id] = openerTabId
+        }
+        captureCurrentTabScrollRatio()
+        config.tabs.append(item)
+        config.activeSpace = openerSpace
+        config.selectedTabIdsBySpace[openerSpace.rawValue] = item.id
+
+        // Crucial: reuse WebKit's passed-in WKWebViewConfiguration so _relatedWebView
+        // preserves window.opener & window.close() for OAuth popups (e.g. Google Drive)!
+        let childWV = buildWebView(for: item, inheritedConfiguration: configuration)
+        config.save()
+        renderActiveTab()
+        return childWV
+    }
+
     func webView(
         _ webView: WKWebView,
         createWebViewWith configuration: WKWebViewConfiguration,
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        guard let targetURL = navigationAction.request.url else { return nil }
-        let scheme = targetURL.scheme?.lowercased() ?? ""
+        let targetURL = navigationAction.request.url
+        let scheme = targetURL?.scheme?.lowercased() ?? ""
 
         // Non-web custom URL scheme opened via window.open (e.g. apple-magnifier://)
-        if !scheme.isEmpty && !["http", "https", "about", "blob", "data", "file"].contains(scheme) {
+        if let targetURL = targetURL,
+           !scheme.isEmpty,
+           !["http", "https", "about", "blob", "data", "file", "javascript"].contains(scheme) {
             if webView === currentWebView, UIApplication.shared.canOpenURL(targetURL) {
                 let alert = UIAlertController(
                     title: "允许打开外部应用？",
@@ -2425,8 +2484,12 @@ setTimeout(function() {
                 navigationAction: navigationAction,
                 lastNativeTouchTimestamp: lastUserTouchTime
             ) {
-            createNewTab(in: config.activeSpace, urlString: targetURL.absoluteString, selectImmediately: true)
-            return nil
+            return createChildPopupWebView(
+                openerWebView: webView,
+                configuration: configuration,
+                targetURL: targetURL,
+                sourceHost: sourceHost
+            )
         }
 
         if policy == .blockAuto {
@@ -2440,8 +2503,8 @@ setTimeout(function() {
         }
 
         // Default (.ask): prompt user whether to open or trust site!
-        if webView === currentWebView {
-            presentPopupPermissionPrompt(targetURL: targetURL, sourceHost: sourceHost)
+        if webView === currentWebView, let promptURL = targetURL ?? webView.url {
+            presentPopupPermissionPrompt(targetURL: promptURL, sourceHost: sourceHost)
         }
         return nil
     }

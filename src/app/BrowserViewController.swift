@@ -1396,8 +1396,7 @@ final class BrowserViewController: UIViewController,
         }
 
         if let pc = sheet.sheetPresentationController {
-            pc.detents = [.medium(), .large()]
-            pc.selectedDetentIdentifier = .large
+            pc.detents = [.large()]
             pc.prefersGrabberVisible = true
         }
         present(sheet, animated: true)

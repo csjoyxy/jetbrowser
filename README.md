@@ -40,6 +40,6 @@
 
 ---
 
-## 编译、门禁与项目交接手册
+## 编译与验包门禁
 
-项目由 GitHub Actions（[`.github/workflows/build-jetbrowser.yml`](.github/workflows/build-jetbrowser.yml)）自动构建，并通过 [`scripts/verify-jetbrowser.py`](scripts/verify-jetbrowser.py) 执行严格门禁校验。完整架构拆解、底层权限原理、排障指南与后续迭代路线图请直接阅读 **[`docs/HANDOVER.md`](docs/HANDOVER.md)**。
+项目由 GitHub Actions（[`.github/workflows/build-jetbrowser.yml`](.github/workflows/build-jetbrowser.yml)）在 `macos-latest` 环境自动编译与 `ldid` 签名，并通过 [`scripts/verify-jetbrowser.py`](scripts/verify-jetbrowser.py) 执行严格的二进制架构、最低系统版本（`iOS 15.0`）、签名 SuperBlob 与权限矩阵校验门禁。

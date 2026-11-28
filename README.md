@@ -1,6 +1,6 @@
-# JetBrowser (`v0.1.2`)
+# JetBrowser (`v0.1.3`)
 
-专为 **iOS 15.0 / 16.4+ 巨魔（TrollStore）设备（主力验证机型：iPhone 11 / iOS 16.4.1 / 4GB RAM）** 打造的**超轻量（~843 KB）、零待机耗电、支持免进系统设置一键设为 iOS 系统全局默认浏览器**的现代主力浏览器。
+专为 **iOS 15.0 / 16.4+ 巨魔（TrollStore）设备（主力验证机型：iPhone 11 / iOS 16.4.1 / 4GB RAM）** 打造的**超轻量（~871 KB）、零待机耗电、支持免进系统设置一键设为 iOS 系统全局默认浏览器**的现代主力浏览器。
 
 - **Bundle ID**：`com.lili.jetbrowser`（短时按需 Root 助手：`com.lili.jetbrowser.ctl`）
 - **最低系统要求**：iOS 15.0+（`-target arm64-apple-ios15.0` / `-miphoneos-version-min=15.0`）
@@ -13,13 +13,13 @@
 
 ### 1. 巨魔特权底座与「免进系统设置 · 应用内一键默认浏览器」
 - **直连 `CoreServices` 底层默认浏览器引擎（`JBBridgeSetDefaultBrowser`）**：针对 TrollStore `System` 权限应用被 iOS「系统设置」隐藏及上层 `isWebBrowser` 断言限制，直接调用 `CoreServices` 底层同步 C 符号 `_LSSetDefaultWebBrowserWithBundleIdentifierAndVersion` 与 `_LSSetSchemeHandler`，在起始页或设置页一键接管系统全局 `http` / `https` 链接（支持一键恢复原厂 Safari）。
-- **全局锁定模式（Lockdown Mode）实时豁免联动**：首个 `WKWebView` 初始化前自动执行进程级豁免（满血启用 JIT、WebAssembly、WebGL 与图标字体），联动 `LockdownBypass` 并支持单站点独立强制锁定沙盒。
+- **全局锁定模式（Lockdown Mode）与 [`lockdown-whitelist-ios`](https://github.com/csjoyxy/lockdown-whitelist-ios) 双向深度联动**：支持直读 Safari 站点白名单数据库（`PerSitePreferences.db`）对信任域名（含子域名）满血启用 JIT / WebAssembly / WebGL，同时将陌生未知链接保留在锁定模式受限沙盒防护中；内置应用级 `cpmconfig_ignore` 一键读写开关，与安全模式白名单 App 双向实时互通。
 - **完整 OAuth `window.opener` 跨窗口通信与三态弹窗控制**：原样复用 WebKit `_relatedWebView` 配置承接子窗口，完美支持 Google Drive / GitHub 等 OAuth 授权弹窗回传与自动关窗回跳；内置「询问确认 / 自动静默拦截 / 允许全部」三态弹窗策略与站点白名单。
 - **外部浏览器一键兜底接力**：内置 **Reynard（Gecko 内核）**、**系统原厂 Safari（直拉不回环）**、Firefox、Chrome、Alook、Edge 一键跳转。
 
-### 2. iOS 16.4 WebKit「软内核升级」引擎（`WebCompatEngine`）
-- 以 **0 额外物理内存** 在 `.atDocumentStart` 注入 ES2023 ~ ES2026 标准库垫片（`requestIdleCallback`、`scheduler.yield`、`ReadableStream` 异步迭代、`Promise.withResolvers`、`Object.groupBy`、`URL.parse`、`Set` 集合运算、`Iterator` 原型链惰性方法、`Array.prototype.toSorted/with`、`RegExp.escape`、`Uint8Array.fromBase64` 等）。
-- 安全反射解锁 WebKit 隐藏稳定特性，默认伪装现代 `Safari 18.4` UA，支持单站点一键切换「桌面端 Mac 模式」或原生 iOS UA。
+### 2. iOS 16.4 WebKit「JS + 现代 CSS 双重软内核升级」引擎（`WebCompatEngine`）
+- **现代 CSS 软内核升级转译器（`cssCompatJavaScript`）**：针对 iOS 15.0 ~ 16.4 WebKit 缺失的新语法，通过五通道拦截（`<style>` 挂载前同步改写零闪烁、`MutationObserver`、`CSSStyleSheet.replaceSync/insertRule`、`ShadowRoot` 及免跨域外部 `<link>`）实时将 **Tailwind CSS v4 原生嵌套（CSS Nesting）**、`@scope` 与 **Google Material 3 `light-dark()`** 无损转译为原生兼容 CSS，彻底解决现代站点排版错乱、列表圆点与行内代码样式丢失问题。
+- **ES2023 ~ ES2026 标准库零内存垫片**：在 `.atDocumentStart` 补齐 `requestIdleCallback`、`scheduler.yield`、`ReadableStream` 异步迭代、`Promise.withResolvers`、`Object.groupBy`、`URL.parse`、`Set` 集合运算、`Iterator` 原型链惰性方法、`Array.prototype.toSorted/with`、`RegExp.escape`、`Uint8Array.fromBase64` 等，并兼容带 `Enabled` 后缀的 WebKit 隐藏稳定特性解锁。
 
 ### 3. GitHub 双向书签云同步 + 一键导入本机 Safari 书签（`BookmarkSyncEngine`）
 - **多端防冲突增量合并**：多级文件夹树 + 软删除墓碑表（`Tombstone`）+ `updatedAt` 时间戳合并。

@@ -3,7 +3,9 @@
 #import "JetBrowserBridge.h"
 #import <CoreFoundation/CoreFoundation.h>
 #import <CommonCrypto/CommonDigest.h>
+#import <objc/runtime.h>
 #import <objc/message.h>
+#include <sqlite3.h>
 #include <dlfcn.h>
 #include <spawn.h>
 #include <fcntl.h>
@@ -443,6 +445,11 @@ NSInteger JBBridgeUnlockExperimentalWebKitFeatures(WKPreferences *prefs) {
             @"HTMLPopoverAttribute",
             @"PopoverAttribute",
             @"CSSNesting",
+            @"CSSScopedStyle",
+            @"CSSScopeAtRule",
+            @"CSSLightDark",
+            @"CSSStartingStyle",
+            @"CSSRelativeColorSyntax",
             @"LazyImageLoading",
             @"StorageAccessAPI",
             @"UserActivationAPI"
@@ -491,7 +498,12 @@ NSInteger JBBridgeUnlockExperimentalWebKitFeatures(WKPreferences *prefs) {
                 featKey = nil;
             }
             if (![featKey isKindOfClass:[NSString class]] || featKey.length == 0) continue;
-            if (![sTargetKeys containsObject:featKey] || [alreadyEnabled containsObject:featKey]) continue;
+            // UnifiedWebPreferences.yaml keys usually carry an "Enabled" suffix (e.g. CSSNestingEnabled)
+            NSString *baseKey = ([featKey hasSuffix:@"Enabled"] && featKey.length > 7)
+                ? [featKey substringToIndex:(featKey.length - 7)]
+                : featKey;
+            BOOL matchesTarget = [sTargetKeys containsObject:featKey] || [sTargetKeys containsObject:baseKey];
+            if (!matchesTarget || [alreadyEnabled containsObject:featKey]) continue;
 
             for (NSString *setSelName in setterSelectors) {
                 SEL setSel = NSSelectorFromString(setSelName);
@@ -574,7 +586,33 @@ NSString *JBBridgeResolveDataContainerPath(void) {
             }
         }
 
-        // 3. Secondary fallback if NSHomeDirectory() already points to an app container
+        // 3. Provision via MobileContainerManager if no-sandbox installation has not created a data container yet
+        if (resolved.length == 0) {
+            static dispatch_once_t mcmOnce;
+            dispatch_once(&mcmOnce, ^{
+                (void)dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_LAZY);
+            });
+            Class mcmDataCls = NSClassFromString(@"MCMAppDataContainer");
+            SEL createSel = NSSelectorFromString(@"containerWithIdentifier:createIfNecessary:existed:error:");
+            SEL mcmUrlSel = NSSelectorFromString(@"url");
+            if (mcmDataCls && [mcmDataCls respondsToSelector:createSel]) {
+                @try {
+                    BOOL existed = NO;
+                    NSError *mcmErr = nil;
+                    id containerObj = ((id (*)(id, SEL, NSString *, BOOL, BOOL *, NSError **))objc_msgSend)(
+                        mcmDataCls, createSel, @"com.lili.jetbrowser", YES, &existed, &mcmErr);
+                    if (containerObj && [containerObj respondsToSelector:mcmUrlSel]) {
+                        NSURL *u = ((NSURL *(*)(id, SEL))objc_msgSend)(containerObj, mcmUrlSel);
+                        NSString *cand = u.path;
+                        if (cand.length > 0 && [fm fileExistsAtPath:cand isDirectory:&isDir] && isDir) {
+                            resolved = cand;
+                        }
+                    }
+                } @catch (__unused NSException *ex) {}
+            }
+        }
+
+        // 4. Secondary fallback if NSHomeDirectory() already points to an app container
         if (resolved.length == 0) {
             NSString *home = NSHomeDirectory();
             if ([home hasPrefix:@"/var/mobile/Containers/Data/Application/"] &&
@@ -594,9 +632,317 @@ NSString *JBBridgeResolveDataContainerPath(void) {
 BOOL JBBridgeIsLockdownBypassIgnored(void) {
     NSString *containerPath = JBBridgeResolveDataContainerPath();
     if (containerPath.length == 0) return NO;
-    NSString *ignoreMarker = [containerPath stringByAppendingPathComponent:@"System/Preferences/com.apple.WebKit.cpmconfig_ignore"];
-    const char *cpath = ignoreMarker.fileSystemRepresentation;
-    return (cpath && access(cpath, F_OK) == 0) ? YES : NO;
+
+    NSString *sysMarker = [containerPath stringByAppendingPathComponent:@"System/Preferences/com.apple.WebKit.cpmconfig_ignore"];
+    const char *csys = sysMarker.fileSystemRepresentation;
+    if (csys && access(csys, F_OK) == 0) return YES;
+
+    NSString *libMarker = [containerPath stringByAppendingPathComponent:@"Library/Preferences/com.apple.WebKit.cpmconfig_ignore"];
+    const char *clib = libMarker.fileSystemRepresentation;
+    if (clib && access(clib, F_OK) == 0) return YES;
+
+    Class wkSys = NSClassFromString(@"_WKSystemPreferences");
+    if (wkSys) {
+        NSArray<NSString *> *sels = @[
+            @"isCaptivePortalModeIgnored:",
+            @"_isCaptivePortalModeIgnoredForContainer:",
+            @"isCaptivePortalModeIgnoredForContainer:",
+            @"isLockdownModeIgnored:"
+        ];
+        for (NSString *sName in sels) {
+            SEL sel = NSSelectorFromString(sName);
+            if ([wkSys respondsToSelector:sel]) {
+                @try {
+                    BOOL ignored = ((BOOL (*)(id, SEL, NSString *))objc_msgSend)(wkSys, sel, containerPath);
+                    if (ignored) return YES;
+                } @catch (__unused NSException *ex) {}
+            }
+        }
+    }
+
+    NSString *appPlist = [containerPath stringByAppendingPathComponent:@"Library/Preferences/com.lili.jetbrowser.plist"];
+    NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:appPlist];
+    if ([prefs isKindOfClass:[NSDictionary class]] && prefs[@"LDMGlobalEnabled"] != nil) {
+        if (![prefs[@"LDMGlobalEnabled"] boolValue]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+BOOL JBBridgeSetSelfLockdownBypassIgnored(BOOL ignored) {
+    NSString *containerPath = JBBridgeResolveDataContainerPath();
+    if (containerPath.length == 0) return NO;
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *sysPrefsDir = [containerPath stringByAppendingPathComponent:@"System/Preferences"];
+    NSString *libPrefsDir = [containerPath stringByAppendingPathComponent:@"Library/Preferences"];
+    [fm createDirectoryAtPath:sysPrefsDir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @(0755)} error:nil];
+    [fm createDirectoryAtPath:libPrefsDir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @(0755)} error:nil];
+
+    NSString *sysMarker = [sysPrefsDir stringByAppendingPathComponent:@"com.apple.WebKit.cpmconfig_ignore"];
+    NSString *libMarker = [libPrefsDir stringByAppendingPathComponent:@"com.apple.WebKit.cpmconfig_ignore"];
+
+    BOOL ok = YES;
+    if (ignored) {
+        ok = [[NSData data] writeToFile:sysMarker options:NSDataWritingAtomic error:nil];
+        if (sysMarker.fileSystemRepresentation) {
+            (void)chmod(sysMarker.fileSystemRepresentation, 0644);
+        }
+    } else {
+        if ([fm fileExistsAtPath:sysMarker]) {
+            [fm removeItemAtPath:sysMarker error:nil];
+        }
+        if ([fm fileExistsAtPath:libMarker]) {
+            [fm removeItemAtPath:libMarker error:nil];
+        }
+    }
+
+    // Sync container plist WebKitCaptivePortalModeAlertShown=YES so lockdown-whitelist-ios & Settings stay in sync
+    NSString *appPlist = [libPrefsDir stringByAppendingPathComponent:@"com.lili.jetbrowser.plist"];
+    NSMutableDictionary *dict = [[NSDictionary dictionaryWithContentsOfFile:appPlist] mutableCopy];
+    if (ignored) {
+        if (!dict) dict = [NSMutableDictionary dictionary];
+        dict[@"WebKitCaptivePortalModeAlertShown"] = @YES;
+        [dict writeToFile:appPlist atomically:YES];
+    } else if (dict && dict[@"LDMGlobalEnabled"] != nil) {
+        [dict removeObjectForKey:@"LDMGlobalEnabled"];
+        [dict writeToFile:appPlist atomically:YES];
+    }
+
+    // Invoke _WKSystemPreferences setCaptivePortalModeIgnored if present
+    Class wkSys = NSClassFromString(@"_WKSystemPreferences");
+    if (wkSys) {
+        unsigned int mCount = 0;
+        Method *methods = class_copyMethodList(object_getClass(wkSys), &mCount);
+        if (methods) {
+            for (unsigned int i = 0; i < mCount; i++) {
+                SEL sel = method_getName(methods[i]);
+                NSString *mName = NSStringFromSelector(sel);
+                if (([mName rangeOfString:@"setCaptivePortalModeIgnored" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                     [mName rangeOfString:@"setLockdownModeIgnored" options:NSCaseInsensitiveSearch].location != NSNotFound) &&
+                    method_getNumberOfArguments(methods[i]) == 4) {
+                    @try {
+                        NSMethodSignature *sig = [wkSys methodSignatureForSelector:sel];
+                        if (sig && sig.numberOfArguments == 4) {
+                            const char *t2 = [sig getArgumentTypeAtIndex:2];
+                            const char *t3 = [sig getArgumentTypeAtIndex:3];
+                            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                            [inv setSelector:sel];
+                            [inv setTarget:wkSys];
+                            if (t2 && t2[0] == '@' && t3 && (t3[0] == 'B' || t3[0] == 'c')) {
+                                NSString *cp = containerPath;
+                                BOOL ig = ignored;
+                                [inv setArgument:&cp atIndex:2];
+                                [inv setArgument:&ig atIndex:3];
+                                [inv invoke];
+                                break;
+                            } else if (t2 && (t2[0] == 'B' || t2[0] == 'c') && t3 && t3[0] == '@') {
+                                BOOL ig = ignored;
+                                NSString *cp = containerPath;
+                                [inv setArgument:&ig atIndex:2];
+                                [inv setArgument:&cp atIndex:3];
+                                [inv invoke];
+                                break;
+                            }
+                        }
+                    } @catch (__unused NSException *ex) {}
+                }
+            }
+            free(methods);
+        }
+    }
+
+    CFNotificationCenterRef darwin = CFNotificationCenterGetDarwinNotifyCenter();
+    if (darwin) {
+        CFNotificationCenterPostNotification(
+            darwin,
+            CFSTR("WKCaptivePortalModeContainerConfigurationChanged"),
+            NULL,
+            NULL,
+            YES
+        );
+    }
+    return ok && (JBBridgeIsLockdownBypassIgnored() == ignored);
+}
+
+static void JBScanContainerRootForSafariDBs(NSString *rootDir, BOOL matchSafariAppOnly, NSMutableOrderedSet<NSString *> *outPaths) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *uuids = [fm contentsOfDirectoryAtPath:rootDir error:nil];
+    for (NSString *sub in uuids) {
+        NSString *containerPath = [rootDir stringByAppendingPathComponent:sub];
+        NSString *metaPath = [containerPath stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"];
+        NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
+        if (![meta isKindOfClass:[NSDictionary class]]) continue;
+        NSString *ident = meta[@"MCMMetadataIdentifier"];
+        if (![ident isKindOfClass:[NSString class]] || ident.length == 0) continue;
+
+        BOOL matched = matchSafariAppOnly
+            ? [ident isEqualToString:@"com.apple.mobilesafari"]
+            : ([ident rangeOfString:@"safari" options:NSCaseInsensitiveSearch].location != NSNotFound);
+        if (!matched) continue;
+
+        NSString *dbPath = [containerPath stringByAppendingPathComponent:@"Library/Safari/PerSitePreferences.db"];
+        if (dbPath.fileSystemRepresentation && access(dbPath.fileSystemRepresentation, R_OK) == 0) {
+            [outPaths addObject:dbPath];
+        }
+    }
+}
+
+static BOOL JBCopyPOSIXFileForStaging(NSString *src, NSString *dst) {
+    const char *csrc = src.fileSystemRepresentation;
+    const char *cdst = dst.fileSystemRepresentation;
+    if (!csrc || !cdst) return NO;
+    int inFD = open(csrc, O_RDONLY);
+    if (inFD < 0) return NO;
+    int outFD = open(cdst, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (outFD < 0) {
+        close(inFD);
+        return NO;
+    }
+    char buf[32768];
+    BOOL ok = YES;
+    while (1) {
+        ssize_t n = read(inFD, buf, sizeof(buf));
+        if (n > 0) {
+            ssize_t off = 0;
+            while (off < n) {
+                ssize_t w = write(outFD, buf + off, (size_t)(n - off));
+                if (w <= 0) { ok = NO; break; }
+                off += w;
+            }
+            if (!ok) break;
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            ok = NO;
+            break;
+        }
+    }
+    close(outFD);
+    close(inFD);
+    return ok;
+}
+
+static void JBReadLockdownDomainsFromSQLite(NSString *dbPath, NSMutableSet<NSString *> *domainsOut) {
+    if (dbPath.length == 0) return;
+
+    sqlite3 *db = NULL;
+    NSString *tempStageDir = nil;
+    int rc = sqlite3_open_v2(dbPath.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY, NULL);
+
+    // If direct WAL read fails or SQLite cannot create -shm in a read-only/DataVault folder, stage a clean snapshot
+    BOOL canQuery = NO;
+    if (rc == SQLITE_OK && db != NULL) {
+        sqlite3_busy_timeout(db, 600);
+        sqlite3_stmt *probe = NULL;
+        if (sqlite3_prepare_v2(db, "SELECT 1 FROM preference_values LIMIT 1;", -1, &probe, NULL) == SQLITE_OK) {
+            canQuery = YES;
+        }
+        if (probe) sqlite3_finalize(probe);
+    }
+
+    if (!canQuery) {
+        if (db) {
+            sqlite3_close(db);
+            db = NULL;
+        }
+        NSString *stageDir = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                              [NSString stringWithFormat:@"jb_ldm_db_%u", arc4random()]];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if ([fm createDirectoryAtPath:stageDir withIntermediateDirectories:YES attributes:nil error:nil]) {
+            tempStageDir = stageDir;
+            NSString *stagedDB = [stageDir stringByAppendingPathComponent:@"PerSitePreferences.db"];
+            if (JBCopyPOSIXFileForStaging(dbPath, stagedDB)) {
+                (void)JBCopyPOSIXFileForStaging([dbPath stringByAppendingString:@"-wal"], [stagedDB stringByAppendingString:@"-wal"]);
+                (void)JBCopyPOSIXFileForStaging([dbPath stringByAppendingString:@"-shm"], [stagedDB stringByAppendingString:@"-shm"]);
+                if (sqlite3_open_v2(stagedDB.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
+                    sqlite3_busy_timeout(db, 600);
+                    canQuery = YES;
+                }
+            }
+        }
+    }
+
+    if (canQuery && db != NULL) {
+        const char *sql = "SELECT domain, preference, preference_value FROM preference_values;";
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                const unsigned char *domTxt = sqlite3_column_text(stmt, 0);
+                const unsigned char *prefTxt = sqlite3_column_text(stmt, 1);
+                int val = sqlite3_column_int(stmt, 2);
+                if (!domTxt || !prefTxt) continue;
+                // In Safari & lockdown-whitelist-ios, preference_value == 0 means Lockdown Mode OFF (whitelisted)
+                if (val != 0) continue;
+                NSString *dom = [[NSString stringWithUTF8String:(const char *)domTxt] lowercaseString];
+                NSString *pref = [NSString stringWithUTF8String:(const char *)prefTxt];
+                if (dom.length == 0 || pref.length == 0) continue;
+                if ([pref rangeOfString:@"lockdown" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                    [pref rangeOfString:@"captiveportal" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                    NSString *trimmed = [dom stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    if ([trimmed hasPrefix:@"."]) {
+                        trimmed = [trimmed substringFromIndex:1];
+                    }
+                    if (trimmed.length > 0) {
+                        [domainsOut addObject:trimmed];
+                    }
+                }
+            }
+        }
+        if (stmt) sqlite3_finalize(stmt);
+    }
+
+    if (db) sqlite3_close(db);
+    if (tempStageDir.length > 0) {
+        [[NSFileManager defaultManager] removeItemAtPath:tempStageDir error:nil];
+    }
+}
+
+NSArray<NSString *> *JBBridgeLoadLockdownWhitelistedDomains(void) {
+    NSMutableOrderedSet<NSString *> *dbPaths = [NSMutableOrderedSet orderedSet];
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    // 1. SafariShared WBSPerSitePreferencesSQLiteStore.defaultDatabaseURL
+    static dispatch_once_t safSharedOnce;
+    dispatch_once(&safSharedOnce, ^{
+        (void)dlopen("/System/Library/PrivateFrameworks/SafariShared.framework/SafariShared", RTLD_LAZY);
+    });
+    Class storeCls = NSClassFromString(@"WBSPerSitePreferencesSQLiteStore");
+    SEL defUrlSel = NSSelectorFromString(@"defaultDatabaseURL");
+    if (storeCls && [storeCls respondsToSelector:defUrlSel]) {
+        @try {
+            NSURL *u = ((NSURL *(*)(id, SEL))objc_msgSend)(storeCls, defUrlSel);
+            if ([u isKindOfClass:[NSURL class]] && u.path.length > 0) {
+                [dbPaths addObject:u.path];
+            }
+        } @catch (__unused NSException *ex) {}
+    }
+
+    // 2. group.com.apple.safari AppGroup container
+    NSURL *groupURL = [fm containerURLForSecurityApplicationGroupIdentifier:@"group.com.apple.safari"];
+    if (groupURL.path.length > 0) {
+        NSString *gp = [groupURL.path stringByAppendingPathComponent:@"Library/Safari/PerSitePreferences.db"];
+        [dbPaths addObject:gp];
+    }
+
+    // 3. Scan AppGroup, SystemGroup, and MobileSafari Data containers (exact parity with lockdown-whitelist-ios)
+    JBScanContainerRootForSafariDBs(@"/var/mobile/Containers/Shared/AppGroup", NO, dbPaths);
+    JBScanContainerRootForSafariDBs(@"/var/mobile/Containers/Shared/SystemGroup", NO, dbPaths);
+    JBScanContainerRootForSafariDBs(@"/var/mobile/Containers/Data/Application", YES, dbPaths);
+
+    // 4. Shared /var/mobile/Library/Safari/PerSitePreferences.db
+    [dbPaths addObject:@"/private/var/mobile/Library/Safari/PerSitePreferences.db"];
+    [dbPaths addObject:@"/var/mobile/Library/Safari/PerSitePreferences.db"];
+
+    NSMutableSet<NSString *> *domains = [NSMutableSet set];
+    for (NSString *path in dbPaths) {
+        if (path.fileSystemRepresentation && access(path.fileSystemRepresentation, R_OK) == 0) {
+            JBReadLockdownDomainsFromSQLite(path, domains);
+        }
+    }
+
+    return [[domains allObjects] sortedArrayUsingSelector:@selector(compare:)];
 }
 
 static BOOL sInitialRawSystemCaptivePortalMode = NO;
@@ -680,7 +1026,16 @@ BOOL JBBridgeSyncProcessLockdownState(int overrideMode) {
         return NO;
     }
 
-    // overrideMode == 0: follow system + LockdownBypass container whitelist
+    // overrideMode == 0: follow system Lockdown Mode + LockdownBypass container whitelist
+    if (!JBBridgeIsSystemLockdownModeEnabled()) {
+        if ([poolCls respondsToSelector:setSel]) {
+            @try {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(poolCls, setSel, NO);
+            } @catch (__unused NSException *ex) {}
+        }
+        return YES;
+    }
+
     BOOL hasBypassIgnore = JBBridgeIsLockdownBypassIgnored();
     if (hasBypassIgnore) {
         if ([poolCls respondsToSelector:setSel]) {

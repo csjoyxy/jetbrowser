@@ -99,6 +99,9 @@ final class BrowserViewController: UIViewController,
     private var crashedReloadOnceSet: Set<String> = []
 
     private var unlockedWebKitFeaturesCount: Int = 0
+    private var systemLockdownEnabled: Bool = false
+    private var lockdownAppBypassIgnored: Bool = false
+    private var lockdownWhitelistedDomains: Set<String> = []
     private var lastUserTouchTime: TimeInterval = 0
     private var lastBarTransitionAt: TimeInterval = 0
     private var isAddressBarMinimized: Bool = false
@@ -349,9 +352,43 @@ final class BrowserViewController: UIViewController,
     }
 
     private func syncGlobalLockdownPolicy() {
+        systemLockdownEnabled = JBBridgeIsSystemLockdownModeEnabled()
+        lockdownAppBypassIgnored = JBBridgeIsLockdownBypassIgnored()
         let mode = JBLockdownPolicy.bridgeOverrideMode(for: config.lockdownGlobalPolicy)
         let exempt = JBBridgeSyncProcessLockdownState(mode)
-        JBLog("LOCKDOWN", "Global policy=\(config.lockdownGlobalPolicy) processExempt=\(exempt)")
+        let syncedDomains = JBBridgeLoadLockdownWhitelistedDomains()
+        lockdownWhitelistedDomains = Set(syncedDomains.map { $0.lowercased() })
+        JBLog(
+            "LOCKDOWN",
+            "Global policy=\(config.lockdownGlobalPolicy) sys=\(systemLockdownEnabled) appBypass=\(lockdownAppBypassIgnored) syncedSites=\(lockdownWhitelistedDomains.count) processExempt=\(exempt)"
+        )
+    }
+
+    private func shouldEnforceLockdown(forURL urlString: String?) -> Bool {
+        let host = JBURLHelper.hostKey(urlString)
+        let siteLockdown = config.siteOverrides[host]?.lockdownMode ?? JBLockdownPolicy.inherit
+        if siteLockdown == JBLockdownPolicy.enforce {
+            return true
+        }
+        if siteLockdown == JBLockdownPolicy.exempt {
+            return false
+        }
+
+        let globalPolicy = JBLockdownPolicy.normalizeGlobal(config.lockdownGlobalPolicy)
+        switch globalPolicy {
+        case JBLockdownPolicy.enforce:
+            return true
+        case JBLockdownPolicy.exempt:
+            return false
+        default:
+            // Auto linkage with system Lockdown Mode + lockdown-whitelist-ios (App cpmconfig_ignore + Safari PerSitePreferences.db)
+            guard systemLockdownEnabled else { return false }
+            if lockdownAppBypassIgnored { return false }
+            if JBLockdownPolicy.isHostWhitelisted(host, in: lockdownWhitelistedDomains) {
+                return false
+            }
+            return true
+        }
     }
 
     // MARK: - Wiring UI Callbacks
@@ -748,16 +785,7 @@ final class BrowserViewController: UIViewController,
         wkConfig.preferences.javaScriptCanOpenWindowsAutomatically = true
         wkConfig.defaultWebpagePreferences.allowsContentJavaScript = true
 
-        let host = JBURLHelper.hostKey(tab.urlString)
-        let siteLockdown = config.siteOverrides[host]?.lockdownMode ?? JBLockdownPolicy.inherit
-        let enforceLockdown: Bool
-        if siteLockdown == JBLockdownPolicy.enforce {
-            enforceLockdown = true
-        } else if siteLockdown == JBLockdownPolicy.exempt {
-            enforceLockdown = false
-        } else {
-            enforceLockdown = (config.lockdownGlobalPolicy == JBLockdownPolicy.enforce)
-        }
+        let enforceLockdown = shouldEnforceLockdown(forURL: tab.urlString)
         JBBridgeApplyWebpageLockdownPreference(wkConfig.defaultWebpagePreferences, enforceLockdown)
 
         if config.unlockExperimentalWebKit {
@@ -771,6 +799,7 @@ final class BrowserViewController: UIViewController,
         let proxy = WeakScriptMessageProxy(target: self)
         ucc.add(proxy, name: UserscriptManager.messageHandlerName)
         ucc.add(proxy, name: WebCompatEngine.interactionMessageHandlerName)
+        ucc.add(proxy, name: WebCompatEngine.cssFetchMessageHandlerName)
         injectConfiguredScriptsAndRules(into: ucc, forURL: tab.urlString)
         wkConfig.userContentController = ucc
 
@@ -817,6 +846,7 @@ final class BrowserViewController: UIViewController,
         let compatDisabledForSite = (!host.isEmpty && (config.siteOverrides[host]?.webCompatDisabled == true))
         if config.webCompatEnabled && !compatDisabledForSite {
             ucc.addUserScript(WebCompatEngine.makeCompatUserScript())
+            ucc.addUserScript(WebCompatEngine.makeCSSCompatUserScript())
         }
         ucc.addUserScript(WebCompatEngine.makeInteractionHelperUserScript())
         ucc.addUserScript(WebCompatEngine.makeInputContrastFixUserScript())
@@ -854,6 +884,7 @@ final class BrowserViewController: UIViewController,
         wv.uiDelegate = nil
         wv.configuration.userContentController.removeScriptMessageHandler(forName: UserscriptManager.messageHandlerName)
         wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.interactionMessageHandlerName)
+        wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.cssFetchMessageHandlerName)
         wv.configuration.userContentController.removeAllUserScripts()
         wv.configuration.userContentController.removeAllContentRuleLists()
         JBBridgeTrimWebViewMemory(wv, true, true)
@@ -1195,6 +1226,7 @@ final class BrowserViewController: UIViewController,
         // Cancel any in-flight --bg-guard waves within <= 1s
         bgEpochCounter &+= 1
         writeBgEpoch(bgEpochCounter)
+        syncGlobalLockdownPolicy()
         startForegroundIdleTimer()
         if currentTab?.isStartPage == true {
             startPageView.refreshClipboardHint()
@@ -1933,6 +1965,7 @@ final class BrowserViewController: UIViewController,
         model.onApplyConfig = { [weak self] updated in
             guard let self = self else { return }
             let barChanged = (self.config.addressBarPosition != updated.addressBarPosition)
+            let lockdownPolicyChanged = (self.config.lockdownGlobalPolicy != updated.lockdownGlobalPolicy)
             self.config = updated
             self.applyAppearanceStyle()
             self.syncGlobalLockdownPolicy()
@@ -1943,7 +1976,17 @@ final class BrowserViewController: UIViewController,
                 self.rebuildDynamicViewportConstraints(animated: true)
             }
             self.refreshRuleListsOnLiveWebViews()
+            if lockdownPolicyChanged, let wv = self.currentWebView {
+                wv.reload()
+            }
             self.refreshAddressBarState()
+        }
+        model.onLockdownWhitelistChanged = { [weak self] in
+            guard let self = self else { return }
+            self.syncGlobalLockdownPolicy()
+            if let wv = self.currentWebView {
+                wv.reload()
+            }
         }
         model.onDefaultBrowserChanged = { [weak self] in
             self?.startPageView.refreshDefaultBrowserBanner()
@@ -2105,6 +2148,11 @@ final class BrowserViewController: UIViewController,
             return
         }
 
+        if message.name == WebCompatEngine.cssFetchMessageHandlerName {
+            handleNativeCSSFetchMessage(message)
+            return
+        }
+
         guard message.name == UserscriptManager.messageHandlerName else { return }
         UserscriptManager.shared.handleScriptMessage(message) { [weak self] url, inBackground in
             guard let self = self else { return }
@@ -2114,6 +2162,59 @@ final class BrowserViewController: UIViewController,
                 selectImmediately: !inBackground
             )
         }
+    }
+
+    private func handleNativeCSSFetchMessage(_ message: WKScriptMessage) {
+        guard let dict = message.body as? [String: Any],
+              let reqId = dict["id"] as? String,
+              let urlStr = dict["url"] as? String,
+              let url = URL(string: urlStr),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let webView = message.webView else {
+            return
+        }
+        let frameInfo = message.frameInfo
+        var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 8.0)
+        req.setValue("text/css,*/*;q=0.1", forHTTPHeaderField: "Accept")
+        if let ua = webView.customUserAgent, !ua.isEmpty {
+            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        }
+
+        URLSession.shared.dataTask(with: req) { [weak webView] data, response, error in
+            guard let webView = webView else { return }
+            var cssPayloadLit = "null"
+            if error == nil,
+               let http = response as? HTTPURLResponse,
+               (200...299).contains(http.statusCode),
+               let data = data,
+               data.count > 0 && data.count <= 2_097_152 {
+                let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
+                if let text = text,
+                   let encoded = try? JSONSerialization.data(withJSONObject: [text], options: []),
+                   let arrStr = String(data: encoded, encoding: .utf8),
+                   arrStr.count >= 2 {
+                    let sIdx = arrStr.index(after: arrStr.startIndex)
+                    let eIdx = arrStr.index(before: arrStr.endIndex)
+                    cssPayloadLit = String(arrStr[sIdx..<eIdx])
+                }
+            }
+            guard let idData = try? JSONSerialization.data(withJSONObject: [reqId], options: []),
+                  let idArrStr = String(data: idData, encoding: .utf8),
+                  idArrStr.count >= 2 else { return }
+            let idStart = idArrStr.index(after: idArrStr.startIndex)
+            let idEnd = idArrStr.index(before: idArrStr.endIndex)
+            let idLit = String(idArrStr[idStart..<idEnd])
+
+            DispatchQueue.main.async {
+                webView.evaluateJavaScript(
+                    "window.__jbResolveCSSFetch && window.__jbResolveCSSFetch(\(idLit), \(cssPayloadLit));",
+                    in: frameInfo,
+                    in: .page,
+                    completionHandler: nil
+                )
+            }
+        }.resume()
     }
 
     // MARK: - WKNavigationDelegate & WKDownloadDelegate
@@ -2164,16 +2265,7 @@ final class BrowserViewController: UIViewController,
             )
             preferences.preferredContentMode = (uaMode == .desktopMac) ? .desktop : .mobile
 
-            let host = JBURLHelper.hostKey(url.absoluteString)
-            let siteLockdown = config.siteOverrides[host]?.lockdownMode ?? JBLockdownPolicy.inherit
-            let enforceLockdown: Bool
-            if siteLockdown == JBLockdownPolicy.enforce {
-                enforceLockdown = true
-            } else if siteLockdown == JBLockdownPolicy.exempt {
-                enforceLockdown = false
-            } else {
-                enforceLockdown = (config.lockdownGlobalPolicy == JBLockdownPolicy.enforce)
-            }
+            let enforceLockdown = shouldEnforceLockdown(forURL: url.absoluteString)
             JBBridgeApplyWebpageLockdownPreference(preferences, enforceLockdown)
         }
 

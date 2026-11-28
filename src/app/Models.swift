@@ -187,7 +187,7 @@ enum JBLockdownPolicy {
     static func globalTitle(for mode: String) -> String {
         switch normalizeGlobal(mode) {
         case exempt: return "默认豁免（满血 JIT / Wasm / WebGL）"
-        case auto: return "智能联动 LockdownBypass 白名单"
+        case auto: return "智能联动安全模式白名单"
         case enforce: return "全局强制开启锁定沙盒"
         default: return "默认豁免"
         }
@@ -199,6 +199,22 @@ enum JBLockdownPolicy {
         case enforce: return "强制锁定（高危站点隔离）"
         default: return "跟随全局策略"
         }
+    }
+
+    static func isHostWhitelisted(_ rawHost: String, in whitelistedDomains: Set<String>) -> Bool {
+        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !host.isEmpty, !whitelistedDomains.isEmpty else { return false }
+        if whitelistedDomains.contains(host) { return true }
+        let labels = host.split(separator: ".").map(String.init)
+        guard labels.count >= 2 else { return false }
+        // Walk parent domains requiring at least 2 labels (e.g. antigravity.google.com -> google.com)
+        for start in 1...(labels.count - 2) {
+            let suffix = labels[start...].joined(separator: ".")
+            if whitelistedDomains.contains(suffix) {
+                return true
+            }
+        }
+        return false
     }
 }
 

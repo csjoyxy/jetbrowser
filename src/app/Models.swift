@@ -140,6 +140,20 @@ enum UAMode: String, CaseIterable, Codable {
     }
 }
 
+enum PopupPolicy: String, CaseIterable, Codable {
+    case ask = "ask"
+    case blockAuto = "block_auto"
+    case allowAll = "allow_all"
+
+    var displayName: String {
+        switch self {
+        case .ask: return "拦截时弹窗询问（推荐）"
+        case .blockAuto: return "静默拦截非手势弹窗"
+        case .allowAll: return "允许所有新窗口弹窗"
+        }
+    }
+}
+
 enum JBLockdownPolicy {
     static let exempt = "exempt"
     static let auto = "auto"
@@ -379,12 +393,14 @@ struct SitePolicyOverride: Codable, Equatable {
     var lockdownMode: String = JBLockdownPolicy.inherit
     var domPurifierDisabled: Bool = false
     var webCompatDisabled: Bool = false
+    var allowPopups: Bool? = nil
 
     var isDefault: Bool {
         uaMode == "inherit"
             && lockdownMode == JBLockdownPolicy.inherit
             && !domPurifierDisabled
             && !webCompatDisabled
+            && (allowPopups ?? false) == false
     }
 }
 
@@ -427,6 +443,7 @@ struct BrowserConfig: Codable {
     static let allowedDehydrateMinutes = [0, 10, 20, 30, 60]
 
     var addressBarPosition: AddressBarPosition = .bottom
+    var autoHideAddressBar: Bool? = true
     var searchEngine: SearchEngine = .google
     var customSearchTemplate: String = "https://www.google.com/search?q=%s"
     var defaultUAMode: UAMode = .safari18Mobile
@@ -435,6 +452,7 @@ struct BrowserConfig: Codable {
     var lockdownGlobalPolicy: String = JBLockdownPolicy.exempt
     var domPurifierEnabled: Bool = true
     var blockPopupsWithoutGesture: Bool = true
+    var popupPolicy: PopupPolicy? = nil
     var userscriptsEnabled: Bool = true
     var idleDehydrateMinutes: Int = 20
     var jetsamBgGuardEnabled: Bool = true
@@ -446,6 +464,22 @@ struct BrowserConfig: Codable {
     var tabs: [TabItem] = []
     var siteOverrides: [String: SitePolicyOverride] = [:]
     var trustedCertFingerprints: [String: String] = [:]
+
+    var isAutoHideBarEnabled: Bool {
+        get { autoHideAddressBar ?? true }
+        set { autoHideAddressBar = newValue }
+    }
+
+    var effectivePopupPolicy: PopupPolicy {
+        get {
+            if let p = popupPolicy { return p }
+            return blockPopupsWithoutGesture ? .ask : .allowAll
+        }
+        set {
+            popupPolicy = newValue
+            blockPopupsWithoutGesture = (newValue != .allowAll)
+        }
+    }
 
     static func load() -> BrowserConfig {
         let path = JBStoragePaths.configPath

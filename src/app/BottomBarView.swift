@@ -1,6 +1,6 @@
 import UIKit
 
-// MARK: - Floating Capsule Address Bar (Supports Bottom & Top Modes + Swipe Tab Switch + Scroll Collapse)
+// MARK: - Safari-Interactive Specular Frosted Glass Dock Bar (Expandable & Ultra-Slim Mini Domain Strip)
 
 final class BottomBarView: UIView {
     var onTapBack: (() -> Void)?
@@ -12,36 +12,52 @@ final class BottomBarView: UIView {
     var onQuickNewIncognitoTab: (() -> Void)?
     var onQuickCloseCurrentTab: (() -> Void)?
     var onTapMore: (() -> Void)?
+    var onRequestMinimize: (() -> Void)?
+    var onRequestExpand: (() -> Void)?
     /// direction: -1 = swipe right (previous tab), +1 = swipe left (next tab or create new at rightmost)
     var onSwipeAddressStep: ((Int) -> Void)?
 
-    private let shadowWrap = UIView()
-    private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
-    private let fullRowStack = UIStackView()
+    private(set) var isMinimized: Bool = false
 
+    private let ambientTintView = UIView()
+    private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
+    private let edgeHighlight = UIView()
+
+    // Full Expanded Row
+    private let barRow = UIView()
+    private let navCapsule = UIView()
     private let backButton = UIButton(type: .system)
     private let forwardButton = UIButton(type: .system)
+
     private let addressCapsule = UIControl()
     private let securityIcon = UIImageView()
     private let domainLabel = UILabel()
     private let reloadStopButton = UIButton(type: .system)
     private let progressView = UIProgressView(progressViewStyle: .bar)
 
+    private let toolsCapsule = UIView()
     private let tabCountButton = UIButton(type: .system)
     private let tabCountLabel = UILabel()
     private let moreButton = UIButton(type: .system)
 
-    private let collapsedLabel = UILabel()
-    private var heightConstraint: NSLayoutConstraint!
+    // Safari Collapsed Ultra-Slim Bottom Strip (20pt above Home Indicator — tap or swipe up to expand)
+    private let miniStripControl = UIControl()
+    private let miniSecurityIcon = UIImageView()
+    private let miniDomainLabel = UILabel()
+    private let miniProgressView = UIProgressView(progressViewStyle: .bar)
 
-    private(set) var isCollapsed: Bool = false
-    private var isLoadingPage: Bool = false
+    private var rowPinConstraints: [NSLayoutConstraint] = []
+    private var currentPosition: AddressBarPosition = .bottom
+    private weak var currentSafeAreaGuide: UILayoutGuide?
+    private var minimizedTapGesture: UITapGestureRecognizer!
     private var didTriggerSwipeInGesture: Bool = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         translatesAutoresizingMaskIntoConstraints = false
+        clipsToBounds = true
         setupViews()
+        updateSpecularMaterials()
     }
 
     required init?(coder: NSCoder) {
@@ -49,48 +65,126 @@ final class BottomBarView: UIView {
     }
 
     private func setupViews() {
-        shadowWrap.translatesAutoresizingMaskIntoConstraints = false
-        shadowWrap.layer.shadowColor = UIColor.black.cgColor
-        shadowWrap.layer.shadowOpacity = 0.14
-        shadowWrap.layer.shadowRadius = 16
-        shadowWrap.layer.shadowOffset = CGSize(width: 0, height: 5)
-        addSubview(shadowWrap)
+        ambientTintView.translatesAutoresizingMaskIntoConstraints = false
+        ambientTintView.isUserInteractionEnabled = false
+        addSubview(ambientTintView)
 
         blurView.translatesAutoresizingMaskIntoConstraints = false
-        blurView.layer.cornerRadius = 24
-        blurView.layer.cornerCurve = .continuous
         blurView.clipsToBounds = true
-        blurView.layer.borderWidth = 1.0 / UIScreen.main.scale
-        blurView.layer.borderColor = UIColor.separator.withAlphaComponent(0.36).cgColor
-        shadowWrap.addSubview(blurView)
+        addSubview(blurView)
 
-        heightConstraint = blurView.heightAnchor.constraint(equalToConstant: 52)
+        edgeHighlight.translatesAutoresizingMaskIntoConstraints = false
+        edgeHighlight.isUserInteractionEnabled = false
+        blurView.contentView.addSubview(edgeHighlight)
+
+        barRow.translatesAutoresizingMaskIntoConstraints = false
+        blurView.contentView.addSubview(barRow)
+
+        miniStripControl.translatesAutoresizingMaskIntoConstraints = false
+        miniStripControl.alpha = 0
+        miniStripControl.isUserInteractionEnabled = false
+        miniStripControl.addTarget(self, action: #selector(miniStripTapped), for: .touchUpInside)
+        blurView.contentView.addSubview(miniStripControl)
+
+        minimizedTapGesture = UITapGestureRecognizer(target: self, action: #selector(miniStripTapped))
+        minimizedTapGesture.isEnabled = false
+        addGestureRecognizer(minimizedTapGesture)
+
+        let miniSwipeUp = UISwipeGestureRecognizer(target: self, action: #selector(miniStripTapped))
+        miniSwipeUp.direction = .up
+        addGestureRecognizer(miniSwipeUp)
+
+        let hairline = 1.0 / UIScreen.main.scale
 
         NSLayoutConstraint.activate([
-            shadowWrap.topAnchor.constraint(equalTo: topAnchor),
-            shadowWrap.leadingAnchor.constraint(equalTo: leadingAnchor),
-            shadowWrap.trailingAnchor.constraint(equalTo: trailingAnchor),
-            shadowWrap.bottomAnchor.constraint(equalTo: bottomAnchor),
+            ambientTintView.topAnchor.constraint(equalTo: topAnchor),
+            ambientTintView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            ambientTintView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            ambientTintView.bottomAnchor.constraint(equalTo: bottomAnchor),
 
-            blurView.topAnchor.constraint(equalTo: shadowWrap.topAnchor),
-            blurView.leadingAnchor.constraint(equalTo: shadowWrap.leadingAnchor),
-            blurView.trailingAnchor.constraint(equalTo: shadowWrap.trailingAnchor),
-            blurView.bottomAnchor.constraint(equalTo: shadowWrap.bottomAnchor),
-            heightConstraint
+            blurView.topAnchor.constraint(equalTo: topAnchor),
+            blurView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            blurView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            blurView.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            edgeHighlight.leadingAnchor.constraint(equalTo: leadingAnchor),
+            edgeHighlight.trailingAnchor.constraint(equalTo: trailingAnchor),
+            edgeHighlight.heightAnchor.constraint(equalToConstant: hairline),
+
+            barRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            barRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            barRow.heightAnchor.constraint(equalToConstant: 44),
+
+            miniStripControl.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            miniStripControl.leadingAnchor.constraint(equalTo: leadingAnchor),
+            miniStripControl.trailingAnchor.constraint(equalTo: trailingAnchor),
+            miniStripControl.heightAnchor.constraint(equalToConstant: 20)
         ])
 
-        // Navigation buttons
-        configureIconButton(backButton, symbol: "chevron.left", action: #selector(backTapped))
-        configureIconButton(forwardButton, symbol: "chevron.right", action: #selector(forwardTapped))
-        configureIconButton(moreButton, symbol: "ellipsis.circle", action: #selector(moreTapped))
+        // Mini Strip Subviews (Safari-style centered tiny lock + domain)
+        miniSecurityIcon.translatesAutoresizingMaskIntoConstraints = false
+        miniSecurityIcon.contentMode = .scaleAspectFit
+        miniSecurityIcon.tintColor = .secondaryLabel
+        miniSecurityIcon.isUserInteractionEnabled = false
 
-        // Address Capsule
+        miniDomainLabel.translatesAutoresizingMaskIntoConstraints = false
+        miniDomainLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        miniDomainLabel.textColor = .secondaryLabel
+        miniDomainLabel.lineBreakMode = .byTruncatingTail
+        miniDomainLabel.isUserInteractionEnabled = false
+
+        let miniStack = UIStackView(arrangedSubviews: [miniSecurityIcon, miniDomainLabel])
+        miniStack.translatesAutoresizingMaskIntoConstraints = false
+        miniStack.axis = .horizontal
+        miniStack.alignment = .center
+        miniStack.spacing = 4
+        miniStack.isUserInteractionEnabled = false
+        miniStripControl.addSubview(miniStack)
+
+        miniProgressView.translatesAutoresizingMaskIntoConstraints = false
+        miniProgressView.trackTintColor = .clear
+        miniProgressView.progressTintColor = .systemBlue
+        miniProgressView.isHidden = true
+        miniProgressView.isUserInteractionEnabled = false
+        miniStripControl.addSubview(miniProgressView)
+
+        NSLayoutConstraint.activate([
+            miniSecurityIcon.widthAnchor.constraint(equalToConstant: 10),
+            miniSecurityIcon.heightAnchor.constraint(equalToConstant: 10),
+            miniStack.centerXAnchor.constraint(equalTo: miniStripControl.centerXAnchor),
+            miniStack.centerYAnchor.constraint(equalTo: miniStripControl.centerYAnchor),
+            miniStack.leadingAnchor.constraint(greaterThanOrEqualTo: miniStripControl.leadingAnchor, constant: 24),
+            miniStack.trailingAnchor.constraint(lessThanOrEqualTo: miniStripControl.trailingAnchor, constant: -24),
+
+            miniProgressView.topAnchor.constraint(equalTo: miniStripControl.topAnchor),
+            miniProgressView.leadingAnchor.constraint(equalTo: miniStripControl.leadingAnchor),
+            miniProgressView.trailingAnchor.constraint(equalTo: miniStripControl.trailingAnchor),
+            miniProgressView.heightAnchor.constraint(equalToConstant: 1.5)
+        ])
+
+        // 1. Left Navigation Capsule (< >)
+        navCapsule.translatesAutoresizingMaskIntoConstraints = false
+        navCapsule.layer.cornerRadius = 19
+        navCapsule.layer.cornerCurve = .continuous
+        barRow.addSubview(navCapsule)
+
+        configureIconButton(backButton, symbol: "chevron.left", pointSize: 14.5, width: 32, action: #selector(backTapped))
+        configureIconButton(forwardButton, symbol: "chevron.right", pointSize: 14.5, width: 32, action: #selector(forwardTapped))
+
+        let navStack = UIStackView(arrangedSubviews: [backButton, forwardButton])
+        navStack.translatesAutoresizingMaskIntoConstraints = false
+        navStack.axis = .horizontal
+        navStack.alignment = .center
+        navStack.spacing = 0
+        navCapsule.addSubview(navStack)
+
+        // 2. Center Specular Address Capsule (Horizontal Swipe Tab Switch + Vertical Swipe Down Collapse)
         addressCapsule.translatesAutoresizingMaskIntoConstraints = false
-        addressCapsule.backgroundColor = UIColor.tertiarySystemFill.withAlphaComponent(0.85)
-        addressCapsule.layer.cornerRadius = 17
+        addressCapsule.layer.cornerRadius = 19
         addressCapsule.layer.cornerCurve = .continuous
         addressCapsule.clipsToBounds = true
         addressCapsule.addTarget(self, action: #selector(addressTapped), for: .touchUpInside)
+        barRow.addSubview(addressCapsule)
 
         securityIcon.translatesAutoresizingMaskIntoConstraints = false
         securityIcon.contentMode = .scaleAspectFit
@@ -117,33 +211,15 @@ final class BottomBarView: UIView {
         progressView.isHidden = true
         addressCapsule.addSubview(progressView)
 
-        NSLayoutConstraint.activate([
-            addressCapsule.heightAnchor.constraint(equalToConstant: 36),
-
-            securityIcon.leadingAnchor.constraint(equalTo: addressCapsule.leadingAnchor, constant: 11),
-            securityIcon.centerYAnchor.constraint(equalTo: addressCapsule.centerYAnchor),
-            securityIcon.widthAnchor.constraint(equalToConstant: 14),
-            securityIcon.heightAnchor.constraint(equalToConstant: 14),
-
-            domainLabel.leadingAnchor.constraint(equalTo: securityIcon.trailingAnchor, constant: 6),
-            domainLabel.trailingAnchor.constraint(equalTo: reloadStopButton.leadingAnchor, constant: -4),
-            domainLabel.centerYAnchor.constraint(equalTo: addressCapsule.centerYAnchor),
-
-            reloadStopButton.trailingAnchor.constraint(equalTo: addressCapsule.trailingAnchor, constant: -6),
-            reloadStopButton.centerYAnchor.constraint(equalTo: addressCapsule.centerYAnchor),
-            reloadStopButton.widthAnchor.constraint(equalToConstant: 28),
-            reloadStopButton.heightAnchor.constraint(equalToConstant: 28),
-
-            progressView.leadingAnchor.constraint(equalTo: addressCapsule.leadingAnchor),
-            progressView.trailingAnchor.constraint(equalTo: addressCapsule.trailingAnchor),
-            progressView.bottomAnchor.constraint(equalTo: addressCapsule.bottomAnchor),
-            progressView.heightAnchor.constraint(equalToConstant: 2)
-        ])
-
         let swipePan = UIPanGestureRecognizer(target: self, action: #selector(handleCapsulePan(_:)))
         addressCapsule.addGestureRecognizer(swipePan)
 
-        // Tab count squircle button + long-press quick menu
+        // 3. Right Tools Capsule ([N]  Control-Center)
+        toolsCapsule.translatesAutoresizingMaskIntoConstraints = false
+        toolsCapsule.layer.cornerRadius = 19
+        toolsCapsule.layer.cornerCurve = .continuous
+        barRow.addSubview(toolsCapsule)
+
         tabCountButton.translatesAutoresizingMaskIntoConstraints = false
         tabCountButton.addTarget(self, action: #selector(tabsTapped), for: .touchUpInside)
         tabCountButton.showsMenuAsPrimaryAction = false
@@ -161,88 +237,182 @@ final class BottomBarView: UIView {
 
         let badgeBox = UIView()
         badgeBox.translatesAutoresizingMaskIntoConstraints = false
-        badgeBox.layer.cornerRadius = 6
+        badgeBox.layer.cornerRadius = 5.5
         badgeBox.layer.cornerCurve = .continuous
-        badgeBox.layer.borderWidth = 1.6
+        badgeBox.layer.borderWidth = 1.5
         badgeBox.layer.borderColor = UIColor.label.cgColor
         badgeBox.isUserInteractionEnabled = false
         tabCountButton.addSubview(badgeBox)
 
         tabCountLabel.translatesAutoresizingMaskIntoConstraints = false
-        tabCountLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .bold)
+        tabCountLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .bold)
         tabCountLabel.textColor = .label
         tabCountLabel.textAlignment = .center
         tabCountLabel.text = "1"
         badgeBox.addSubview(tabCountLabel)
 
+        configureIconButton(moreButton, symbol: "slider.horizontal.3", pointSize: 14.5, width: 34, action: #selector(moreTapped))
+
+        let rightStack = UIStackView(arrangedSubviews: [tabCountButton, moreButton])
+        rightStack.translatesAutoresizingMaskIntoConstraints = false
+        rightStack.axis = .horizontal
+        rightStack.alignment = .center
+        rightStack.spacing = 2
+        toolsCapsule.addSubview(rightStack)
+
         NSLayoutConstraint.activate([
-            tabCountButton.widthAnchor.constraint(equalToConstant: 34),
+            navCapsule.leadingAnchor.constraint(equalTo: barRow.leadingAnchor),
+            navCapsule.centerYAnchor.constraint(equalTo: barRow.centerYAnchor),
+            navCapsule.heightAnchor.constraint(equalToConstant: 38),
+
+            navStack.leadingAnchor.constraint(equalTo: navCapsule.leadingAnchor, constant: 2),
+            navStack.trailingAnchor.constraint(equalTo: navCapsule.trailingAnchor, constant: -2),
+            navStack.centerYAnchor.constraint(equalTo: navCapsule.centerYAnchor),
+
+            toolsCapsule.trailingAnchor.constraint(equalTo: barRow.trailingAnchor),
+            toolsCapsule.centerYAnchor.constraint(equalTo: barRow.centerYAnchor),
+            toolsCapsule.heightAnchor.constraint(equalToConstant: 38),
+
+            rightStack.leadingAnchor.constraint(equalTo: toolsCapsule.leadingAnchor, constant: 3),
+            rightStack.trailingAnchor.constraint(equalTo: toolsCapsule.trailingAnchor, constant: -3),
+            rightStack.centerYAnchor.constraint(equalTo: toolsCapsule.centerYAnchor),
+
+            tabCountButton.widthAnchor.constraint(equalToConstant: 32),
             tabCountButton.heightAnchor.constraint(equalToConstant: 36),
             badgeBox.centerXAnchor.constraint(equalTo: tabCountButton.centerXAnchor),
             badgeBox.centerYAnchor.constraint(equalTo: tabCountButton.centerYAnchor),
-            badgeBox.widthAnchor.constraint(equalToConstant: 20),
-            badgeBox.heightAnchor.constraint(equalToConstant: 20),
+            badgeBox.widthAnchor.constraint(equalToConstant: 19),
+            badgeBox.heightAnchor.constraint(equalToConstant: 19),
             tabCountLabel.centerXAnchor.constraint(equalTo: badgeBox.centerXAnchor),
-            tabCountLabel.centerYAnchor.constraint(equalTo: badgeBox.centerYAnchor)
-        ])
+            tabCountLabel.centerYAnchor.constraint(equalTo: badgeBox.centerYAnchor),
 
-        fullRowStack.translatesAutoresizingMaskIntoConstraints = false
-        fullRowStack.axis = .horizontal
-        fullRowStack.alignment = .center
-        fullRowStack.spacing = 6
-        fullRowStack.addArrangedSubview(backButton)
-        fullRowStack.addArrangedSubview(forwardButton)
-        fullRowStack.addArrangedSubview(addressCapsule)
-        fullRowStack.addArrangedSubview(tabCountButton)
-        fullRowStack.addArrangedSubview(moreButton)
-        blurView.contentView.addSubview(fullRowStack)
+            addressCapsule.leadingAnchor.constraint(equalTo: navCapsule.trailingAnchor, constant: 8),
+            addressCapsule.trailingAnchor.constraint(equalTo: toolsCapsule.leadingAnchor, constant: -8),
+            addressCapsule.centerYAnchor.constraint(equalTo: barRow.centerYAnchor),
+            addressCapsule.heightAnchor.constraint(equalToConstant: 38),
 
-        collapsedLabel.translatesAutoresizingMaskIntoConstraints = false
-        collapsedLabel.font = .systemFont(ofSize: 11.5, weight: .semibold)
-        collapsedLabel.textColor = .secondaryLabel
-        collapsedLabel.textAlignment = .center
-        collapsedLabel.alpha = 0
-        collapsedLabel.isUserInteractionEnabled = false
-        blurView.contentView.addSubview(collapsedLabel)
+            securityIcon.leadingAnchor.constraint(equalTo: addressCapsule.leadingAnchor, constant: 11),
+            securityIcon.centerYAnchor.constraint(equalTo: addressCapsule.centerYAnchor),
+            securityIcon.widthAnchor.constraint(equalToConstant: 13),
+            securityIcon.heightAnchor.constraint(equalToConstant: 13),
 
-        let expandTap = UITapGestureRecognizer(target: self, action: #selector(handleCollapsedTap))
-        expandTap.cancelsTouchesInView = false
-        blurView.contentView.addGestureRecognizer(expandTap)
+            domainLabel.leadingAnchor.constraint(equalTo: securityIcon.trailingAnchor, constant: 5),
+            domainLabel.trailingAnchor.constraint(equalTo: reloadStopButton.leadingAnchor, constant: -4),
+            domainLabel.centerYAnchor.constraint(equalTo: addressCapsule.centerYAnchor),
 
-        NSLayoutConstraint.activate([
-            fullRowStack.leadingAnchor.constraint(equalTo: blurView.contentView.leadingAnchor, constant: 8),
-            fullRowStack.trailingAnchor.constraint(equalTo: blurView.contentView.trailingAnchor, constant: -8),
-            fullRowStack.centerYAnchor.constraint(equalTo: blurView.contentView.centerYAnchor),
+            reloadStopButton.trailingAnchor.constraint(equalTo: addressCapsule.trailingAnchor, constant: -6),
+            reloadStopButton.centerYAnchor.constraint(equalTo: addressCapsule.centerYAnchor),
+            reloadStopButton.widthAnchor.constraint(equalToConstant: 26),
+            reloadStopButton.heightAnchor.constraint(equalToConstant: 26),
 
-            collapsedLabel.centerXAnchor.constraint(equalTo: blurView.contentView.centerXAnchor),
-            collapsedLabel.centerYAnchor.constraint(equalTo: blurView.contentView.centerYAnchor),
-            collapsedLabel.leadingAnchor.constraint(greaterThanOrEqualTo: blurView.contentView.leadingAnchor, constant: 16),
-            collapsedLabel.trailingAnchor.constraint(lessThanOrEqualTo: blurView.contentView.trailingAnchor, constant: -16)
+            progressView.leadingAnchor.constraint(equalTo: addressCapsule.leadingAnchor),
+            progressView.trailingAnchor.constraint(equalTo: addressCapsule.trailingAnchor),
+            progressView.bottomAnchor.constraint(equalTo: addressCapsule.bottomAnchor),
+            progressView.heightAnchor.constraint(equalToConstant: 2)
         ])
 
         updateReloadIcon(loading: false)
     }
 
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        if let guide = currentSafeAreaGuide, isMinimized {
+            configureLayout(position: currentPosition, minimized: true, safeAreaGuide: guide)
+        }
+    }
+
+    func configureLayout(position: AddressBarPosition, minimized: Bool, safeAreaGuide: UILayoutGuide) {
+        currentPosition = position
+        currentSafeAreaGuide = safeAreaGuide
+        let effectiveMin = (position == .bottom) && minimized
+        isMinimized = effectiveMin
+
+        NSLayoutConstraint.deactivate(rowPinConstraints)
+
+        if position == .bottom {
+            // On Face ID iPhones (bottom safeArea ~34pt), tuck the 20pt Safari mini domain strip
+            // right into the upper portion of the Home Indicator zone (topAnchor only 4pt above safeAreaGuide.bottomAnchor -> 38pt total vs 85pt expanded!).
+            // On Touch ID iPhones (bottom safeArea == 0pt), keep 24pt above bottom edge.
+            let bottomSafe = window?.safeAreaInsets.bottom ?? superview?.safeAreaInsets.bottom ?? safeAreaInsets.bottom
+            let minHeightAboveSafeArea: CGFloat = (bottomSafe >= 20) ? max(4, 38 - bottomSafe) : 24
+            let targetHeightAboveSafeArea: CGFloat = effectiveMin ? minHeightAboveSafeArea : 51
+
+            rowPinConstraints = [
+                edgeHighlight.topAnchor.constraint(equalTo: topAnchor),
+                topAnchor.constraint(equalTo: safeAreaGuide.bottomAnchor, constant: -targetHeightAboveSafeArea),
+                barRow.topAnchor.constraint(equalTo: topAnchor, constant: effectiveMin ? 14 : 5)
+            ]
+        } else {
+            rowPinConstraints = [
+                edgeHighlight.bottomAnchor.constraint(equalTo: bottomAnchor),
+                bottomAnchor.constraint(equalTo: safeAreaGuide.topAnchor, constant: 51),
+                barRow.topAnchor.constraint(equalTo: safeAreaGuide.topAnchor, constant: 2)
+            ]
+        }
+        NSLayoutConstraint.activate(rowPinConstraints)
+
+        barRow.alpha = effectiveMin ? 0.0 : 1.0
+        barRow.isUserInteractionEnabled = !effectiveMin
+        miniStripControl.alpha = effectiveMin ? 1.0 : 0.0
+        miniStripControl.isUserInteractionEnabled = effectiveMin
+        minimizedTapGesture.isEnabled = effectiveMin
+    }
+
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
+        updateSpecularMaterials()
+    }
+
+    func updateSpecularMaterials() {
+        let isDark = (traitCollection.userInterfaceStyle == .dark)
+        let hairline = 1.0 / UIScreen.main.scale
+
+        ambientTintView.backgroundColor = isDark
+            ? UIColor(red: 0.08, green: 0.10, blue: 0.18, alpha: 0.48)
+            : UIColor(red: 0.91, green: 0.94, blue: 0.99, alpha: 0.68)
+        edgeHighlight.backgroundColor = isDark
+            ? UIColor.white.withAlphaComponent(0.14)
+            : UIColor.white.withAlphaComponent(0.78)
+
+        let capsuleFill = isDark
+            ? UIColor.white.withAlphaComponent(0.08)
+            : UIColor.white.withAlphaComponent(0.72)
+        let capsuleBorder = (isDark
+            ? UIColor.white.withAlphaComponent(0.12)
+            : UIColor.white.withAlphaComponent(0.75)).cgColor
+
+        for cap in [navCapsule, toolsCapsule] {
+            cap.backgroundColor = capsuleFill
+            cap.layer.borderWidth = hairline
+            cap.layer.borderColor = capsuleBorder
+        }
+
+        addressCapsule.backgroundColor = isDark
+            ? UIColor.white.withAlphaComponent(0.07)
+            : UIColor.black.withAlphaComponent(0.045)
+        addressCapsule.layer.borderWidth = hairline
+        addressCapsule.layer.borderColor = (isDark
+            ? UIColor.white.withAlphaComponent(0.11)
+            : UIColor.white.withAlphaComponent(0.68)).cgColor
+
         if let badgeBox = tabCountLabel.superview {
             badgeBox.layer.borderColor = UIColor.label.cgColor
         }
     }
 
-    private func configureIconButton(_ btn: UIButton, symbol: String, action: Selector) {
+    private func configureIconButton(_ btn: UIButton, symbol: String, pointSize: CGFloat, width: CGFloat, action: Selector) {
         btn.translatesAutoresizingMaskIntoConstraints = false
-        let cfg = UIImage.SymbolConfiguration(pointSize: 15.5, weight: .semibold)
+        let cfg = UIImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
         btn.setImage(UIImage(systemName: symbol, withConfiguration: cfg), for: .normal)
         btn.tintColor = .label
-        btn.widthAnchor.constraint(equalToConstant: 32).isActive = true
+        btn.widthAnchor.constraint(equalToConstant: width).isActive = true
         btn.heightAnchor.constraint(equalToConstant: 36).isActive = true
         btn.addTarget(self, action: action, for: .touchUpInside)
     }
 
     private func updateReloadIcon(loading: Bool) {
         let sym = loading ? "xmark" : "arrow.clockwise"
-        let cfg = UIImage.SymbolConfiguration(pointSize: 12, weight: .bold)
+        let cfg = UIImage.SymbolConfiguration(pointSize: 11.5, weight: .bold)
         reloadStopButton.setImage(UIImage(systemName: sym, withConfiguration: cfg), for: .normal)
     }
 
@@ -256,10 +426,9 @@ final class BottomBarView: UIView {
         tabCount: Int
     ) {
         backButton.isEnabled = canGoBack
-        backButton.alpha = canGoBack ? 1.0 : 0.35
+        backButton.alpha = canGoBack ? 1.0 : 0.34
         forwardButton.isEnabled = canGoForward
-        forwardButton.alpha = canGoForward ? 1.0 : 0.35
-        isLoadingPage = isLoading
+        forwardButton.alpha = canGoForward ? 1.0 : 0.34
         updateReloadIcon(loading: isLoading)
 
         let isStart = urlString.isEmpty
@@ -267,29 +436,44 @@ final class BottomBarView: UIView {
         let domain = isStart ? "搜索或输入网址" : JBURLHelper.displayDomain(urlString)
         domainLabel.text = domain
         domainLabel.textColor = isStart ? .secondaryLabel : .label
-        collapsedLabel.text = isStart ? "JetBrowser" : domain
+        miniDomainLabel.text = domain
 
-        let iconCfg = UIImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+        let iconCfg = UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        let miniIconCfg = UIImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
         if space.isIncognito {
             securityIcon.image = UIImage(systemName: "eye.slash.fill", withConfiguration: iconCfg)
             securityIcon.tintColor = .systemPurple
+            miniSecurityIcon.image = UIImage(systemName: "eye.slash.fill", withConfiguration: miniIconCfg)
+            miniSecurityIcon.tintColor = .systemPurple
         } else if isStart {
             securityIcon.image = UIImage(systemName: "magnifyingglass", withConfiguration: iconCfg)
             securityIcon.tintColor = .secondaryLabel
+            miniSecurityIcon.image = UIImage(systemName: "magnifyingglass", withConfiguration: miniIconCfg)
+            miniSecurityIcon.tintColor = .secondaryLabel
         } else if urlString.lowercased().hasPrefix("https://") {
+            let fg = JBGlassPalette.foreground(for: .emerald)
             securityIcon.image = UIImage(systemName: "lock.fill", withConfiguration: iconCfg)
-            securityIcon.tintColor = JBGlassPalette.foreground(for: .emerald)
+            securityIcon.tintColor = fg
+            miniSecurityIcon.image = UIImage(systemName: "lock.fill", withConfiguration: miniIconCfg)
+            miniSecurityIcon.tintColor = .secondaryLabel
         } else {
             securityIcon.image = UIImage(systemName: "exclamationmark.triangle.fill", withConfiguration: iconCfg)
             securityIcon.tintColor = .systemOrange
+            miniSecurityIcon.image = UIImage(systemName: "exclamationmark.triangle.fill", withConfiguration: miniIconCfg)
+            miniSecurityIcon.tintColor = .systemOrange
         }
 
         if isLoading && progress < 0.99 {
+            let p = Float(max(0.06, progress))
             progressView.isHidden = false
-            progressView.setProgress(Float(max(0.06, progress)), animated: true)
+            progressView.setProgress(p, animated: true)
+            miniProgressView.isHidden = false
+            miniProgressView.setProgress(p, animated: true)
         } else {
             progressView.isHidden = true
             progressView.setProgress(0, animated: false)
+            miniProgressView.isHidden = true
+            miniProgressView.setProgress(0, animated: false)
         }
 
         tabCountLabel.text = tabCount > 99 ? "99" : "\(max(1, tabCount))"
@@ -299,43 +483,24 @@ final class BottomBarView: UIView {
         tabCountLabel.textColor = space.isIncognito ? .systemPurple : .label
     }
 
-    func setCollapsed(_ collapsed: Bool, animated: Bool) {
-        guard isCollapsed != collapsed else { return }
-        isCollapsed = collapsed
-        heightConstraint.constant = collapsed ? 26 : 52
-        blurView.layer.cornerRadius = collapsed ? 13 : 24
-
-        let updates = {
-            self.fullRowStack.alpha = collapsed ? 0 : 1
-            self.collapsedLabel.alpha = collapsed ? 1 : 0
-            self.superview?.layoutIfNeeded()
-        }
-        if animated {
-            UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .beginFromCurrentState], animations: updates)
-        } else {
-            updates()
-        }
-    }
-
-    @objc private func handleCollapsedTap() {
-        if isCollapsed {
-            setCollapsed(false, animated: true)
-        }
-    }
-
     @objc private func handleCapsulePan(_ pan: UIPanGestureRecognizer) {
-        let tx = pan.translation(in: addressCapsule).x
+        let tr = pan.translation(in: addressCapsule)
         switch pan.state {
         case .began:
             didTriggerSwipeInGesture = false
         case .changed:
-            let damped = max(-26, min(26, tx * 0.35))
-            domainLabel.transform = CGAffineTransform(translationX: damped, y: 0)
-            if !didTriggerSwipeInGesture && abs(tx) >= 46 {
+            if !didTriggerSwipeInGesture && tr.y >= 22 && abs(tr.y) > abs(tr.x) * 1.25 {
                 didTriggerSwipeInGesture = true
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                // Swipe left (tx < 0) -> next tab (+1); Swipe right (tx > 0) -> previous tab (-1)
-                onSwipeAddressStep?(tx < 0 ? 1 : -1)
+                onRequestMinimize?()
+                return
+            }
+            let damped = max(-26, min(26, tr.x * 0.35))
+            domainLabel.transform = CGAffineTransform(translationX: damped, y: 0)
+            if !didTriggerSwipeInGesture && abs(tr.x) >= 46 && abs(tr.x) > abs(tr.y) {
+                didTriggerSwipeInGesture = true
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                onSwipeAddressStep?(tr.x < 0 ? 1 : -1)
             }
         case .ended, .cancelled, .failed:
             UIView.animate(withDuration: 0.18) {
@@ -346,15 +511,14 @@ final class BottomBarView: UIView {
         }
     }
 
+    @objc private func miniStripTapped() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        onRequestExpand?()
+    }
+
     @objc private func backTapped() { onTapBack?() }
     @objc private func forwardTapped() { onTapForward?() }
-    @objc private func addressTapped() {
-        if isCollapsed {
-            setCollapsed(false, animated: true)
-            return
-        }
-        onTapAddress?()
-    }
+    @objc private func addressTapped() { onTapAddress?() }
     @objc private func reloadStopTapped() { onTapReloadOrStop?() }
     @objc private func tabsTapped() { onTapTabs?() }
     @objc private func moreTapped() { onTapMore?() }
@@ -367,7 +531,7 @@ final class FindInPageBarView: UIView, UITextFieldDelegate {
     var onNavigateMatch: ((Bool) -> Void)?
     var onClose: (() -> Void)?
 
-    private let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+    private let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
     private let textField = UITextField()
     private let countLabel = UILabel()
 
@@ -376,12 +540,13 @@ final class FindInPageBarView: UIView, UITextFieldDelegate {
         translatesAutoresizingMaskIntoConstraints = false
         isHidden = true
 
+        let isDark = (traitCollection.userInterfaceStyle == .dark)
         blur.translatesAutoresizingMaskIntoConstraints = false
         blur.layer.cornerRadius = 18
         blur.layer.cornerCurve = .continuous
         blur.clipsToBounds = true
         blur.layer.borderWidth = 1.0 / UIScreen.main.scale
-        blur.layer.borderColor = UIColor.separator.withAlphaComponent(0.35).cgColor
+        blur.layer.borderColor = JBGlassPalette.specularBorderColor(isDark: isDark)
         addSubview(blur)
 
         textField.placeholder = "页内查找关键词…"
@@ -438,6 +603,11 @@ final class FindInPageBarView: UIView, UITextFieldDelegate {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        blur.layer.borderColor = JBGlassPalette.specularBorderColor(isDark: traitCollection.userInterfaceStyle == .dark)
+    }
+
     func activate() {
         isHidden = false
         textField.becomeFirstResponder()
@@ -485,7 +655,7 @@ final class AddressOmnibarOverlay: UIView, UITextFieldDelegate, UITableViewDataS
     private let dimBackdrop = UIControl()
     private let suggestionsCard = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
     private let tableView = UITableView(frame: .zero, style: .plain)
-    private let inputDock = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+    private let inputDock = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
     private let engineButton = UIButton(type: .system)
     private let textField = UITextField()
     private var dockBottomConstraint: NSLayoutConstraint!
@@ -515,15 +685,26 @@ final class AddressOmnibarOverlay: UIView, UITextFieldDelegate, UITableViewDataS
         NotificationCenter.default.removeObserver(self)
     }
 
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        let spec = JBGlassPalette.specularBorderColor(isDark: traitCollection.userInterfaceStyle == .dark)
+        inputDock.layer.borderColor = spec
+        suggestionsCard.layer.borderColor = spec
+    }
+
     private func buildUI() {
         dimBackdrop.translatesAutoresizingMaskIntoConstraints = false
-        dimBackdrop.backgroundColor = UIColor.black.withAlphaComponent(0.32)
+        dimBackdrop.backgroundColor = UIColor.black.withAlphaComponent(0.30)
         dimBackdrop.addTarget(self, action: #selector(cancelTapped), for: .touchUpInside)
         addSubview(dimBackdrop)
 
+        let spec = JBGlassPalette.specularBorderColor(isDark: traitCollection.userInterfaceStyle == .dark)
+
         suggestionsCard.translatesAutoresizingMaskIntoConstraints = false
-        suggestionsCard.layer.cornerRadius = 18
+        suggestionsCard.layer.cornerRadius = 20
         suggestionsCard.layer.cornerCurve = .continuous
+        suggestionsCard.layer.borderWidth = 1.0 / UIScreen.main.scale
+        suggestionsCard.layer.borderColor = spec
         suggestionsCard.clipsToBounds = true
         addSubview(suggestionsCard)
 
@@ -536,15 +717,14 @@ final class AddressOmnibarOverlay: UIView, UITextFieldDelegate, UITableViewDataS
         suggestionsCard.contentView.addSubview(tableView)
 
         inputDock.translatesAutoresizingMaskIntoConstraints = false
-        inputDock.layer.cornerRadius = 20
+        inputDock.layer.cornerRadius = 22
         inputDock.layer.cornerCurve = .continuous
         inputDock.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
         inputDock.clipsToBounds = true
         inputDock.layer.borderWidth = 1.0 / UIScreen.main.scale
-        inputDock.layer.borderColor = UIColor.separator.withAlphaComponent(0.35).cgColor
+        inputDock.layer.borderColor = spec
         addSubview(inputDock)
 
-        // Token Helper Scroll Row
         let tokenScroll = UIScrollView()
         tokenScroll.showsHorizontalScrollIndicator = false
         tokenScroll.translatesAutoresizingMaskIntoConstraints = false
@@ -553,7 +733,6 @@ final class AddressOmnibarOverlay: UIView, UITextFieldDelegate, UITableViewDataS
         tokenStack.axis = .horizontal
         tokenStack.spacing = 6
 
-        // Engine Switcher Menu Button
         var engCfg = UIButton.Configuration.tinted()
         engCfg.cornerStyle = .capsule
         engCfg.buttonSize = .mini
@@ -585,7 +764,6 @@ final class AddressOmnibarOverlay: UIView, UITextFieldDelegate, UITableViewDataS
             tokenStack.centerYAnchor.constraint(equalTo: tokenScroll.frameLayoutGuide.centerYAnchor)
         ])
 
-        // Main Text Field + Cancel
         let fieldWrap = UIView()
         fieldWrap.backgroundColor = .tertiarySystemFill
         fieldWrap.layer.cornerRadius = 14

@@ -134,9 +134,18 @@ final class UserscriptManager {
     private func ensureBuiltInScriptsPresent() {
         let builtIns = UserscriptManager.makeBuiltInScripts()
         var mutated = false
-        for bi in builtIns where !scripts.contains(where: { $0.id == bi.id }) {
-            scripts.insert(bi, at: 0)
-            mutated = true
+        for bi in builtIns {
+            if let existingIdx = scripts.firstIndex(where: { $0.id == bi.id }) {
+                if scripts[existingIdx].isBuiltIn && scripts[existingIdx].version == "1.0.0" && bi.version != "1.0.0" {
+                    scripts[existingIdx].code = bi.code
+                    scripts[existingIdx].version = bi.version
+                    scripts[existingIdx].isEnabled = bi.isEnabled
+                    mutated = true
+                }
+            } else {
+                scripts.insert(bi, at: 0)
+                mutated = true
+            }
         }
         if mutated {
             saveScripts(notify: false)
@@ -825,12 +834,12 @@ final class UserscriptManager {
         let copyUnlockCode = #"""
 // ==UserScript==
 // @name         解除网页禁止复制与选中限制
-// @version      1.0.0
-// @description  解除常见技术社区与文库禁止选中文本及复制小尾巴劫持
+// @version      1.0.1
+// @description  解除常见技术社区与文库禁止选中文本及复制小尾巴劫持（不影响单页 WebApp 滚动手势）
 // @match        *://*/*
 // @run-at       document-end
 // ==/UserScript==
-GM_addStyle('article, section, p, pre, code, .content, .markdown-body, #content_views { -webkit-user-select: text !important; user-select: text !important; }');
+GM_addStyle('article p, article pre, article code, .markdown-body p, .markdown-body pre, #content_views p, #content_views pre, .RichContent-inner p { -webkit-user-select: text !important; user-select: text !important; }');
 ['copy', 'cut'].forEach(function(evtName) {
   document.addEventListener(evtName, function(e) {
     var t = e.target;
@@ -843,7 +852,7 @@ GM_addStyle('article, section, p, pre, code, .content, .markdown-body, #content_
         let mobileExpandCode = #"""
 // ==UserScript==
 // @name         移动端免跳 App 自动展开全文
-// @version      1.0.0
+// @version      1.0.1
 // @description  自动展开知乎、CSDN、百家号、新浪等移动网页折叠正文并隐藏跳 App 遮罩
 // @match        *://*.zhihu.com/*
 // @match        *://*.csdn.net/*
@@ -862,7 +871,7 @@ GM_addStyle([
         let pinchZoomCode = #"""
 // ==UserScript==
 // @name         强制允许网页双指缩放
-// @version      1.0.0
+// @version      1.0.1
 // @description  移除移动端 viewport 中 user-scalable=no 与 maximum-scale=1 限制
 // @match        *://*/*
 // @run-at       document-end
@@ -882,7 +891,7 @@ if (meta) {
             UserscriptItem(
                 id: "builtin-unlock-copy",
                 name: "解除网页禁止复制与选中限制",
-                version: "1.0.0",
+                version: "1.0.1",
                 summary: "解除常见文档站与技术博客禁止选中文本及剪贴板劫持",
                 matches: ["*://*/*"],
                 runAt: .documentEnd,
@@ -893,7 +902,7 @@ if (meta) {
             UserscriptItem(
                 id: "builtin-mobile-expand",
                 name: "移动端免跳 App 自动展开全文",
-                version: "1.0.0",
+                version: "1.0.1",
                 summary: "自动展开知乎 / CSDN / 百家号 / 门户折叠正文并隐藏打开 App 遮罩",
                 matches: [
                     "*://*.zhihu.com/*",
@@ -911,12 +920,12 @@ if (meta) {
             UserscriptItem(
                 id: "builtin-pinch-zoom",
                 name: "强制允许网页双指缩放",
-                version: "1.0.0",
-                summary: "移除移动端网页禁止双指放大阅读的 viewport 限制",
+                version: "1.0.1",
+                summary: "移除移动端网页禁止双指放大阅读的 viewport 限制（WebApp 建议关闭）",
                 matches: ["*://*/*"],
                 runAt: .documentEnd,
                 code: pinchZoomCode,
-                isEnabled: true,
+                isEnabled: false,
                 isBuiltIn: true
             )
         ]

@@ -70,17 +70,15 @@ final class DOMPurifier {
         return true
     }
 
-    static func shouldAllowWindowOpen(
+    static func isUserGestureInitiated(
         navigationAction: WKNavigationAction,
-        lastNativeTouchTimestamp: TimeInterval,
-        blockWithoutGesture: Bool
+        lastNativeTouchTimestamp: TimeInterval
     ) -> Bool {
-        guard blockWithoutGesture else { return true }
         if navigationAction.navigationType == .linkActivated || navigationAction.navigationType == .formSubmitted {
             return true
         }
         let elapsed = Date().timeIntervalSince1970 - lastNativeTouchTimestamp
-        return elapsed >= 0 && elapsed <= 1.35
+        return elapsed >= -0.1 && elapsed <= 4.0
     }
 
     // Compact CSS-display-none rules complementing Loon network REJECT (0 domain bloat)

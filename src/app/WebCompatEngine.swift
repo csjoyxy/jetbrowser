@@ -2,6 +2,7 @@ import Foundation
 import WebKit
 
 enum WebCompatEngine {
+    static let interactionMessageHandlerName = "jbInteraction"
     static let safari18MobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1"
     static let safari18DesktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15"
 
@@ -53,6 +54,15 @@ enum WebCompatEngine {
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true,
             in: .page
+        )
+    }
+
+    static func makeInputContrastFixUserScript() -> WKUserScript {
+        return WKUserScript(
+            source: inputContrastFixJavaScript,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: false,
+            in: .defaultClient
         )
     }
 
@@ -821,7 +831,7 @@ enum WebCompatEngine {
 })();
 """#
 
-    // MARK: - Passive Touch Gesture & Context-Menu Image Tracker
+    // MARK: - Lightweight Gesture & Image Context Tracker (Zero Scroll Overhead)
 
     static let interactionHelperJavaScript: String = #"""
 (function() {
@@ -830,23 +840,147 @@ enum WebCompatEngine {
   window.__jbInteractionReady = true;
   window.__jbLastUserGestureAt = 0;
   window.__jbContextImgSrc = '';
+  var lastGesturePostAt = 0;
 
-  function recordPoint(e) {
-    window.__jbLastUserGestureAt = Date.now();
-    var el = e.target;
-    var found = '';
-    for (var depth = 0; el && depth < 4; depth++, el = el.parentElement) {
-      if (el.tagName === 'IMG') {
-        found = el.currentSrc || el.src || '';
-        if (found) break;
+  function recordGesture(e) {
+    var now = Date.now();
+    window.__jbLastUserGestureAt = now;
+    if (e && e.target && (e.type === 'touchstart' || e.type === 'contextmenu' || e.type === 'mousedown')) {
+      var el = e.target;
+      var found = '';
+      for (var depth = 0; el && depth < 4; depth++, el = el.parentElement) {
+        if (el.tagName === 'IMG') {
+          found = el.currentSrc || el.src || '';
+          if (found) break;
+        }
       }
+      window.__jbContextImgSrc = found;
     }
-    window.__jbContextImgSrc = found;
+    if (now - lastGesturePostAt >= 60) {
+      lastGesturePostAt = now;
+      try {
+        if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.jbInteraction) {
+          window.webkit.messageHandlers.jbInteraction.postMessage('gesture');
+        }
+      } catch (_) {}
+    }
   }
 
-  document.addEventListener('touchstart', recordPoint, { capture: true, passive: true });
-  document.addEventListener('mousedown', recordPoint, { capture: true, passive: true });
-  document.addEventListener('contextmenu', recordPoint, { capture: true, passive: true });
+  document.addEventListener('touchstart', recordGesture, { capture: true, passive: true });
+  document.addEventListener('touchend', recordGesture, { capture: true, passive: true });
+  document.addEventListener('mousedown', recordGesture, { capture: true, passive: true });
+  document.addEventListener('click', recordGesture, { capture: true, passive: true });
+  document.addEventListener('contextmenu', recordGesture, { capture: true, passive: true });
+})();
+"""#
+
+    static let inputContrastFixJavaScript: String = #"""
+(function(){
+  'use strict';
+  if(window.__jbContrastFixInstalled)return;
+  window.__jbContrastFixInstalled=true;
+  var SKIP_TYPES={hidden:1,checkbox:1,radio:1,button:1,submit:1,reset:1,image:1,file:1,range:1,color:1};
+  var patched=new WeakMap();
+  function isTextInput(el){
+    if(!el||el.nodeType!==1)return false;
+    var tag=el.tagName;
+    if(tag==='TEXTAREA')return true;
+    if(tag==='INPUT'){var t=(el.getAttribute('type')||'text').toLowerCase();return !SKIP_TYPES[t];}
+    return false;
+  }
+  function parseColor(str){
+    if(!str||typeof str!=='string')return null;
+    str=str.trim().toLowerCase();
+    if(str==='transparent')return{r:0,g:0,b:0,a:0};
+    var m=str.match(/^rgba?\(([^)]+)\)$/);
+    if(m){
+      var body=m[1].trim();
+      var alpha=1;
+      var slash=body.split('/');
+      if(slash.length===2){
+        var aStr=slash[1].trim();
+        alpha=aStr.endsWith('%')?parseFloat(aStr)/100:parseFloat(aStr);
+        body=slash[0].trim();
+      }
+      var parts=body.indexOf(',')!==-1?body.split(','):body.split(/\s+/);
+      if(parts.length<3)return null;
+      var r=parseFloat(parts[0]),g=parseFloat(parts[1]),b=parseFloat(parts[2]);
+      if(parts.length>=4&&slash.length===1){
+        var a4=parts[3].trim();
+        alpha=a4.endsWith('%')?parseFloat(a4)/100:parseFloat(a4);
+      }
+      if(isNaN(r)||isNaN(g)||isNaN(b)||isNaN(alpha))return null;
+      return{r:Math.max(0,Math.min(255,r)),g:Math.max(0,Math.min(255,g)),b:Math.max(0,Math.min(255,b)),a:Math.max(0,Math.min(1,alpha))};
+    }
+    return null;
+  }
+  function compositeOver(fg,bg){
+    var a=fg.a;
+    return{r:fg.r*a+bg.r*(1-a),g:fg.g*a+bg.g*(1-a),b:fg.b*a+bg.b*(1-a),a:1};
+  }
+  function baseCanvasColor(){
+    try{
+      var isDark=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches;
+      if(isDark&&document.documentElement){
+        var cs=(getComputedStyle(document.documentElement).colorScheme||'').toLowerCase();
+        if(cs.indexOf('dark')!==-1&&cs!=='only light')return{r:18,g:18,b:18,a:1};
+      }
+    }catch(_){}
+    return{r:255,g:255,b:255,a:1};
+  }
+  function effectiveBackground(el){
+    var layers=[],node=el,depth=0;
+    while(node&&node.nodeType===1&&depth<40){
+      var bg=parseColor(getComputedStyle(node).backgroundColor);
+      if(bg&&bg.a>0.01){
+        layers.push(bg);
+        if(bg.a>=0.99)break;
+      }
+      var next=node.parentElement;
+      if(!next&&node.getRootNode){var rn=node.getRootNode();if(rn&&rn.host)next=rn.host;}
+      node=next;
+      depth++;
+    }
+    var cur=(layers.length>0&&layers[layers.length-1].a>=0.99)?layers.pop():baseCanvasColor();
+    for(var i=layers.length-1;i>=0;i--){cur=compositeOver(layers[i],cur);}
+    return cur;
+  }
+  function luminance(c){
+    function lin(v){v/=255;return v<=0.03928?v/12.92:Math.pow((v+0.055)/1.055,2.4);}
+    return 0.2126*lin(c.r)+0.7152*lin(c.g)+0.0722*lin(c.b);
+  }
+  function contrastRatio(c1,c2){
+    var l1=luminance(c1),l2=luminance(c2);
+    return(Math.max(l1,l2)+0.05)/(Math.min(l1,l2)+0.05);
+  }
+  function checkAndFix(el){
+    try{
+      if(!isTextInput(el))return;
+      var cs=getComputedStyle(el);
+      if(!cs||cs.display==='none'||cs.visibility==='hidden')return;
+      var rect=el.getBoundingClientRect();
+      if(rect.width<=2||rect.height<=2)return;
+      var rawColor=parseColor(cs.color);
+      var rawFill=parseColor(cs.getPropertyValue('-webkit-text-fill-color'));
+      var fg=rawFill||rawColor;
+      if(!fg||fg.a<0.05)return;
+      var bg=effectiveBackground(el);
+      var effFg=(fg.a<0.99)?compositeOver(fg,bg):fg;
+      if(contrastRatio(effFg,bg)<2.6){
+        if(!patched.has(el))patched.set(el,true);
+        var target=luminance(bg)>0.35?'#111827':'#f8fafc';
+        el.style.setProperty('color',target,'important');
+        el.style.setProperty('-webkit-text-fill-color',target,'important');
+        el.style.setProperty('caret-color',target,'important');
+      }
+    }catch(_){}
+  }
+  document.addEventListener('focusin',function(ev){
+    var t=ev?ev.target:null;
+    if(!isTextInput(t))return;
+    checkAndFix(t);
+    setTimeout(function(){checkAndFix(t);},80);
+  },true);
 })();
 """#
 }

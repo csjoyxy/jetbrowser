@@ -60,6 +60,18 @@ private final class JSPromptGuard {
     deinit { invoke(nil) }
 }
 
+private final class WebViewportContainerView: UIView {
+    var onNativeTouchHit: (() -> Void)?
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        if hit != nil && event?.type == .touches {
+            onNativeTouchHit?()
+        }
+        return hit
+    }
+}
+
 // MARK: - BrowserViewController
 
 final class BrowserViewController: UIViewController,
@@ -67,8 +79,8 @@ final class BrowserViewController: UIViewController,
     WKUIDelegate,
     WKDownloadDelegate,
     WKScriptMessageHandler,
-    UIScrollViewDelegate,
-    UIDocumentPickerDelegate
+    UIDocumentPickerDelegate,
+    UIGestureRecognizerDelegate
 {
     private var config: BrowserConfig = BrowserConfig.load()
 
@@ -81,25 +93,29 @@ final class BrowserViewController: UIViewController,
     // Live WKWebViews keyed by TabItem.id (StartPage & Dehydrated tabs are NOT in this map -> 0 MB!)
     private var webViews: [String: WKWebView] = [:]
     private var kvoTokens: [String: [NSKeyValueObservation]] = [:]
+    private var popupOpenerTabIds: [String: String] = [:]
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
     private var pendingScrollRestoreRatio: [String: Double] = [:]
     private var crashedReloadOnceSet: Set<String> = []
 
     private var unlockedWebKitFeaturesCount: Int = 0
     private var lastUserTouchTime: TimeInterval = 0
-    private var lastScrollOffsetY: CGFloat = 0
+    private var lastBarTransitionAt: TimeInterval = 0
+    private var isAddressBarMinimized: Bool = false
+    private var panAnchorY: CGFloat = 0
     private var bgEpochCounter: UInt = 1
     private var idleDehydrateTimer: Timer?
 
-    // UI Hierarchy
-    private let webContainerView = UIView()
+    // UI Hierarchy (JetWeb-aligned non-overlapping viewport + Safari-interactive specular dock)
+    private let webContainerView = WebViewportContainerView()
+    private var webScrollPanObserver: UIPanGestureRecognizer!
     private let startPageView = StartPageView(frame: .zero)
     private let errorOverlay = ErrorOverlayView(frame: .zero)
     private let addressBar = BottomBarView(frame: .zero)
     private let findBar = FindInPageBarView(frame: .zero)
     private let omnibarOverlay = AddressOmnibarOverlay(frame: .zero)
 
-    private var barPositionConstraints: [NSLayoutConstraint] = []
+    private var dynamicLayoutConstraints: [NSLayoutConstraint] = []
     private var queuedExternalURLs: [URL] = []
 
     override func viewDidLoad() {
@@ -110,7 +126,7 @@ final class BrowserViewController: UIViewController,
         JBBridgeRegisterLockdownConfigChangedHandler { [weak self] in
             guard let self = self else { return }
             self.syncGlobalLockdownPolicy()
-            JBToastBanner.show(in: self.view, message: "已实时同步系统锁定模式白名单状态", symbol: "bolt.shield.fill")
+            JBToastBanner.show(in: self.view, message: "已实时同步系统锁定模式白名单状态", symbol: "bolt.shield.fill", tint: .systemGreen)
         }
 
         DOMPurifier.shared.prepareRuleList { [weak self] _ in
@@ -142,12 +158,25 @@ final class BrowserViewController: UIViewController,
         NotificationCenter.default.removeObserver(self)
     }
 
-    // MARK: - View Hierarchy & Dynamic Top/Bottom Bar Layout
+    // MARK: - Non-Overlapping Viewport & Safari-Interactive Expand/Collapse Dock
 
     private func setupViewHierarchy() {
         webContainerView.translatesAutoresizingMaskIntoConstraints = false
         webContainerView.backgroundColor = .systemBackground
+        webContainerView.onNativeTouchHit = { [weak self] in
+            self?.lastUserTouchTime = Date().timeIntervalSince1970
+        }
         view.addSubview(webContainerView)
+
+        // Native UIKit simultaneous vertical pan observer: drives Safari bottom-bar shrink/expand
+        // with zero interference on WKScrollView, inner SPA scroll divs (Hermes), or CSP pages!
+        let panObs = UIPanGestureRecognizer(target: self, action: #selector(handleWebViewportPan(_:)))
+        panObs.cancelsTouchesInView = false
+        panObs.delaysTouchesBegan = false
+        panObs.delaysTouchesEnded = false
+        panObs.delegate = self
+        webContainerView.addGestureRecognizer(panObs)
+        webScrollPanObserver = panObs
 
         view.addSubview(startPageView)
         view.addSubview(errorOverlay)
@@ -156,23 +185,19 @@ final class BrowserViewController: UIViewController,
         view.addSubview(omnibarOverlay)
 
         NSLayoutConstraint.activate([
-            webContainerView.topAnchor.constraint(equalTo: view.topAnchor),
             webContainerView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             webContainerView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            webContainerView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            startPageView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             startPageView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             startPageView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            startPageView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            errorOverlay.topAnchor.constraint(equalTo: view.topAnchor),
-            errorOverlay.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            errorOverlay.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            errorOverlay.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            errorOverlay.topAnchor.constraint(equalTo: webContainerView.topAnchor),
+            errorOverlay.leadingAnchor.constraint(equalTo: webContainerView.leadingAnchor),
+            errorOverlay.trailingAnchor.constraint(equalTo: webContainerView.trailingAnchor),
+            errorOverlay.bottomAnchor.constraint(equalTo: webContainerView.bottomAnchor),
 
-            addressBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
-            addressBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            addressBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            addressBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
 
             findBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
             findBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
@@ -183,33 +208,132 @@ final class BrowserViewController: UIViewController,
             omnibarOverlay.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
 
-        applyAddressBarPositionConstraints()
+        rebuildDynamicViewportConstraints(animated: false)
     }
 
-    private func applyAddressBarPositionConstraints() {
-        NSLayoutConstraint.deactivate(barPositionConstraints)
-        if config.addressBarPosition == .bottom {
-            barPositionConstraints = [
-                addressBar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -6),
-                findBar.bottomAnchor.constraint(equalTo: addressBar.topAnchor, constant: -8)
-            ]
-        } else {
-            barPositionConstraints = [
-                addressBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
-                findBar.topAnchor.constraint(equalTo: addressBar.bottomAnchor, constant: 8)
-            ]
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        if gestureRecognizer === webScrollPanObserver {
+            return true
         }
-        NSLayoutConstraint.activate(barPositionConstraints)
-        addressBar.setCollapsed(false, animated: false)
-        updateScrollViewInsetsForCurrentBar()
+        return false
     }
 
-    private func updateScrollViewInsetsForCurrentBar() {
-        let topInset: CGFloat = (config.addressBarPosition == .top) ? 64 : 0
-        let bottomInset: CGFloat = (config.addressBarPosition == .bottom) ? 68 : 0
-        startPageView.mainScrollView.contentInset = UIEdgeInsets(top: topInset, left: 0, bottom: bottomInset, right: 0)
-        for (_, wv) in webViews {
-            wv.scrollView.contentInset = UIEdgeInsets(top: topInset, left: 0, bottom: bottomInset, right: 0)
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === webScrollPanObserver else { return true }
+        let loc = webScrollPanObserver.location(in: webContainerView)
+        let w = webContainerView.bounds.width
+        // Never touch left/right 24pt screen edges reserved for WebKit back/forward swipe
+        if w > 80 && (loc.x < 24 || loc.x > w - 24) {
+            return false
+        }
+        let vel = webScrollPanObserver.velocity(in: webContainerView)
+        // Ignore horizontal carousels & sliders
+        return abs(vel.y) > abs(vel.x) * 1.15
+    }
+
+    @objc private func handleWebViewportPan(_ pan: UIPanGestureRecognizer) {
+        guard config.isAutoHideBarEnabled,
+              config.addressBarPosition == .bottom,
+              currentTab?.isStartPage == false,
+              omnibarOverlay.isHidden,
+              findBar.isHidden,
+              presentedViewController == nil else {
+            return
+        }
+
+        let tr = pan.translation(in: view)
+        switch pan.state {
+        case .began:
+            panAnchorY = tr.y
+        case .changed:
+            // Track extremum in current state so reversing finger direction mid-drag responds immediately
+            if isAddressBarMinimized {
+                if tr.y < panAnchorY { panAnchorY = tr.y }
+            } else {
+                if tr.y > panAnchorY { panAnchorY = tr.y }
+            }
+            let dy = tr.y - panAnchorY
+            if dy <= -26 && !isAddressBarMinimized {
+                // Finger dragging UP = scrolling DOWN the page -> shrink to Safari mini strip
+                panAnchorY = tr.y
+                setAddressBarMinimized(true, animated: true)
+            } else if dy >= 24 && isAddressBarMinimized {
+                // Finger dragging DOWN = scrolling UP the page -> expand full bar
+                panAnchorY = tr.y
+                setAddressBarMinimized(false, animated: true)
+            }
+        case .ended:
+            let vy = pan.velocity(in: view).y
+            if vy < -520 && !isAddressBarMinimized {
+                setAddressBarMinimized(true, animated: true)
+            } else if vy > 480 && isAddressBarMinimized {
+                setAddressBarMinimized(false, animated: true)
+            }
+        default:
+            break
+        }
+    }
+
+    private func rebuildDynamicViewportConstraints(animated: Bool) {
+        NSLayoutConstraint.deactivate(dynamicLayoutConstraints)
+
+        let isStart = (currentTab?.isStartPage ?? true)
+        let effectiveMin = !isStart && (config.addressBarPosition == .bottom) && isAddressBarMinimized
+
+        addressBar.configureLayout(
+            position: config.addressBarPosition,
+            minimized: effectiveMin,
+            safeAreaGuide: view.safeAreaLayoutGuide
+        )
+
+        var next: [NSLayoutConstraint] = []
+        if config.addressBarPosition == .bottom {
+            next.append(addressBar.bottomAnchor.constraint(equalTo: view.bottomAnchor))
+            next.append(webContainerView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor))
+            next.append(webContainerView.bottomAnchor.constraint(equalTo: addressBar.topAnchor))
+            next.append(startPageView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor))
+            next.append(startPageView.bottomAnchor.constraint(equalTo: addressBar.topAnchor))
+            next.append(findBar.bottomAnchor.constraint(equalTo: addressBar.topAnchor, constant: -8))
+        } else {
+            next.append(addressBar.topAnchor.constraint(equalTo: view.topAnchor))
+            next.append(webContainerView.topAnchor.constraint(equalTo: addressBar.bottomAnchor))
+            next.append(webContainerView.bottomAnchor.constraint(equalTo: view.bottomAnchor))
+            next.append(startPageView.topAnchor.constraint(equalTo: addressBar.bottomAnchor))
+            next.append(startPageView.bottomAnchor.constraint(equalTo: view.bottomAnchor))
+            next.append(findBar.topAnchor.constraint(equalTo: addressBar.bottomAnchor, constant: 8))
+        }
+
+        dynamicLayoutConstraints = next
+        NSLayoutConstraint.activate(next)
+
+        if animated {
+            UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]) {
+                self.view.layoutIfNeeded()
+            }
+        }
+    }
+
+    private func setAddressBarMinimized(_ minimized: Bool, animated: Bool) {
+        let isStart = (currentTab?.isStartPage ?? true)
+        let canMin = !isStart && (config.addressBarPosition == .bottom)
+        let targetMin = canMin ? minimized : false
+        guard isAddressBarMinimized != targetMin else {
+            return
+        }
+        isAddressBarMinimized = targetMin
+        lastBarTransitionAt = Date().timeIntervalSince1970
+        addressBar.configureLayout(
+            position: config.addressBarPosition,
+            minimized: targetMin,
+            safeAreaGuide: view.safeAreaLayoutGuide
+        )
+        if animated {
+            UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]) {
+                self.view.layoutIfNeeded()
+            }
         }
     }
 
@@ -381,6 +505,12 @@ final class BrowserViewController: UIViewController,
         addressBar.onTapMore = { [weak self] in
             self?.presentMoreControlSheet()
         }
+        addressBar.onRequestMinimize = { [weak self] in
+            self?.setAddressBarMinimized(true, animated: true)
+        }
+        addressBar.onRequestExpand = { [weak self] in
+            self?.setAddressBarMinimized(false, animated: true)
+        }
         addressBar.onSwipeAddressStep = { [weak self] step in
             self?.handleAddressSwipeStep(step)
         }
@@ -526,6 +656,8 @@ final class BrowserViewController: UIViewController,
     private func closeTab(id: String) {
         guard let idx = config.tabs.firstIndex(where: { $0.id == id }) else { return }
         let removed = config.tabs.remove(at: idx)
+        let openerId = popupOpenerTabIds.removeValue(forKey: id)
+        popupOpenerTabIds = popupOpenerTabIds.filter { $0.value != id }
         destroyWebView(forTabId: id)
 
         let remaining = tabs(in: removed.space)
@@ -534,7 +666,11 @@ final class BrowserViewController: UIViewController,
             config.tabs.append(replacement)
             config.selectedTabIdsBySpace[removed.space.rawValue] = replacement.id
         } else if config.selectedTabIdsBySpace[removed.space.rawValue] == id {
-            config.selectedTabIdsBySpace[removed.space.rawValue] = remaining.last?.id
+            if let openerId = openerId, remaining.contains(where: { $0.id == openerId }) {
+                config.selectedTabIdsBySpace[removed.space.rawValue] = openerId
+            } else {
+                config.selectedTabIdsBySpace[removed.space.rawValue] = remaining.last?.id
+            }
         }
         config.save()
         renderActiveTab()
@@ -589,12 +725,40 @@ final class BrowserViewController: UIViewController,
         }
     }
 
-    private func buildWebView(for tab: TabItem) -> WKWebView {
-        let wkConfig = WKWebViewConfiguration()
-        wkConfig.websiteDataStore = dataStore(for: tab.space)
+    private func attachWebViewIfNeeded(_ wv: WKWebView) {
+        guard wv.superview !== webContainerView else { return }
+        wv.removeFromSuperview()
+        wv.translatesAutoresizingMaskIntoConstraints = false
+        webContainerView.addSubview(wv)
+        NSLayoutConstraint.activate([
+            wv.topAnchor.constraint(equalTo: webContainerView.topAnchor),
+            wv.leadingAnchor.constraint(equalTo: webContainerView.leadingAnchor),
+            wv.trailingAnchor.constraint(equalTo: webContainerView.trailingAnchor),
+            wv.bottomAnchor.constraint(equalTo: webContainerView.bottomAnchor)
+        ])
+    }
+
+    private func buildWebView(for tab: TabItem, inheritedConfiguration: WKWebViewConfiguration? = nil) -> WKWebView {
+        let wkConfig = inheritedConfiguration ?? WKWebViewConfiguration()
+        if inheritedConfiguration == nil {
+            wkConfig.websiteDataStore = dataStore(for: tab.space)
+        }
         wkConfig.allowsInlineMediaPlayback = true
         wkConfig.mediaTypesRequiringUserActionForPlayback = [.audio]
         wkConfig.preferences.javaScriptCanOpenWindowsAutomatically = true
+        wkConfig.defaultWebpagePreferences.allowsContentJavaScript = true
+
+        let host = JBURLHelper.hostKey(tab.urlString)
+        let siteLockdown = config.siteOverrides[host]?.lockdownMode ?? JBLockdownPolicy.inherit
+        let enforceLockdown: Bool
+        if siteLockdown == JBLockdownPolicy.enforce {
+            enforceLockdown = true
+        } else if siteLockdown == JBLockdownPolicy.exempt {
+            enforceLockdown = false
+        } else {
+            enforceLockdown = (config.lockdownGlobalPolicy == JBLockdownPolicy.enforce)
+        }
+        JBBridgeApplyWebpageLockdownPreference(wkConfig.defaultWebpagePreferences, enforceLockdown)
 
         if config.unlockExperimentalWebKit {
             let count = Int(JBBridgeUnlockExperimentalWebKitFeatures(wkConfig.preferences))
@@ -604,16 +768,19 @@ final class BrowserViewController: UIViewController,
         }
 
         let ucc = WKUserContentController()
-        ucc.add(WeakScriptMessageProxy(target: self), name: UserscriptManager.messageHandlerName)
+        let proxy = WeakScriptMessageProxy(target: self)
+        ucc.add(proxy, name: UserscriptManager.messageHandlerName)
+        ucc.add(proxy, name: WebCompatEngine.interactionMessageHandlerName)
         injectConfiguredScriptsAndRules(into: ucc, forURL: tab.urlString)
         wkConfig.userContentController = ucc
 
+        // Pure native WKWebView without overriding scrollView.delegate or scrollView.contentInset
+        // (eliminates inner SPA scroll hijacking on WebApps like Hermes!)
         let wv = WKWebView(frame: webContainerView.bounds, configuration: wkConfig)
-        wv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        wv.translatesAutoresizingMaskIntoConstraints = false
         wv.allowsBackForwardNavigationGestures = true
         wv.navigationDelegate = self
         wv.uiDelegate = self
-        wv.scrollView.delegate = self
         JBBridgeConfigureWebViewModernExtras(wv)
 
         let uaMode = WebCompatEngine.effectiveUAMode(
@@ -622,10 +789,6 @@ final class BrowserViewController: UIViewController,
             siteOverrides: config.siteOverrides
         )
         wv.customUserAgent = WebCompatEngine.customUserAgentString(for: uaMode)
-
-        let topInset: CGFloat = (config.addressBarPosition == .top) ? 64 : 0
-        let bottomInset: CGFloat = (config.addressBarPosition == .bottom) ? 68 : 0
-        wv.scrollView.contentInset = UIEdgeInsets(top: topInset, left: 0, bottom: bottomInset, right: 0)
 
         let obsTitle = wv.observe(\.title, options: [.new]) { [weak self, weak wv] _, _ in
             guard let self = self, let wv = wv else { return }
@@ -656,6 +819,7 @@ final class BrowserViewController: UIViewController,
             ucc.addUserScript(WebCompatEngine.makeCompatUserScript())
         }
         ucc.addUserScript(WebCompatEngine.makeInteractionHelperUserScript())
+        ucc.addUserScript(WebCompatEngine.makeInputContrastFixUserScript())
 
         for us in UserscriptManager.shared.buildUserScripts(globalEnabled: config.userscriptsEnabled) {
             ucc.addUserScript(us)
@@ -688,8 +852,8 @@ final class BrowserViewController: UIViewController,
         wv.stopLoading()
         wv.navigationDelegate = nil
         wv.uiDelegate = nil
-        wv.scrollView.delegate = nil
         wv.configuration.userContentController.removeScriptMessageHandler(forName: UserscriptManager.messageHandlerName)
+        wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.interactionMessageHandlerName)
         wv.configuration.userContentController.removeAllUserScripts()
         wv.configuration.userContentController.removeAllContentRuleLists()
         JBBridgeTrimWebViewMemory(wv, true, true)
@@ -706,15 +870,15 @@ final class BrowserViewController: UIViewController,
 
         errorOverlay.isHidden = true
         findBar.deactivate()
-        addressBar.setCollapsed(false, animated: true)
 
         // Detach non-selected webViews from view hierarchy to save IOSurface backing memory
         for (tid, wv) in webViews where tid != tab.id {
             wv.removeFromSuperview()
         }
 
-        if tab.isStartPage {
+        if tab.isStartPage && webViews[tab.id] == nil {
             startPageView.isHidden = false
+            setAddressBarMinimized(false, animated: false)
             startPageView.updateSpace(config.activeSpace)
             startPageView.reloadBookmarks()
             refreshAddressBarState()
@@ -725,10 +889,7 @@ final class BrowserViewController: UIViewController,
         let wv: WKWebView
         if let existing = webViews[tab.id] {
             wv = existing
-            if wv.superview !== webContainerView {
-                wv.frame = webContainerView.bounds
-                webContainerView.addSubview(wv)
-            }
+            attachWebViewIfNeeded(wv)
         } else {
             // Wake from dehydrated/hibernated state seamlessly!
             config.tabs[idx].isHibernated = false
@@ -736,14 +897,14 @@ final class BrowserViewController: UIViewController,
                 pendingScrollRestoreRatio[tab.id] = tab.scrollYRatio
             }
             wv = buildWebView(for: config.tabs[idx])
-            wv.frame = webContainerView.bounds
-            webContainerView.addSubview(wv)
+            attachWebViewIfNeeded(wv)
             if let url = URL(string: tab.urlString) {
                 wv.load(URLRequest(url: url))
             }
             config.save()
         }
 
+        setAddressBarMinimized(false, animated: false)
         refreshAddressBarState()
         applyForegroundJetsamProtectionSoon()
     }
@@ -779,10 +940,7 @@ final class BrowserViewController: UIViewController,
         startPageView.isHidden = true
         let tab = config.tabs[idx]
         let wv = webViews[tab.id] ?? buildWebView(for: tab)
-        if wv.superview !== webContainerView {
-            wv.frame = webContainerView.bounds
-            webContainerView.addSubview(wv)
-        }
+        attachWebViewIfNeeded(wv)
         let uaMode = WebCompatEngine.effectiveUAMode(
             forURL: url.absoluteString,
             defaultMode: config.defaultUAMode,
@@ -791,6 +949,8 @@ final class BrowserViewController: UIViewController,
         wv.customUserAgent = WebCompatEngine.customUserAgentString(for: uaMode)
         injectConfiguredScriptsAndRules(into: wv.configuration.userContentController, forURL: url.absoluteString)
         wv.load(URLRequest(url: url))
+
+        setAddressBarMinimized(false, animated: true)
         refreshAddressBarState()
     }
 
@@ -855,6 +1015,9 @@ final class BrowserViewController: UIViewController,
 
     @discardableResult
     private func dehydrateTab(id: String, reason: String) -> Bool {
+        if reason != "manual" && popupOpenerTabIds.values.contains(id) {
+            return false
+        }
         guard let idx = config.tabs.firstIndex(where: { $0.id == id }),
               !config.tabs[idx].isStartPage,
               let wv = webViews[id] else {
@@ -1038,32 +1201,6 @@ final class BrowserViewController: UIViewController,
             startPageView.refreshDefaultBrowserBanner()
         }
         applyForegroundJetsamProtectionSoon()
-    }
-
-    // MARK: - UIScrollViewDelegate (Downward Scroll Shrink / Upward Expand)
-
-    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-        lastUserTouchTime = Date().timeIntervalSince1970
-        lastScrollOffsetY = scrollView.contentOffset.y
-    }
-
-    func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard config.addressBarPosition == .bottom,
-              scrollView === currentWebView?.scrollView,
-              scrollView.isDragging else {
-            return
-        }
-        let y = scrollView.contentOffset.y
-        let dy = y - lastScrollOffsetY
-        if y <= 16 {
-            addressBar.setCollapsed(false, animated: true)
-        } else if dy > 18 {
-            addressBar.setCollapsed(true, animated: true)
-            lastScrollOffsetY = y
-        } else if dy < -14 {
-            addressBar.setCollapsed(false, animated: true)
-            lastScrollOffsetY = y
-        }
     }
 
     // MARK: - Find in Page (Universal iOS 15.0+ Highlight Engine)
@@ -1259,7 +1396,7 @@ final class BrowserViewController: UIViewController,
         }
 
         if let pc = sheet.sheetPresentationController {
-            pc.detents = [.medium(), .large()]
+            pc.detents = [.large()]
             pc.prefersGrabberVisible = true
         }
         present(sheet, animated: true)
@@ -1292,118 +1429,253 @@ final class BrowserViewController: UIViewController,
             ? ""
             : (wv?.url?.absoluteString ?? currentTab?.urlString ?? "")
         let host = JBURLHelper.hostKey(liveURLStr)
-        let liveTitle = wv?.title ?? currentTab?.title ?? host
+        let rawTitle = (wv?.title ?? currentTab?.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayTitle = host.isEmpty ? "JetBrowser 控制中心" : (rawTitle.isEmpty ? host : rawTitle)
+        let subtitle = host.isEmpty ? "0 MB 原生起始页 · WebKit ES2026 软内核" : liveURLStr
 
-        let sheet = UIAlertController(
-            title: host.isEmpty ? "JetBrowser 控制台" : host,
-            message: "空间：\(config.activeSpace.displayName) · 软内核 ES2026 已就绪",
-            preferredStyle: .actionSheet
+        let headerIcon: JBGlassSheetController.HeaderIcon = host.isEmpty
+            ? .symbol(
+                name: "sparkles",
+                top: UIColor(red: 0.14, green: 0.45, blue: 0.96, alpha: 1),
+                bottom: UIColor(red: 0.08, green: 0.30, blue: 0.78, alpha: 1)
+            )
+            : .siteTitle(displayTitle, seedKey: host)
+
+        let curSiteLockdown = config.siteOverrides[host]?.lockdownMode ?? JBLockdownPolicy.inherit
+        let effectiveEnforceLockdown: Bool = {
+            if curSiteLockdown == JBLockdownPolicy.enforce { return true }
+            if curSiteLockdown == JBLockdownPolicy.exempt { return false }
+            return config.lockdownGlobalPolicy == JBLockdownPolicy.enforce
+        }()
+
+        let chips: [JBGlassChipItem] = [
+            JBGlassChipItem(
+                symbol: config.activeSpace.symbolName,
+                text: config.activeSpace.shortTitle,
+                tint: config.activeSpace.isIncognito ? .systemPurple : .systemBlue
+            ),
+            JBGlassChipItem(
+                symbol: "cpu",
+                text: "ES2026",
+                tint: .systemTeal
+            ),
+            JBGlassChipItem(
+                symbol: effectiveEnforceLockdown ? "lock.shield.fill" : "bolt.shield.fill",
+                text: effectiveEnforceLockdown ? "锁定沙盒" : "JIT 满血",
+                tint: effectiveEnforceLockdown ? .systemOrange : .systemGreen
+            )
+        ]
+
+        let hasLivePage = !liveURLStr.isEmpty
+        let existingBM = hasLivePage ? BookmarkSyncEngine.shared.findBookmark(byURL: liveURLStr) : nil
+        let curUA = WebCompatEngine.effectiveUAMode(
+            forURL: liveURLStr,
+            defaultMode: config.defaultUAMode,
+            siteOverrides: config.siteOverrides
         )
+        let toggleUATarget: UAMode = (curUA == .desktopMac) ? .safari18Mobile : .desktopMac
 
-        if !liveURLStr.isEmpty, let pageURL = URL(string: liveURLStr) {
-            let existingBM = BookmarkSyncEngine.shared.findBookmark(byURL: liveURLStr)
-            if let bm = existingBM {
-                sheet.addAction(UIAlertAction(title: "移除书签", style: .default) { [weak self] _ in
+        let tiles: [JBGlassTileItem] = [
+            JBGlassTileItem(
+                symbol: existingBM != nil ? "star.fill" : "star",
+                title: existingBM != nil ? "已收藏" : "收藏网页",
+                subtitle: existingBM != nil ? "点按移除" : "云端同步",
+                tint: .systemOrange,
+                isActive: existingBM != nil,
+                isEnabled: hasLivePage
+            ) { [weak self] in
+                guard let self = self, hasLivePage else { return }
+                if let bm = existingBM {
                     BookmarkSyncEngine.shared.deleteNode(id: bm.id)
-                    if let self = self {
-                        JBToastBanner.show(in: self.view, message: "已移除书签", symbol: "bookmark.slash")
-                    }
-                })
-            } else {
-                sheet.addAction(UIAlertAction(title: "添加书签并同步云端", style: .default) { [weak self] _ in
+                    JBToastBanner.show(in: self.view, message: "已移除书签", symbol: "bookmark.slash", tint: .systemOrange)
+                } else {
                     BookmarkSyncEngine.shared.addOrUpdateBookmark(
-                        title: liveTitle,
+                        title: rawTitle.isEmpty ? host : rawTitle,
                         urlString: liveURLStr,
                         isFavorite: true
                     )
-                    if let self = self {
-                        JBToastBanner.show(in: self.view, message: "已加入收藏并排队同步", symbol: "star.fill")
-                    }
-                })
+                    JBToastBanner.show(in: self.view, message: "已加入收藏并排队同步", symbol: "star.fill", tint: .systemOrange)
+                }
+            },
+            JBGlassTileItem(
+                symbol: curUA == .desktopMac ? "desktopcomputer" : "iphone",
+                title: curUA == .desktopMac ? "桌面模式" : "移动模式",
+                subtitle: curUA == .desktopMac ? "切回移动" : "切换桌面",
+                tint: .systemIndigo,
+                isActive: curUA == .desktopMac,
+                isEnabled: hasLivePage
+            ) { [weak self] in
+                self?.setSiteUAMode(host: host, mode: toggleUATarget)
+            },
+            JBGlassTileItem(
+                symbol: "doc.text.magnifyingglass",
+                title: "页内查找",
+                subtitle: "高亮定位",
+                tint: .systemBlue,
+                isActive: !findBar.isHidden,
+                isEnabled: hasLivePage
+            ) { [weak self] in
+                self?.findBar.activate()
+            },
+            JBGlassTileItem(
+                symbol: isAddressBarMinimized ? "rectangle.bottomthird.inset.filled" : "chevron.down.circle.fill",
+                title: isAddressBarMinimized ? "展开底栏" : "收缩底栏",
+                subtitle: isAddressBarMinimized ? "完整工具栏" : "极窄域名条",
+                tint: .systemTeal,
+                isActive: isAddressBarMinimized,
+                isEnabled: hasLivePage && config.addressBarPosition == .bottom
+            ) { [weak self] in
+                guard let self = self else { return }
+                self.setAddressBarMinimized(!self.isAddressBarMinimized, animated: true)
             }
+        ]
 
-            // Per-domain UA switcher (Safari 18.4 Mobile / Desktop Mac / Native iOS 16)
-            let curUA = WebCompatEngine.effectiveUAMode(
-                forURL: liveURLStr,
-                defaultMode: config.defaultUAMode,
-                siteOverrides: config.siteOverrides
-            )
-            let toggleTarget: UAMode = (curUA == .desktopMac) ? .safari18Mobile : .desktopMac
-            sheet.addAction(UIAlertAction(title: "切换为「\(toggleTarget.displayName)」", style: .default) { [weak self] _ in
-                self?.setSiteUAMode(host: host, mode: toggleTarget)
-            })
-            if curUA != .nativeIOS16 {
-                sheet.addAction(UIAlertAction(title: "此域名回退原生 iOS WebKit UA", style: .default) { [weak self] _ in
-                    self?.setSiteUAMode(host: host, mode: .nativeIOS16)
-                })
-            }
+        var sections: [[JBGlassRowItem]] = []
 
-            // Per-domain Loon DOM Purifier toggle
+        if hasLivePage, let pageURL = URL(string: liveURLStr) {
             let purifierOn = DOMPurifier.isPurifierActive(
                 forURL: liveURLStr,
                 globalEnabled: config.domPurifierEnabled,
                 siteOverrides: config.siteOverrides
             )
-            sheet.addAction(UIAlertAction(
-                title: purifierOn ? "在此站点暂停 DOM 空白框净化" : "在此站点恢复 DOM 空白框净化",
-                style: .default
-            ) { [weak self] _ in
-                self?.toggleSitePurifier(host: host)
-            })
+            let siteForcedLockdown = (curSiteLockdown == JBLockdownPolicy.enforce)
+            let nextSiteLockdown = siteForcedLockdown ? JBLockdownPolicy.inherit : JBLockdownPolicy.enforce
+            let siteAllowsPopups = config.siteOverrides[host]?.allowPopups ?? false
 
-            // Per-domain Lockdown Mode Isolation toggle
-            let curSiteLockdown = config.siteOverrides[host]?.lockdownMode ?? JBLockdownPolicy.inherit
-            let nextSiteLockdown = (curSiteLockdown == JBLockdownPolicy.enforce)
-                ? JBLockdownPolicy.inherit
-                : JBLockdownPolicy.enforce
-            sheet.addAction(UIAlertAction(
-                title: curSiteLockdown == JBLockdownPolicy.enforce
-                    ? "解除此站点强制锁定沙盒"
-                    : "对此高危站点强制开启锁定沙盒",
-                style: .default
-            ) { [weak self] _ in
-                self?.setSiteLockdown(host: host, policy: nextSiteLockdown)
-            })
+            var pageRows: [JBGlassRowItem] = [
+                JBGlassRowItem(
+                    symbol: "arrow.clockwise",
+                    tint: .systemBlue,
+                    title: "刷新当前网页",
+                    trailingText: host
+                ) { [weak self] in
+                    self?.currentWebView?.reload()
+                },
+                JBGlassRowItem(
+                    symbol: "square.and.arrow.up",
+                    tint: .systemBlue,
+                    title: "分享或拷贝链接"
+                ) { [weak self] in
+                    self?.presentSystemShare(items: [pageURL])
+                },
+                JBGlassRowItem(
+                    symbol: "safari.fill",
+                    tint: .systemTeal,
+                    title: "用外部浏览器接力",
+                    trailingText: "Reynard / Safari",
+                    showsChevron: true
+                ) { [weak self] in
+                    self?.presentExternalBrowserPicker(for: pageURL)
+                },
+                JBGlassRowItem(
+                    symbol: "uiwindow.split.2x1",
+                    tint: .systemBlue,
+                    title: "允许此站点新窗口弹窗",
+                    trailingText: siteAllowsPopups ? "始终允许" : "跟随全局",
+                    isSelected: siteAllowsPopups
+                ) { [weak self] in
+                    self?.setSiteAllowPopups(host: host, allow: !siteAllowsPopups)
+                },
+                JBGlassRowItem(
+                    symbol: "sparkles",
+                    tint: .systemGreen,
+                    title: "DOM 空白框净化",
+                    trailingText: purifierOn ? "已开启" : "已暂停",
+                    isSelected: purifierOn
+                ) { [weak self] in
+                    self?.toggleSitePurifier(host: host)
+                },
+                JBGlassRowItem(
+                    symbol: "lock.shield.fill",
+                    tint: .systemOrange,
+                    title: "单站点锁定沙盒隔离",
+                    trailingText: siteForcedLockdown ? "强制隔离" : "满血豁免",
+                    isSelected: siteForcedLockdown
+                ) { [weak self] in
+                    self?.setSiteLockdown(host: host, policy: nextSiteLockdown)
+                }
+            ]
 
-            sheet.addAction(UIAlertAction(title: "页内查找关键词…", style: .default) { [weak self] _ in
-                self?.findBar.activate()
-            })
-
-            // Registered Userscript Menu Commands (GM_registerMenuCommand)
-            for cmd in UserscriptManager.shared.menuCommands(for: wv) {
-                sheet.addAction(UIAlertAction(title: "⚡ 脚本：\(cmd.caption)", style: .default) { [weak wv] _ in
-                    UserscriptManager.shared.invokeMenuCommand(cmd, on: wv)
-                })
+            if curUA != .nativeIOS16 {
+                pageRows.append(
+                    JBGlassRowItem(
+                        symbol: "iphone.radiowaves.left.and.right",
+                        tint: .systemIndigo,
+                        title: "此域名回退原生 iOS UA",
+                        trailingText: curUA.shortLabel
+                    ) { [weak self] in
+                        self?.setSiteUAMode(host: host, mode: .nativeIOS16)
+                    }
+                )
             }
+            sections.append(pageRows)
 
-            sheet.addAction(UIAlertAction(title: "用外部浏览器打开（Reynard / Safari…）", style: .default) { [weak self] _ in
-                self?.presentExternalBrowserPicker(for: pageURL)
-            })
-
-            sheet.addAction(UIAlertAction(title: "分享或拷贝链接…", style: .default) { [weak self] _ in
-                self?.presentSystemShare(items: [pageURL])
-            })
+            let menuCmds = UserscriptManager.shared.menuCommands(for: wv)
+            if !menuCmds.isEmpty {
+                let scriptRows = menuCmds.map { cmd in
+                    JBGlassRowItem(
+                        symbol: "bolt.fill",
+                        tint: .systemOrange,
+                        title: cmd.caption,
+                        trailingText: "油猴命令"
+                    ) { [weak wv] in
+                        UserscriptManager.shared.invokeMenuCommand(cmd, on: wv)
+                    }
+                }
+                sections.append(scriptRows)
+            }
         }
 
-        sheet.addAction(UIAlertAction(title: "书签与 GitHub 云同步", style: .default) { [weak self] _ in
-            self?.presentBookmarkHub()
-        })
-        sheet.addAction(UIAlertAction(title: "历史记录与文件下载", style: .default) { [weak self] _ in
-            self?.presentHistoryAndDownloads(initialTab: 0)
-        })
-        sheet.addAction(UIAlertAction(title: "油猴脚本管理器 (.user.js)", style: .default) { [weak self] _ in
-            self?.presentUserscriptsHub()
-        })
-        sheet.addAction(UIAlertAction(title: "设置与内存守护", style: .default) { [weak self] _ in
-            self?.presentGlobalSettings()
-        })
-        sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
+        let enabledScriptsCount = UserscriptManager.shared.scripts.filter(\.isEnabled).count
+        let hubRows: [JBGlassRowItem] = [
+            JBGlassRowItem(
+                symbol: "icloud.and.arrow.up",
+                tint: .systemTeal,
+                title: "书签与云端同步",
+                trailingText: "GitHub / Safari",
+                showsChevron: true
+            ) { [weak self] in
+                self?.presentBookmarkHub()
+            },
+            JBGlassRowItem(
+                symbol: "clock.arrow.circlepath",
+                tint: .systemBlue,
+                title: "历史记录与文件下载",
+                trailingText: "\(HistoryStore.shared.entries.count) 条",
+                showsChevron: true
+            ) { [weak self] in
+                self?.presentHistoryAndDownloads(initialTab: 0)
+            },
+            JBGlassRowItem(
+                symbol: "curlybraces.square.fill",
+                tint: .systemOrange,
+                title: "油猴脚本管理器 (.user.js)",
+                trailingText: "\(enabledScriptsCount) 启用",
+                showsChevron: true
+            ) { [weak self] in
+                self?.presentUserscriptsHub()
+            },
+            JBGlassRowItem(
+                symbol: "gearshape.fill",
+                tint: .systemIndigo,
+                title: "设置与内存守护",
+                trailingText: "v\(JB_VERSION)",
+                showsChevron: true
+            ) { [weak self] in
+                self?.presentGlobalSettings()
+            }
+        ]
+        sections.append(hubRows)
 
-        if let pop = sheet.popoverPresentationController {
-            pop.sourceView = addressBar
-            pop.sourceRect = addressBar.bounds
-        }
-        present(sheet, animated: true)
+        let sheet = JBGlassSheetController(
+            icon: headerIcon,
+            title: displayTitle,
+            subtitle: subtitle,
+            chips: chips,
+            tiles: tiles,
+            sections: sections
+        )
+        present(sheet, animated: false)
     }
 
     private func setSiteUAMode(host: String, mode: UAMode) {
@@ -1417,7 +1689,7 @@ final class BrowserViewController: UIViewController,
             wv.customUserAgent = WebCompatEngine.customUserAgentString(for: mode)
             wv.reload()
         }
-        JBToastBanner.show(in: view, message: "\(host) 已切换为 \(mode.shortLabel)", symbol: "desktopcomputer")
+        JBToastBanner.show(in: view, message: "\(host) 已切换为 \(mode.shortLabel)", symbol: "desktopcomputer", tint: .systemIndigo)
     }
 
     private func toggleSitePurifier(host: String) {
@@ -1443,81 +1715,158 @@ final class BrowserViewController: UIViewController,
         JBToastBanner.show(
             in: view,
             message: "\(host)：\(JBLockdownPolicy.siteTitle(for: policy))",
-            symbol: "lock.shield.fill"
+            symbol: "lock.shield.fill",
+            tint: .systemOrange
+        )
+    }
+
+    private func setSiteAllowPopups(host: String, allow: Bool) {
+        guard !host.isEmpty else { return }
+        var ov = config.siteOverrides[host] ?? SitePolicyOverride()
+        ov.allowPopups = allow ? true : nil
+        config.siteOverrides[host] = ov.isDefault ? nil : ov
+        config.save()
+        JBToastBanner.show(
+            in: view,
+            message: allow ? "已始终允许 \(host) 打开新窗口" : "\(host) 已恢复默认弹窗策略",
+            symbol: allow ? "checkmark.shield.fill" : "hand.raised.fill",
+            tint: allow ? .systemGreen : .systemBlue
         )
     }
 
     private func presentExternalBrowserPicker(for pageURL: URL) {
         let installed = ExternalBrowserCandidate.availableTargets(for: pageURL)
-        let picker = UIAlertController(
-            title: "用外部浏览器接力打开",
-            message: pageURL.absoluteString,
-            preferredStyle: .actionSheet
-        )
-
-        for cand in installed {
-            picker.addAction(UIAlertAction(title: cand.title, style: .default) { _ in
+        var browserRows: [JBGlassRowItem] = installed.map { cand in
+            JBGlassRowItem(
+                symbol: cand.symbol,
+                tint: cand.id == "reynard" ? .systemOrange : .systemBlue,
+                title: cand.title,
+                trailingText: cand.id == "reynard" ? "Gecko" : "接力",
+                showsChevron: true
+            ) {
                 if let targetURL = cand.buildOpenURL(pageURL) {
                     UIApplication.shared.open(targetURL, options: [:], completionHandler: nil)
                 }
-            })
+            }
         }
 
         // System MobileSafari direct handoff (works via LSApplicationWorkspace even when JetBrowser IS default browser!)
-        picker.addAction(UIAlertAction(title: "系统原厂 Safari 打开", style: .default) { [weak self] _ in
-            if JBBridgeOpenURLInSafariApp(pageURL) {
-                return
+        browserRows.append(
+            JBGlassRowItem(
+                symbol: "safari.fill",
+                tint: .systemBlue,
+                title: "系统原厂 Safari 打开",
+                trailingText: "直通唤起",
+                showsChevron: true
+            ) { [weak self] in
+                if JBBridgeOpenURLInSafariApp(pageURL) {
+                    return
+                }
+                let safariStr = pageURL.absoluteString
+                    .replacingOccurrences(of: "https://", with: "x-safari-https://")
+                    .replacingOccurrences(of: "http://", with: "x-safari-http://")
+                if let sURL = URL(string: safariStr), UIApplication.shared.canOpenURL(sURL) {
+                    UIApplication.shared.open(sURL, options: [:], completionHandler: nil)
+                } else {
+                    self?.presentSystemShare(items: [pageURL])
+                }
             }
-            let safariStr = pageURL.absoluteString
-                .replacingOccurrences(of: "https://", with: "x-safari-https://")
-                .replacingOccurrences(of: "http://", with: "x-safari-http://")
-            if let sURL = URL(string: safariStr), UIApplication.shared.canOpenURL(sURL) {
-                UIApplication.shared.open(sURL, options: [:], completionHandler: nil)
-            } else {
+        )
+
+        let utilRows: [JBGlassRowItem] = [
+            JBGlassRowItem(
+                symbol: "doc.on.doc.fill",
+                tint: .systemTeal,
+                title: "复制链接地址"
+            ) { [weak self] in
+                UIPasteboard.general.string = pageURL.absoluteString
+                if let self = self {
+                    JBToastBanner.show(in: self.view, message: "链接已复制到剪贴板", symbol: "doc.on.doc.fill", tint: .systemTeal)
+                }
+            },
+            JBGlassRowItem(
+                symbol: "square.and.arrow.up",
+                tint: .systemIndigo,
+                title: "更多系统分享方式…",
+                showsChevron: true
+            ) { [weak self] in
                 self?.presentSystemShare(items: [pageURL])
             }
-        })
+        ]
 
-        picker.addAction(UIAlertAction(title: "复制链接地址", style: .default) { [weak self] _ in
-            UIPasteboard.general.string = pageURL.absoluteString
-            if let self = self {
-                JBToastBanner.show(in: self.view, message: "链接已复制到剪贴板", symbol: "doc.on.doc.fill")
-            }
-        })
-        picker.addAction(UIAlertAction(title: "取消", style: .cancel))
-
-        if let pop = picker.popoverPresentationController {
-            pop.sourceView = addressBar
-            pop.sourceRect = addressBar.bounds
-        }
-        present(picker, animated: true)
+        let sheet = JBGlassSheetController(
+            icon: .symbol(name: "safari.fill", top: .systemTeal, bottom: .systemBlue),
+            title: "外部浏览器接力打开",
+            subtitle: pageURL.absoluteString,
+            sections: [browserRows, utilRows]
+        )
+        present(sheet, animated: false)
     }
 
     private func presentBookmarkQuickActions(node: BookmarkNode, sourceView: UIView) {
-        let alert = UIAlertController(title: node.title, message: node.urlString, preferredStyle: .actionSheet)
-        alert.addAction(UIAlertAction(title: "后台新标签打开", style: .default) { [weak self] _ in
-            guard let self = self else { return }
-            self.createNewTab(in: self.config.activeSpace, urlString: node.urlString, selectImmediately: false)
-            JBToastBanner.show(in: self.view, message: "已在后台打开标签", symbol: "plus.square.on.square")
-        })
-        alert.addAction(UIAlertAction(title: "无痕隐私空间打开", style: .default) { [weak self] _ in
-            self?.createNewTab(in: .incognito, urlString: node.urlString, selectImmediately: true)
-        })
-        alert.addAction(UIAlertAction(
-            title: node.isFavorite ? "从起始页收藏移除" : "加入起始页个人收藏",
-            style: .default
-        ) { _ in
-            BookmarkSyncEngine.shared.toggleFavorite(id: node.id)
-        })
-        alert.addAction(UIAlertAction(title: "删除书签", style: .destructive) { _ in
-            BookmarkSyncEngine.shared.deleteNode(id: node.id)
-        })
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
-        if let pop = alert.popoverPresentationController {
-            pop.sourceView = sourceView
-            pop.sourceRect = sourceView.bounds
-        }
-        present(alert, animated: true)
+        let openRows: [JBGlassRowItem] = [
+            JBGlassRowItem(
+                symbol: "plus.square.fill",
+                tint: .systemBlue,
+                title: "新标签页打开"
+            ) { [weak self] in
+                guard let self = self else { return }
+                self.createNewTab(in: self.config.activeSpace, urlString: node.urlString, selectImmediately: true)
+            },
+            JBGlassRowItem(
+                symbol: "plus.square.on.square",
+                tint: .systemTeal,
+                title: "后台新标签打开"
+            ) { [weak self] in
+                guard let self = self else { return }
+                self.createNewTab(in: self.config.activeSpace, urlString: node.urlString, selectImmediately: false)
+                JBToastBanner.show(in: self.view, message: "已在后台打开标签", symbol: "plus.square.on.square", tint: .systemTeal)
+            },
+            JBGlassRowItem(
+                symbol: "eye.slash.fill",
+                tint: .systemPurple,
+                title: "无痕隐私空间打开"
+            ) { [weak self] in
+                self?.createNewTab(in: .incognito, urlString: node.urlString, selectImmediately: true)
+            },
+            JBGlassRowItem(
+                symbol: node.isFavorite ? "star.slash.fill" : "star.fill",
+                tint: .systemOrange,
+                title: node.isFavorite ? "从起始页收藏移除" : "加入起始页个人收藏",
+                isSelected: node.isFavorite
+            ) {
+                BookmarkSyncEngine.shared.toggleFavorite(id: node.id)
+            }
+        ]
+
+        let manageRows: [JBGlassRowItem] = [
+            JBGlassRowItem(
+                symbol: "doc.on.doc.fill",
+                tint: .systemIndigo,
+                title: "复制书签网址"
+            ) { [weak self] in
+                UIPasteboard.general.string = node.urlString
+                if let self = self {
+                    JBToastBanner.show(in: self.view, message: "网址已复制到剪贴板", symbol: "doc.on.doc.fill", tint: .systemIndigo)
+                }
+            },
+            JBGlassRowItem(
+                symbol: "trash.fill",
+                tint: .systemRed,
+                title: "删除此书签",
+                isDestructive: true
+            ) {
+                BookmarkSyncEngine.shared.deleteNode(id: node.id)
+            }
+        ]
+
+        let sheet = JBGlassSheetController(
+            icon: .siteTitle(node.title, seedKey: JBURLHelper.hostKey(node.urlString)),
+            title: node.title,
+            subtitle: node.urlString,
+            sections: [openRows, manageRows]
+        )
+        present(sheet, animated: false)
     }
 
     private func presentBookmarkHub() {
@@ -1587,8 +1936,11 @@ final class BrowserViewController: UIViewController,
             self.config = updated
             self.applyAppearanceStyle()
             self.syncGlobalLockdownPolicy()
+            if !updated.isAutoHideBarEnabled || updated.addressBarPosition != .bottom {
+                self.setAddressBarMinimized(false, animated: true)
+            }
             if barChanged {
-                self.applyAddressBarPositionConstraints()
+                self.rebuildDynamicViewportConstraints(animated: true)
             }
             self.refreshRuleListsOnLiveWebViews()
             self.refreshAddressBarState()
@@ -1726,9 +2078,33 @@ final class BrowserViewController: UIViewController,
         }
     }
 
-    // MARK: - WKScriptMessageHandler (Userscript GM_* Bridge)
+    // MARK: - WKScriptMessageHandler (Unthrottled Gesture, Safari Scroll & Userscript GM_* Bridge)
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == WebCompatEngine.interactionMessageHandlerName {
+            let now = Date().timeIntervalSince1970
+            let kind = (message.body as? String) ?? ""
+            if kind == "gesture" {
+                lastUserTouchTime = now
+                return
+            }
+            guard config.isAutoHideBarEnabled,
+                  config.addressBarPosition == .bottom,
+                  currentTab?.isStartPage == false,
+                  omnibarOverlay.isHidden,
+                  findBar.isHidden,
+                  presentedViewController == nil,
+                  (now - lastBarTransitionAt) > 0.26 else {
+                return
+            }
+            if kind == "bar:collapse" && !isAddressBarMinimized {
+                setAddressBarMinimized(true, animated: true)
+            } else if kind == "bar:expand" && isAddressBarMinimized {
+                setAddressBarMinimized(false, animated: true)
+            }
+            return
+        }
+
         guard message.name == UserscriptManager.messageHandlerName else { return }
         UserscriptManager.shared.handleScriptMessage(message) { [weak self] url, inBackground in
             guard let self = self else { return }
@@ -2025,24 +2401,169 @@ setTimeout(function() {
 
     // MARK: - WKUIDelegate (Popup Filter, Context Menu Save Image, Media & JS Dialogs)
 
+    private func createChildPopupWebView(
+        openerWebView: WKWebView,
+        configuration: WKWebViewConfiguration,
+        targetURL: URL?,
+        sourceHost: String
+    ) -> WKWebView {
+        let openerEntry = webViews.first(where: { $0.value === openerWebView })
+        let openerTabId = openerEntry?.key
+        let openerSpace = openerTabId.flatMap { id in
+            config.tabs.first(where: { $0.id == id })?.space
+        } ?? config.activeSpace
+
+        let rawURL = targetURL?.absoluteString ?? ""
+        let cleanURL = JBURLHelper.sanitizePersistedURL(rawURL)
+        let displayTitle: String
+        if !cleanURL.isEmpty {
+            displayTitle = JBURLHelper.displayDomain(cleanURL)
+        } else if !sourceHost.isEmpty {
+            displayTitle = "\(sourceHost) 窗口"
+        } else {
+            displayTitle = "新窗口"
+        }
+
+        let item = TabItem(
+            space: openerSpace,
+            title: displayTitle,
+            urlString: cleanURL
+        )
+        if let openerTabId = openerTabId {
+            popupOpenerTabIds[item.id] = openerTabId
+        }
+        captureCurrentTabScrollRatio()
+        config.tabs.append(item)
+        config.activeSpace = openerSpace
+        config.selectedTabIdsBySpace[openerSpace.rawValue] = item.id
+
+        // Crucial: reuse WebKit's passed-in WKWebViewConfiguration so _relatedWebView
+        // preserves window.opener & window.close() for OAuth popups (e.g. Google Drive)!
+        let childWV = buildWebView(for: item, inheritedConfiguration: configuration)
+        config.save()
+        renderActiveTab()
+        return childWV
+    }
+
     func webView(
         _ webView: WKWebView,
         createWebViewWith configuration: WKWebViewConfiguration,
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        guard let targetURL = navigationAction.request.url else { return nil }
-        let allowed = DOMPurifier.shouldAllowWindowOpen(
-            navigationAction: navigationAction,
-            lastNativeTouchTimestamp: lastUserTouchTime,
-            blockWithoutGesture: config.blockPopupsWithoutGesture
-        )
-        if !allowed {
-            JBToastBanner.show(in: view, message: "已拦截非手势触发弹窗", symbol: "hand.raised.fill")
+        let targetURL = navigationAction.request.url
+        let scheme = targetURL?.scheme?.lowercased() ?? ""
+
+        // Non-web custom URL scheme opened via window.open (e.g. apple-magnifier://)
+        if let targetURL = targetURL,
+           !scheme.isEmpty,
+           !["http", "https", "about", "blob", "data", "file", "javascript"].contains(scheme) {
+            if webView === currentWebView, UIApplication.shared.canOpenURL(targetURL) {
+                let alert = UIAlertController(
+                    title: "允许打开外部应用？",
+                    message: "网页请求拉起「\(scheme)://」协议应用",
+                    preferredStyle: .alert
+                )
+                alert.addAction(UIAlertAction(title: "拦截", style: .cancel))
+                alert.addAction(UIAlertAction(title: "允许打开", style: .default) { _ in
+                    UIApplication.shared.open(targetURL, options: [:], completionHandler: nil)
+                })
+                present(alert, animated: true)
+            }
             return nil
         }
-        createNewTab(in: config.activeSpace, urlString: targetURL.absoluteString, selectImmediately: true)
+
+        let sourceHost = JBURLHelper.hostKey(webView.url?.absoluteString ?? currentTab?.urlString)
+        let siteTrusted = (!sourceHost.isEmpty && (config.siteOverrides[sourceHost]?.allowPopups == true))
+        let policy = config.effectivePopupPolicy
+
+        if policy == .allowAll
+            || siteTrusted
+            || DOMPurifier.isUserGestureInitiated(
+                navigationAction: navigationAction,
+                lastNativeTouchTimestamp: lastUserTouchTime
+            ) {
+            return createChildPopupWebView(
+                openerWebView: webView,
+                configuration: configuration,
+                targetURL: targetURL,
+                sourceHost: sourceHost
+            )
+        }
+
+        if policy == .blockAuto {
+            JBToastBanner.show(
+                in: view,
+                message: "已静默拦截自动弹窗（可在设置切换为询问）",
+                symbol: "hand.raised.fill",
+                tint: .systemOrange
+            )
+            return nil
+        }
+
+        // Default (.ask): prompt user whether to open or trust site!
+        if webView === currentWebView, let promptURL = targetURL ?? webView.url {
+            presentPopupPermissionPrompt(targetURL: promptURL, sourceHost: sourceHost)
+        }
         return nil
+    }
+
+    private func presentPopupPermissionPrompt(targetURL: URL, sourceHost: String) {
+        if presentedViewController != nil {
+            createNewTab(in: config.activeSpace, urlString: targetURL.absoluteString, selectImmediately: true)
+            return
+        }
+
+        var allowRows: [JBGlassRowItem] = [
+            JBGlassRowItem(
+                symbol: "plus.square.fill",
+                tint: .systemBlue,
+                title: "允许打开新标签页"
+            ) { [weak self] in
+                guard let self = self else { return }
+                self.createNewTab(in: self.config.activeSpace, urlString: targetURL.absoluteString, selectImmediately: true)
+            },
+            JBGlassRowItem(
+                symbol: "plus.square.on.square",
+                tint: .systemTeal,
+                title: "在后台静默打开标签"
+            ) { [weak self] in
+                guard let self = self else { return }
+                self.createNewTab(in: self.config.activeSpace, urlString: targetURL.absoluteString, selectImmediately: false)
+                JBToastBanner.show(in: self.view, message: "已在后台打开新标签", symbol: "plus.square.on.square", tint: .systemTeal)
+            }
+        ]
+
+        if !sourceHost.isEmpty {
+            allowRows.append(
+                JBGlassRowItem(
+                    symbol: "checkmark.shield.fill",
+                    tint: .systemGreen,
+                    title: "始终允许 \(sourceHost) 打开弹窗"
+                ) { [weak self] in
+                    guard let self = self else { return }
+                    self.setSiteAllowPopups(host: sourceHost, allow: true)
+                    self.createNewTab(in: self.config.activeSpace, urlString: targetURL.absoluteString, selectImmediately: true)
+                }
+            )
+        }
+
+        let blockRows: [JBGlassRowItem] = [
+            JBGlassRowItem(
+                symbol: "hand.raised.fill",
+                tint: .systemRed,
+                title: "拦截此次弹窗",
+                isDestructive: true
+            ) {}
+        ]
+
+        let sheet = JBGlassSheetController(
+            icon: .symbol(name: "uiwindow.split.2x1", top: .systemBlue, bottom: .systemIndigo),
+            title: "网页请求打开新窗口",
+            subtitle: targetURL.absoluteString,
+            sections: [allowRows, blockRows]
+        )
+        present(sheet, animated: false)
     }
 
     func webViewDidClose(_ webView: WKWebView) {

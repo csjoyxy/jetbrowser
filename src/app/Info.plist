@@ -8,7 +8,7 @@
 	<key>CFBundleDisplayName</key><string>JetBrowser</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>CFBundleShortVersionString</key><string>0.1.2</string>
-	<key>CFBundleVersion</key><string>5</string>
+	<key>CFBundleVersion</key><string>6</string>
 	<key>JBGitCommit</key><string></string>
 	<key>MinimumOSVersion</key><string>15.0</string>
 	<key>UIDeviceFamily</key>
@@ -84,7 +84,6 @@
 	<key>LSSupportsOpeningDocumentsInPlace</key><true/>
 	<key>NSCameraUsageDescription</key><string>供网页扫码、拍照上传或视频通话使用</string>
 	<key>NSMicrophoneUsageDescription</key><string>供网页语音搜索、语音输入或通话使用</string>
-	<key>NSPhotoLibraryUsageDescription</key><string>供网页选择图片与视频上传使用</string>
 	<key>NSPhotoLibraryAddUsageDescription</key><string>供长按网页图片保存到系统相册使用</string>
 	<key>NSLocationWhenInUseUsageDescription</key><string>供网页地图或本地生活服务获取当前位置使用</string>
 	<key>NSLocalNetworkUsageDescription</key><string>供访问家庭局域网路由、NAS 与自建服务使用</string>

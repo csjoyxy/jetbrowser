@@ -23,19 +23,41 @@ extern int posix_spawnattr_set_persona_uid_np(const posix_spawnattr_t *, uid_t);
 extern int posix_spawnattr_set_persona_gid_np(const posix_spawnattr_t *, uid_t);
 extern char **environ;
 
+struct JBLSVersionNumber {
+    uint8_t opaque[32];
+};
+
+typedef void (^JBLSRawCompletionBlock)(uintptr_t raw1, uintptr_t raw2);
+typedef void (^JBLSXPCModifyCompletionBlock)(BOOL success, NSError * _Nullable error);
+
 // Pointer-only interface for ARC-safe dynamic SPI dispatch (never instantiated directly)
 @interface JBPrivateDynamicObject : NSObject
 - (nullable instancetype)initWithURL:(NSURL *)url error:(NSError * _Nullable * _Nullable)error;
 - (nullable id)bundleRecord;
 - (nullable NSString *)bundleIdentifier;
+- (BOOL)isWebBrowser;
+- (nullable instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier;
 - (nullable instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier
                                  allowPlaceholder:(BOOL)allowPlaceholder
                                             error:(NSError * _Nullable * _Nullable)error;
+- (nullable instancetype)initForInstallMachineryWithBundleIdentifier:(NSString *)bundleIdentifier
+                                                         placeholder:(BOOL)placeholder
+                                                               error:(NSError * _Nullable * _Nullable)error;
+- (nullable id)applicationForOpeningResource:(NSURL *)url;
+- (void)relaxApplicationTypeRequirements:(BOOL)relax
+                    forApplicationRecord:(id)record
+                       completionHandler:(nullable JBLSRawCompletionBlock)completion;
 - (void)setDefaultWebBrowserToApplicationRecord:(id)record
-                              completionHandler:(void (^ _Nullable)(BOOL success, NSError * _Nullable error))completion;
-- (void)setDefaultURLHandlerForScheme:(NSString *)scheme
-                                   to:(id)record
-                           completion:(void (^ _Nullable)(BOOL success, NSError * _Nullable error))completion;
+                              completionHandler:(nullable JBLSRawCompletionBlock)completion;
+- (void)relaxApplicationTypeRequirements:(BOOL)relax
+                     forBundleIdentifier:(NSString *)bundleID
+                       completionHandler:(nullable JBLSXPCModifyCompletionBlock)completion;
+- (void)setHandler:(NSString *)bundleID
+           version:(struct JBLSVersionNumber)version
+      forURLScheme:(NSString *)scheme
+ completionHandler:(nullable JBLSXPCModifyCompletionBlock)completion;
+- (void)setDefaultBrowser:(id)value specifier:(nullable id)specifier;
+- (nullable id)defaultBrowser:(nullable id)specifier;
 - (BOOL)registerApplicationDictionary:(NSDictionary *)dict;
 - (nullable instancetype)initWithConfiguration:(id)configuration checkIntegrity:(BOOL)checkIntegrity;
 - (nullable id)listWithID:(int)folderID;
@@ -1079,17 +1101,56 @@ NSDictionary<NSString *, id> *JBBridgeReadSafariBookmarksViaFramework(void) {
     };
 }
 
-// MARK: - Direct In-App Default Browser Query & One-Tap Switcher (CoreServices / LaunchServices)
+// MARK: - Direct In-App Default Browser Query & One-Tap Switcher (CoreServices / LaunchServices / Preferences)
 
-typedef CFStringRef _Nullable (*JBLSCopyDefaultHandlerFn)(CFStringRef scheme);
-typedef OSStatus (*JBLSSetDefaultHandlerFn)(CFStringRef scheme, CFStringRef bundleID);
+static void JBLoadPreferencesFrameworkOnce(void) {
+    static dispatch_once_t prefOnce;
+    dispatch_once(&prefOnce, ^{
+        (void)dlopen("/System/Library/PrivateFrameworks/Preferences.framework/Preferences", RTLD_LAZY);
+    });
+}
+
+static NSString *JBDescribeRawLSCompletion(uintptr_t raw1, uintptr_t raw2, BOOL *outLikelyOK) {
+    if (outLikelyOK) *outLikelyOK = NO;
+    // Case A: void (^)(BOOL ok, NSError *err) -> raw1 is 0 or 1, raw2 is NSError * or nil
+    if (raw1 <= 1) {
+        BOOL ok = (raw1 == 1);
+        if (ok) {
+            if (outLikelyOK) *outLikelyOK = YES;
+            return @"OK";
+        }
+        if (raw2 > 0x100000000ULL && (raw2 & 0x7ULL) == 0) {
+            @try {
+                id obj = (__bridge id)(void *)raw2;
+                if ([obj isKindOfClass:[NSError class]]) {
+                    NSError *err = (NSError *)obj;
+                    return [NSString stringWithFormat:@"ERR(%@:%ld)", err.domain, (long)err.code];
+                }
+            } @catch (__unused NSException *ex) {}
+        }
+        // Note: if caller actually used void (^)(NSError *err) with err == nil, raw1 == 0!
+        return @"0(nilOrOK)";
+    }
+    // Case B: void (^)(NSError *err) with non-nil NSError * in raw1
+    if (raw1 > 0x100000000ULL && (raw1 & 0x7ULL) == 0) {
+        @try {
+            id obj = (__bridge id)(void *)raw1;
+            if ([obj isKindOfClass:[NSError class]]) {
+                NSError *err = (NSError *)obj;
+                return [NSString stringWithFormat:@"ERR1(%@:%ld)", err.domain, (long)err.code];
+            }
+        } @catch (__unused NSException *ex) {}
+    }
+    return [NSString stringWithFormat:@"raw(0x%lx)", (unsigned long)raw1];
+}
 
 NSString *JBBridgeCurrentDefaultBrowserBundleID(void) {
     JBLoadCoreServicesAndWebBookmarksOnce(NO);
 
-    // 1. Primary on iOS 15/16+: LSClaimBinding for https://example.com (exact SPI used by Settings.app)
-    Class claimCls = NSClassFromString(@"LSClaimBinding");
     NSURL *probeURL = [NSURL URLWithString:@"https://example.com"];
+
+    // 1. Primary on iOS 15/16+: LSClaimBinding for https://example.com (exact URL routing resolver)
+    Class claimCls = NSClassFromString(@"LSClaimBinding");
     if (claimCls && probeURL && [claimCls instancesRespondToSelector:@selector(initWithURL:error:)]) {
         @try {
             NSError *err = nil;
@@ -1106,19 +1167,37 @@ NSString *JBBridgeCurrentDefaultBrowserBundleID(void) {
         } @catch (__unused NSException *ex) {}
     }
 
-    // 2. Fallback: C symbol LSCopyDefaultHandlerForURLScheme("https")
-    JBLSCopyDefaultHandlerFn copyFn = (JBLSCopyDefaultHandlerFn)dlsym(RTLD_DEFAULT, "LSCopyDefaultHandlerForURLScheme");
-    if (copyFn) {
-        CFStringRef cfHandler = copyFn(CFSTR("https"));
-        if (!cfHandler) {
-            cfHandler = copyFn(CFSTR("http"));
-        }
-        if (cfHandler) {
-            NSString *bid = CFBridgingRelease(cfHandler);
-            if ([bid isKindOfClass:[NSString class]] && bid.length > 0) {
-                return bid;
+    // 2. Fallback: LSApplicationWorkspace applicationForOpeningResource:
+    Class wsCls = NSClassFromString(@"LSApplicationWorkspace");
+    SEL defSel = NSSelectorFromString(@"defaultWorkspace");
+    if (wsCls && probeURL && [wsCls respondsToSelector:defSel]) {
+        @try {
+            JBPrivateDynamicObject *ws = (JBPrivateDynamicObject *)((id (*)(id, SEL))objc_msgSend)(wsCls, defSel);
+            if (ws && [ws respondsToSelector:@selector(applicationForOpeningResource:)]) {
+                JBPrivateDynamicObject *proxy = (JBPrivateDynamicObject *)[ws applicationForOpeningResource:probeURL];
+                if (proxy && [proxy respondsToSelector:@selector(bundleIdentifier)]) {
+                    NSString *bid = [proxy bundleIdentifier];
+                    if ([bid isKindOfClass:[NSString class]] && bid.length > 0) {
+                        return bid;
+                    }
+                }
             }
-        }
+        } @catch (__unused NSException *ex) {}
+    }
+
+    // 3. Fallback: PSSystemPolicyForApp defaultBrowser:
+    JBLoadPreferencesFrameworkOnce();
+    Class policyCls = NSClassFromString(@"PSSystemPolicyForApp");
+    if (policyCls && [policyCls instancesRespondToSelector:@selector(initWithBundleIdentifier:)]) {
+        @try {
+            JBPrivateDynamicObject *pol = [(JBPrivateDynamicObject *)[policyCls alloc] initWithBundleIdentifier:@"com.lili.jetbrowser"];
+            if (pol && [pol respondsToSelector:@selector(defaultBrowser:)]) {
+                id bid = [pol defaultBrowser:nil];
+                if ([bid isKindOfClass:[NSString class]] && [(NSString *)bid length] > 0) {
+                    return (NSString *)bid;
+                }
+            }
+        } @catch (__unused NSException *ex) {}
     }
 
     return @"";
@@ -1222,19 +1301,11 @@ static NSDictionary * _Nullable JBBuildTrollStoreRegistrationDict(NSString *appT
     };
 }
 
-static void JBInvokeDefaultBrowserBindings(NSString *bundleIdentifier, NSMutableArray<NSString *> *notes) {
-    Class wsCls = NSClassFromString(@"LSApplicationWorkspace");
-    SEL defSel = NSSelectorFromString(@"defaultWorkspace");
-    JBPrivateDynamicObject *ws = nil;
-    if (wsCls && [wsCls respondsToSelector:defSel]) {
-        @try {
-            ws = (JBPrivateDynamicObject *)((id (*)(id, SEL))objc_msgSend)(wsCls, defSel);
-        } @catch (__unused NSException *ex) {}
-    }
-
+static JBPrivateDynamicObject * _Nullable JBResolveApplicationRecord(NSString *bundleIdentifier, NSMutableArray<NSString *> *notes) {
     Class recCls = NSClassFromString(@"LSApplicationRecord");
+    if (!recCls) return nil;
     JBPrivateDynamicObject *rec = nil;
-    if (recCls && [recCls instancesRespondToSelector:@selector(initWithBundleIdentifier:allowPlaceholder:error:)]) {
+    if ([recCls instancesRespondToSelector:@selector(initWithBundleIdentifier:allowPlaceholder:error:)]) {
         @try {
             NSError *recErr = nil;
             rec = [(JBPrivateDynamicObject *)[recCls alloc] initWithBundleIdentifier:bundleIdentifier
@@ -1245,51 +1316,166 @@ static void JBInvokeDefaultBrowserBindings(NSString *bundleIdentifier, NSMutable
             }
         } @catch (__unused NSException *ex) {}
     }
+    if (!rec && [recCls instancesRespondToSelector:@selector(initForInstallMachineryWithBundleIdentifier:placeholder:error:)]) {
+        @try {
+            NSError *machErr = nil;
+            rec = [(JBPrivateDynamicObject *)[recCls alloc] initForInstallMachineryWithBundleIdentifier:bundleIdentifier
+                                                                                            placeholder:NO
+                                                                                                  error:&machErr];
+        } @catch (__unused NSException *ex) {}
+    }
+    return rec;
+}
 
-    // 1. setDefaultWebBrowserToApplicationRecord:completionHandler:
-    if (ws && rec && [ws respondsToSelector:@selector(setDefaultWebBrowserToApplicationRecord:completionHandler:)]) {
+static JBPrivateDynamicObject * _Nullable JBGetLSDModifySynchronousProxy(void) {
+    Class modSvcCls = NSClassFromString(@"_LSDModifyService");
+    SEL syncSel = NSSelectorFromString(@"synchronousXPCProxyWithErrorHandler:");
+    if (!modSvcCls || ![modSvcCls respondsToSelector:syncSel]) {
+        return nil;
+    }
+    @try {
+        void (^errBlock)(NSError *) = ^(__unused NSError *xpcErr) {};
+        return (JBPrivateDynamicObject *)((id (*)(id, SEL, id))objc_msgSend)(modSvcCls, syncSel, errBlock);
+    } @catch (__unused NSException *ex) {
+        return nil;
+    }
+}
+
+static void JBRelaxAppTypeRequirementForJetBrowser(JBPrivateDynamicObject * _Nullable ws,
+                                                   NSMutableArray<NSString *> *notes) {
+    NSString *jbID = @"com.lili.jetbrowser";
+
+    // 1. Direct _LSDModifyService synchronous XPC: relaxApplicationTypeRequirements:forBundleIdentifier:completionHandler:
+    JBPrivateDynamicObject *modProxy = JBGetLSDModifySynchronousProxy();
+    if (modProxy && [modProxy respondsToSelector:@selector(relaxApplicationTypeRequirements:forBundleIdentifier:completionHandler:)]) {
+        @try {
+            [modProxy relaxApplicationTypeRequirements:YES
+                                   forBundleIdentifier:jbID
+                                     completionHandler:^(BOOL success, NSError * _Nullable error) {
+                if (success) {
+                    [notes addObject:@"lsdRelax=OK"];
+                } else if (error) {
+                    [notes addObject:[NSString stringWithFormat:@"lsdRelax=%ld", (long)error.code]];
+                }
+            }];
+        } @catch (__unused NSException *ex) {}
+    }
+
+    // 2. LSApplicationWorkspace wrapper: relaxApplicationTypeRequirements:forApplicationRecord:completionHandler:
+    JBPrivateDynamicObject *jbRec = JBResolveApplicationRecord(jbID, notes);
+    if (ws && jbRec && [ws respondsToSelector:@selector(relaxApplicationTypeRequirements:forApplicationRecord:completionHandler:)]) {
         @try {
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-            __block BOOL okFlag = NO;
-            __block NSError *callErr = nil;
-            [ws setDefaultWebBrowserToApplicationRecord:rec completionHandler:^(BOOL success, NSError *error) {
-                okFlag = success;
-                callErr = error;
+            __block uintptr_t r1 = 0xDEADBEEFULL;
+            __block uintptr_t r2 = 0;
+            [ws relaxApplicationTypeRequirements:YES
+                            forApplicationRecord:jbRec
+                               completionHandler:^(uintptr_t raw1, uintptr_t raw2) {
+                r1 = raw1;
+                r2 = raw2;
                 dispatch_semaphore_signal(sem);
             }];
-            (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)));
-            if (okFlag) {
-                [notes addObject:@"setDefaultWebBrowser=OK"];
-            } else if (callErr) {
-                [notes addObject:[NSString stringWithFormat:@"setDefaultWebBrowser=%@(%ld)", callErr.domain, (long)callErr.code]];
+            long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)));
+            if (waited == 0) {
+                NSString *desc = JBDescribeRawLSCompletion(r1, r2, NULL);
+                [notes addObject:[NSString stringWithFormat:@"wsRelax=%@", desc]];
+            } else {
+                [notes addObject:@"wsRelax=timeout"];
+            }
+        } @catch (__unused NSException *ex) {}
+    }
+}
+
+static void JBInvokeDefaultBrowserBindings(NSString *bundleIdentifier, NSMutableArray<NSString *> *notes) {
+    JBLoadCoreServicesAndWebBookmarksOnce(NO);
+    JBLoadPreferencesFrameworkOnce();
+
+    Class wsCls = NSClassFromString(@"LSApplicationWorkspace");
+    SEL defSel = NSSelectorFromString(@"defaultWorkspace");
+    JBPrivateDynamicObject *ws = nil;
+    if (wsCls && [wsCls respondsToSelector:defSel]) {
+        @try {
+            ws = (JBPrivateDynamicObject *)((id (*)(id, SEL))objc_msgSend)(wsCls, defSel);
+        } @catch (__unused NSException *ex) {}
+    }
+
+    // Crucial for TrollStore System-registered apps: relax ApplicationType=="User" requirement in lsd!
+    if ([bundleIdentifier.lowercaseString isEqualToString:@"com.lili.jetbrowser"]) {
+        JBRelaxAppTypeRequirementForJetBrowser(ws, notes);
+        usleep(40000);
+    }
+
+    JBPrivateDynamicObject *rec = JBResolveApplicationRecord(bundleIdentifier, notes);
+    if (rec && [rec respondsToSelector:@selector(isWebBrowser)]) {
+        @try {
+            [notes addObject:[NSString stringWithFormat:@"isWeb=%d", [rec isWebBrowser] ? 1 : 0]];
+        } @catch (__unused NSException *ex) {}
+    }
+
+    // 1. Official Settings.app path: -[PSSystemPolicyForApp setDefaultBrowser:specifier:]
+    Class policyCls = NSClassFromString(@"PSSystemPolicyForApp");
+    if (policyCls && [policyCls instancesRespondToSelector:@selector(initWithBundleIdentifier:)]) {
+        @try {
+            JBPrivateDynamicObject *policy = [(JBPrivateDynamicObject *)[policyCls alloc] initWithBundleIdentifier:bundleIdentifier];
+            if (policy && [policy respondsToSelector:@selector(setDefaultBrowser:specifier:)]) {
+                [policy setDefaultBrowser:bundleIdentifier specifier:nil];
+                [notes addObject:@"PSPolicy=sent"];
+                usleep(120000);
+                if ([JBBridgeCurrentDefaultBrowserBundleID().lowercaseString isEqualToString:bundleIdentifier.lowercaseString]) {
+                    return;
+                }
             }
         } @catch (__unused NSException *ex) {}
     }
 
-    // 2. setDefaultURLHandlerForScheme:to:completion: for http & https
-    if (ws && rec && [ws respondsToSelector:@selector(setDefaultURLHandlerForScheme:to:completion:)]) {
-        for (NSString *scheme in @[@"http", @"https"]) {
-            @try {
-                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-                __block BOOL schemeOK = NO;
-                [ws setDefaultURLHandlerForScheme:scheme to:rec completion:^(BOOL success, __unused NSError *error) {
-                    schemeOK = success;
-                    dispatch_semaphore_signal(sem);
-                }];
-                (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)));
-                if (schemeOK) {
-                    [notes addObject:[NSString stringWithFormat:@"scheme(%@)=OK", scheme]];
-                }
-            } @catch (__unused NSException *ex) {}
-        }
+    // 2. -[LSApplicationWorkspace setDefaultWebBrowserToApplicationRecord:completionHandler:] (ABI-safe block)
+    if (ws && rec && [ws respondsToSelector:@selector(setDefaultWebBrowserToApplicationRecord:completionHandler:)]) {
+        @try {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block uintptr_t r1 = 0xDEADBEEFULL;
+            __block uintptr_t r2 = 0;
+            [ws setDefaultWebBrowserToApplicationRecord:rec completionHandler:^(uintptr_t raw1, uintptr_t raw2) {
+                r1 = raw1;
+                r2 = raw2;
+                dispatch_semaphore_signal(sem);
+            }];
+            long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)));
+            if (waited == 0) {
+                NSString *desc = JBDescribeRawLSCompletion(r1, r2, NULL);
+                [notes addObject:[NSString stringWithFormat:@"wsSetWeb=%@", desc]];
+            } else {
+                [notes addObject:@"wsSetWeb=timeout"];
+            }
+            usleep(80000);
+            if ([JBBridgeCurrentDefaultBrowserBundleID().lowercaseString isEqualToString:bundleIdentifier.lowercaseString]) {
+                return;
+            }
+        } @catch (__unused NSException *ex) {}
+    } else {
+        [notes addObject:@"wsSetWeb=noSelOrRec"];
     }
 
-    // 3. C symbol LSSetDefaultHandlerForURLScheme fallback
-    JBLSSetDefaultHandlerFn setFn = (JBLSSetDefaultHandlerFn)dlsym(RTLD_DEFAULT, "LSSetDefaultHandlerForURLScheme");
-    if (setFn) {
-        OSStatus stHTTP = setFn(CFSTR("http"), (__bridge CFStringRef)bundleIdentifier);
-        OSStatus stHTTPS = setFn(CFSTR("https"), (__bridge CFStringRef)bundleIdentifier);
-        [notes addObject:[NSString stringWithFormat:@"LSSet(%d,%d)", (int)stHTTP, (int)stHTTPS]];
+    // 3. Direct lsd _LSDModifyService XPC: setHandler:version:forURLScheme:completionHandler: for http & https
+    JBPrivateDynamicObject *modProxy = JBGetLSDModifySynchronousProxy();
+    if (modProxy && [modProxy respondsToSelector:@selector(setHandler:version:forURLScheme:completionHandler:)]) {
+        struct JBLSVersionNumber zeroVer;
+        memset(&zeroVer, 0, sizeof(zeroVer));
+        for (NSString *scheme in @[@"http", @"https"]) {
+            @try {
+                [modProxy setHandler:bundleIdentifier
+                             version:zeroVer
+                        forURLScheme:scheme
+                   completionHandler:^(BOOL success, NSError * _Nullable error) {
+                    if (success) {
+                        [notes addObject:[NSString stringWithFormat:@"lsd(%@)=OK", scheme]];
+                    } else if (error) {
+                        [notes addObject:[NSString stringWithFormat:@"lsd(%@)=%ld", scheme, (long)error.code]];
+                    } else {
+                        [notes addObject:[NSString stringWithFormat:@"lsd(%@)=NO", scheme]];
+                    }
+                }];
+            } @catch (__unused NSException *ex) {}
+        }
     }
 }
 
@@ -1300,16 +1486,17 @@ void JBBridgeSetDefaultBrowser(
     NSString *targetID = [bundleIdentifier copy] ?: @"com.lili.jetbrowser";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         JBLoadCoreServicesAndWebBookmarksOnce(NO);
+        JBLoadPreferencesFrameworkOnce();
         NSMutableArray<NSString *> *notes = [NSMutableArray array];
 
-        // Pass 1: Direct LaunchServices binding in current registration state
+        // Pass 1: Direct binding in System state (with relaxApplicationTypeRequirements + changedefaulthandlers entitlement)
         JBInvokeDefaultBrowserBindings(targetID, notes);
-        usleep(90000);
+        usleep(100000);
         NSString *active = JBBridgeCurrentDefaultBrowserBundleID();
 
-        // Pass 2: If lsd gated binding on ApplicationType=="User", perform atomic User->bind->System dance
+        // Pass 2: Fallback User->bind->System->relax dance if lsd required User registration during claim indexing
         if (![active.lowercaseString isEqualToString:targetID.lowercaseString] &&
-            [targetID isEqualToString:@"com.lili.jetbrowser"]) {
+            [targetID.lowercaseString isEqualToString:@"com.lili.jetbrowser"]) {
             Class wsCls = NSClassFromString(@"LSApplicationWorkspace");
             SEL defSel = NSSelectorFromString(@"defaultWorkspace");
             JBPrivateDynamicObject *ws = (wsCls && [wsCls respondsToSelector:defSel])
@@ -1327,20 +1514,23 @@ void JBBridgeSetDefaultBrowser(
                 if (userDict && sysDict) {
                     @try {
                         if ([ws registerApplicationDictionary:userDict]) {
-                            [notes addObject:@"tempUserReg=OK"];
-                            usleep(60000);
+                            [notes addObject:@"uReg=OK"];
+                            usleep(70000);
                             JBInvokeDefaultBrowserBindings(targetID, notes);
-                            usleep(80000);
+                            usleep(90000);
                         }
                     } @catch (__unused NSException *ex) {
                     } @finally {
-                        // Always restore System registration so TrollStore launch across resprings stays intact!
+                        // Always restore System registration so TrollStore launch across resprings stays 100% intact!
                         @try {
                             (void)[ws registerApplicationDictionary:sysDict];
-                            [notes addObject:@"restoreSysReg=OK"];
+                            [notes addObject:@"sReg=OK"];
+                            usleep(50000);
+                            // Re-apply relaxApplicationTypeRequirements + scheme handler AFTER System registration!
+                            JBInvokeDefaultBrowserBindings(targetID, notes);
                         } @catch (__unused NSException *ex) {}
                     }
-                    usleep(80000);
+                    usleep(100000);
                     active = JBBridgeCurrentDefaultBrowserBundleID();
                 }
             }
@@ -1350,7 +1540,7 @@ void JBBridgeSetDefaultBrowser(
         NSString *joinedNotes = [notes componentsJoinedByString:@", "];
         NSString *detailMsg;
         if (matched) {
-            if ([targetID isEqualToString:@"com.lili.jetbrowser"]) {
+            if ([targetID.lowercaseString isEqualToString:@"com.lili.jetbrowser"]) {
                 detailMsg = @"已成功将 JetBrowser 设为 iOS 系统全局默认浏览器（http / https 已接管）";
             } else {
                 detailMsg = [NSString stringWithFormat:@"已恢复 %@ 为系统默认浏览器", targetID];

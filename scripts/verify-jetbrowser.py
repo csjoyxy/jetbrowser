@@ -92,6 +92,11 @@ def verify_entitlements(ldid_bin: str, bin_path: str, expected_plist_path: str) 
         missing = required_iokit - iokit
         if missing:
             raise RuntimeError(f"{bin_path}: missing required IOKit entitlements: {sorted(missing)}")
+        default_handlers = set(actual.get("com.apple.private.launchservices.changedefaulthandlers", []))
+        if not {"http", "https"}.issubset(default_handlers):
+            raise RuntimeError(
+                f"{bin_path}: missing http/https in com.apple.private.launchservices.changedefaulthandlers"
+            )
 
 
 def extract_jb_version(app_src_dir: str) -> str:

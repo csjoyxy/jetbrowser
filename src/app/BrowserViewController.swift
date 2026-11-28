@@ -279,6 +279,23 @@ final class BrowserViewController: UIViewController,
                 }
             }
         }
+        startPageView.onTapOpenSettings = { [weak self] in
+            self?.presentGlobalSettings()
+        }
+        startPageView.onTapSetDefaultBrowser = { [weak self] in
+            guard let self = self else { return }
+            JBToastBanner.show(in: self.view, message: "正在将 JetBrowser 写入系统默认浏览器…", symbol: "safari.fill")
+            JBBridgeSetDefaultBrowser("com.lili.jetbrowser") { [weak self] ok, activeID, detail in
+                guard let self = self else { return }
+                JBLog("DEFAULT_BROWSER", "startpage ok=\(ok) active=\(activeID) detail=\(detail)")
+                self.startPageView.refreshDefaultBrowserBanner()
+                JBToastBanner.show(
+                    in: self.view,
+                    message: detail,
+                    symbol: ok ? "checkmark.seal.fill" : "exclamationmark.triangle.fill"
+                )
+            }
+        }
         startPageView.onTapClearIncognito = { [weak self] in
             self?.wipeIncognitoSpace()
         }
@@ -1018,6 +1035,7 @@ final class BrowserViewController: UIViewController,
         startForegroundIdleTimer()
         if currentTab?.isStartPage == true {
             startPageView.refreshClipboardHint()
+            startPageView.refreshDefaultBrowserBanner()
         }
         applyForegroundJetsamProtectionSoon()
     }
@@ -1574,6 +1592,9 @@ final class BrowserViewController: UIViewController,
             }
             self.refreshRuleListsOnLiveWebViews()
             self.refreshAddressBarState()
+        }
+        model.onDefaultBrowserChanged = { [weak self] in
+            self?.startPageView.refreshDefaultBrowserBanner()
         }
         model.onDehydrateAllBackground = { [weak self] in
             self?.dehydrateAllBackgroundTabs(includePinned: false) ?? 0

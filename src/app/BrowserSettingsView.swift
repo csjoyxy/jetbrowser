@@ -8,14 +8,29 @@ final class BrowserSettingsBridgeModel: ObservableObject {
     @Published var systemLockdownOn: Bool = false
     @Published var bypassMarkerFound: Bool = false
     @Published var processExemptActive: Bool = true
+    @Published var currentDefaultBrowserID: String = ""
+    @Published var isSwitchingDefaultBrowser: Bool = false
     @Published var liveTabSummary: String = ""
     @Published var statusToast: String = ""
 
     var onApplyConfig: ((BrowserConfig) -> Void)?
+    var onDefaultBrowserChanged: (() -> Void)?
     var onDehydrateAllBackground: (() -> Int)?
     var onRunKernelMemoryTrim: ((@escaping (String) -> Void) -> Void)?
     var onPurgePersonaSpace: ((BrowserSpace) -> Void)?
     var onClearStandardCache: (() -> Void)?
+
+    var isJetBrowserDefault: Bool {
+        currentDefaultBrowserID.lowercased() == "com.lili.jetbrowser"
+    }
+
+    var currentDefaultBrowserDisplay: String {
+        let lower = currentDefaultBrowserID.lowercased()
+        if lower.isEmpty { return "正在读取…" }
+        if lower == "com.lili.jetbrowser" { return "JetBrowser（已生效）" }
+        if lower == "com.apple.mobilesafari" { return "系统原厂 Safari" }
+        return currentDefaultBrowserID
+    }
 
     init(
         config: BrowserConfig,
@@ -33,11 +48,26 @@ final class BrowserSettingsBridgeModel: ObservableObject {
         processExemptActive = JBBridgeSyncProcessLockdownState(mode)
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
+            let defID = JBBridgeCurrentDefaultBrowserBundleID()
             var code: Int32 = -1
             _ = JBBridgeRunJetBrowserCtl(["--probe"], &code)
             DispatchQueue.main.async {
+                self?.currentDefaultBrowserID = defID
                 self?.rootHelperOK = (code == 0)
             }
+        }
+    }
+
+    func switchDefaultBrowser(to bundleID: String) {
+        guard !isSwitchingDefaultBrowser else { return }
+        isSwitchingDefaultBrowser = true
+        JBBridgeSetDefaultBrowser(bundleID) { [weak self] ok, activeID, detail in
+            guard let self = self else { return }
+            self.isSwitchingDefaultBrowser = false
+            self.currentDefaultBrowserID = activeID
+            self.statusToast = detail
+            JBLog("DEFAULT_BROWSER", "target=\(bundleID) ok=\(ok) active=\(activeID) detail=\(detail)")
+            self.onDefaultBrowserChanged?()
         }
     }
 
@@ -70,25 +100,45 @@ struct BrowserSettingsSheetView: View {
                     }
                 }
 
-                Section(header: Text("巨魔默认浏览器与快捷入口")) {
+                Section(
+                    header: Text("巨魔默认浏览器与快捷入口"),
+                    footer: Text("说明：TrollStore 安装的应用以 System 权限运行，iOS「系统设置」默认隐藏所有 System 应用。因此无需前往系统设置，可直接在上方一键写入 LaunchServices 默认浏览器绑定。")
+                ) {
+                    HStack {
+                        Text("当前系统默认浏览器")
+                        Spacer()
+                        Text(model.currentDefaultBrowserDisplay)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(model.isJetBrowserDefault ? .green : .secondary)
+                    }
+
                     Button(action: {
-                        if let u = URL(string: UIApplication.openSettingsURLString) {
-                            UIApplication.shared.open(u, options: [:], completionHandler: nil)
-                        }
+                        model.switchDefaultBrowser(to: "com.lili.jetbrowser")
                     }) {
                         HStack {
-                            Image(systemName: "safari.fill").foregroundColor(.blue)
+                            Image(systemName: model.isJetBrowserDefault ? "checkmark.seal.fill" : "safari.fill")
+                                .foregroundColor(model.isJetBrowserDefault ? .green : .blue)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("设为 iOS 系统默认浏览器")
-                                    .font(.system(size: 15, weight: .semibold))
+                                Text(model.isSwitchingDefaultBrowser
+                                     ? "正在写入 LaunchServices 默认绑定…"
+                                     : (model.isJetBrowserDefault ? "已设为系统默认浏览器（点击重新校验）" : "一键将 JetBrowser 设为系统默认浏览器"))
+                                    .font(.system(size: 14.5, weight: .semibold))
                                     .foregroundColor(.primary)
-                                Text("前往「系统设置 → JetBrowser → 默认浏览器 App」选择 JetBrowser")
+                                Text("免进系统设置，微信 / 短信 / 备忘录点击 http/https 链接直接拉起")
                                     .font(.system(size: 11.5))
                                     .foregroundColor(.secondary)
                             }
-                            Spacer()
-                            Image(systemName: "arrow.up.forward.app").foregroundColor(.secondary)
                         }
+                    }
+                    .disabled(model.isSwitchingDefaultBrowser)
+
+                    if model.isJetBrowserDefault {
+                        Button(action: {
+                            model.switchDefaultBrowser(to: "com.apple.mobilesafari")
+                        }) {
+                            Label("恢复系统原厂 Safari 为默认浏览器", systemImage: "arrow.uturn.backward.circle")
+                        }
+                        .disabled(model.isSwitchingDefaultBrowser)
                     }
 
                     Button(action: onOpenBookmarksHub) {

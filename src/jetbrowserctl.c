@@ -656,6 +656,132 @@ static int run_memory_trim(int is_deep, int pid_argc, char *pid_argv[]) {
     return 0;
 }
 
+static int is_allowed_safari_stage_dir(const char *dir) {
+    if (!dir || dir[0] == '\0' || strlen(dir) >= 768) return 0;
+    if (strstr(dir, "..") != NULL) return 0;
+    if (has_prefix(dir, "/var/mobile/Library/JetBrowser/") ||
+        has_prefix(dir, "/private/var/mobile/Library/JetBrowser/") ||
+        has_prefix(dir, "/var/mobile/Containers/Data/Application/") ||
+        has_prefix(dir, "/private/var/mobile/Containers/Data/Application/") ||
+        has_prefix(dir, "/private/var/tmp/") ||
+        has_prefix(dir, "/var/tmp/")) {
+        return 1;
+    }
+#ifdef JB_TEST_BUILD
+    if (has_prefix(dir, "/tmp/")) return 1;
+#endif
+    return 0;
+}
+
+static int copy_single_file_readonly(const char *src_path, const char *dst_path,
+                                     uid_t owner_uid, gid_t owner_gid, uint64_t *bytes_out) {
+    int in_fd = open(src_path, O_RDONLY);
+    if (in_fd < 0) return -1;
+
+    (void)unlink(dst_path);
+    int out_fd = open(dst_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (out_fd < 0) {
+        int saved = errno;
+        close(in_fd);
+        errno = saved;
+        return -1;
+    }
+
+    char buf[32768];
+    uint64_t total = 0;
+    int copy_err = 0;
+    for (;;) {
+        ssize_t nr = read(in_fd, buf, sizeof(buf));
+        if (nr > 0) {
+            ssize_t off = 0;
+            while (off < nr) {
+                ssize_t nw = write(out_fd, buf + off, (size_t)(nr - off));
+                if (nw > 0) {
+                    off += nw;
+                } else if (nw < 0 && errno == EINTR) {
+                    continue;
+                } else {
+                    copy_err = errno ? errno : EIO;
+                    break;
+                }
+            }
+            if (copy_err != 0) break;
+            total += (uint64_t)nr;
+        } else if (nr == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            copy_err = errno ? errno : EIO;
+            break;
+        }
+    }
+
+    (void)fchmod(out_fd, 0644);
+    if (fchown(out_fd, owner_uid, owner_gid) != 0) {
+        // Ignore chown error in non-root unit test environments
+    }
+    close(out_fd);
+    close(in_fd);
+
+    if (copy_err != 0) {
+        (void)unlink(dst_path);
+        errno = copy_err;
+        return -1;
+    }
+    if (bytes_out) *bytes_out = total;
+    return 0;
+}
+
+static int run_copy_safari_db(const char *dest_dir) {
+    if (!is_allowed_safari_stage_dir(dest_dir)) {
+        printf("ERR invalid_dest_dir\n");
+        return 4;
+    }
+    struct stat dir_st;
+    memset(&dir_st, 0, sizeof(dir_st));
+    if (stat(dest_dir, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
+        printf("ERR missing_dest_dir errno=%d\n", errno);
+        return 4;
+    }
+
+    const char *candidates[4];
+    int cand_count = 0;
+#ifdef JB_TEST_BUILD
+    const char *test_override = getenv("JB_TEST_SAFARI_DB");
+    if (test_override && test_override[0] != '\0') {
+        candidates[cand_count++] = test_override;
+    }
+#endif
+    candidates[cand_count++] = "/private/var/mobile/Library/Safari/Bookmarks.db";
+    candidates[cand_count++] = "/var/mobile/Library/Safari/Bookmarks.db";
+
+    char dst_main[1024];
+    snprintf(dst_main, sizeof(dst_main), "%s/Bookmarks.db", dest_dir);
+
+    int last_err = ENOENT;
+    for (int i = 0; i < cand_count; i++) {
+        uint64_t main_bytes = 0;
+        if (copy_single_file_readonly(candidates[i], dst_main, dir_st.st_uid, dir_st.st_gid, &main_bytes) == 0 &&
+            main_bytes > 0) {
+            const char *suffixes[2] = { "-wal", "-shm" };
+            for (int s = 0; s < 2; s++) {
+                char src_aux[1024];
+                char dst_aux[1024];
+                snprintf(src_aux, sizeof(src_aux), "%s%s", candidates[i], suffixes[s]);
+                snprintf(dst_aux, sizeof(dst_aux), "%s/Bookmarks.db%s", dest_dir, suffixes[s]);
+                (void)copy_single_file_readonly(src_aux, dst_aux, dir_st.st_uid, dir_st.st_gid, NULL);
+            }
+            printf("OK src=%s bytes=%llu\n", candidates[i], (unsigned long long)main_bytes);
+            return 0;
+        }
+        if (errno != 0) last_err = errno;
+    }
+
+    printf("ERR open_safari_db errno=%d\n", last_err);
+    return 4;
+}
+
 int main(int argc, char *argv[]) {
     if (argc >= 2 && strcmp(argv[1], "--probe") == 0) {
         return (JB_GETEUID() == 0) ? 0 : 2;
@@ -664,6 +790,10 @@ int main(int argc, char *argv[]) {
     if (JB_GETEUID() != 0) {
         fprintf(stderr, "ERR not_root euid=%u\n", (unsigned)JB_GETEUID());
         return 2;
+    }
+
+    if (argc == 3 && strcmp(argv[1], "--copy-safari-db") == 0) {
+        return run_copy_safari_db(argv[2]);
     }
 
     if (argc >= 3 && strcmp(argv[1], "--query") == 0) {
@@ -769,7 +899,8 @@ int main(int argc, char *argv[]) {
     }
 
     fprintf(stderr,
-            "Usage: jetbrowserctl --probe | --query <pids...> | --trim <gentle|deep> [pids...] | "
+            "Usage: jetbrowserctl --probe | --copy-safari-db <dest_dir> | "
+            "--query <pids...> | --trim <gentle|deep> [pids...] | "
             "--apply <band> <max_mb> <pids...> | "
             "--bg-guard <band> <max_mb> <epoch_file> <epoch> <host_pid> <log_file|-> <pids...>\n");
     return 1;

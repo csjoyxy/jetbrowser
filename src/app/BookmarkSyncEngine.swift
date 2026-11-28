@@ -889,53 +889,9 @@ final class BookmarkSyncEngine {
         return addedOrUpdated
     }
 
-    // MARK: - Native Safari /var/mobile/Library/Safari/Bookmarks.db Read-Only Import
+    // MARK: - Native Safari Bookmarks Import (APFS DataVault Staging + WebBookmarks.framework Fallback)
 
     func importSystemSafariBookmarks() -> Result<Int, Error> {
-        let fm = FileManager.default
-        let dbSource = JBStoragePaths.safariBookmarksDB
-        guard fm.isReadableFile(atPath: dbSource) else {
-            return .failure(NSError(
-                domain: "JetBrowser.SafariImport",
-                code: 404,
-                userInfo: [NSLocalizedDescriptionKey: "未找到或无法读取 /var/mobile/Library/Safari/Bookmarks.db（请确认通过 TrollStore 安装）"]
-            ))
-        }
-
-        let tempDir = (NSTemporaryDirectory() as NSString).appendingPathComponent("jb_safari_\(UUID().uuidString)")
-        do {
-            try fm.createDirectory(atPath: tempDir, withIntermediateDirectories: true, attributes: nil)
-        } catch {
-            return .failure(error)
-        }
-        defer {
-            try? fm.removeItem(atPath: tempDir)
-        }
-
-        let tempDB = (tempDir as NSString).appendingPathComponent("Bookmarks.db")
-        do {
-            try fm.copyItem(atPath: dbSource, toPath: tempDB)
-            for suffix in ["-wal", "-shm"] {
-                let srcAux = dbSource + suffix
-                if fm.isReadableFile(atPath: srcAux) {
-                    try? fm.copyItem(atPath: srcAux, toPath: tempDB + suffix)
-                }
-            }
-        } catch {
-            return .failure(error)
-        }
-
-        var db: OpaquePointer?
-        let rcOpen = sqlite3_open_v2(tempDB, &db, SQLITE_OPEN_READONLY, nil)
-        guard rcOpen == SQLITE_OK, let db = db else {
-            let msg = db.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "sqlite3_open_v2 failed"
-            if let db = db { sqlite3_close(db) }
-            return .failure(NSError(domain: "JetBrowser.SafariImport", code: Int(rcOpen), userInfo: [NSLocalizedDescriptionKey: msg]))
-        }
-        defer {
-            sqlite3_close(db)
-        }
-
         struct RawSafariRow {
             let id: Int
             let parent: Int
@@ -945,28 +901,99 @@ final class BookmarkSyncEngine {
             let order: Int
         }
 
-        var stmt: OpaquePointer?
-        let sqlPrimary = "SELECT id, parent, type, title, url, order_index FROM bookmarks ORDER BY parent ASC, order_index ASC;"
-        let sqlFallback = "SELECT id, parent, type, title, url, 0 FROM bookmarks ORDER BY parent ASC, id ASC;"
-        if sqlite3_prepare_v2(db, sqlPrimary, -1, &stmt, nil) != SQLITE_OK {
-            if sqlite3_prepare_v2(db, sqlFallback, -1, &stmt, nil) != SQLITE_OK {
-                let errMsg = String(cString: sqlite3_errmsg(db))
-                return .failure(NSError(domain: "JetBrowser.SafariImport", code: 2, userInfo: [NSLocalizedDescriptionKey: errMsg]))
-            }
+        let fm = FileManager.default
+        let baseStageRoot = JBStoragePaths.effectiveDir()
+        let tempDir = (baseStageRoot as NSString).appendingPathComponent("jb_safari_\(UUID().uuidString)")
+        do {
+            try fm.createDirectory(atPath: tempDir, withIntermediateDirectories: true, attributes: nil)
+        } catch {
+            return .failure(error)
         }
         defer {
-            if let stmt = stmt { sqlite3_finalize(stmt) }
+            try? fm.removeItem(atPath: tempDir)
         }
 
         var rows: [RawSafariRow] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let rId = Int(sqlite3_column_int(stmt, 0))
-            let rParent = Int(sqlite3_column_int(stmt, 1))
-            let rType = Int(sqlite3_column_int(stmt, 2))
-            let rTitle = sqlite3_column_text(stmt, 3).map { String(cString: $0) } ?? ""
-            let rURL = sqlite3_column_text(stmt, 4).map { String(cString: $0) } ?? ""
-            let rOrd = Int(sqlite3_column_int(stmt, 5))
-            rows.append(RawSafariRow(id: rId, parent: rParent, type: rType, title: rTitle, url: rURL, order: rOrd))
+        var diagParts: [String] = []
+
+        // Tier 1 & 2: Direct DataVault POSIX copy or jetbrowserctl --copy-safari-db -> SQLite3 read-only parse
+        let stageInfo = JBBridgeStageSafariBookmarksDB(tempDir)
+        let stagedOK = (stageInfo["ok"] as? Bool) ?? false
+        let stagedPath = (stageInfo["dbPath"] as? String) ?? ""
+        let stageDetail = (stageInfo["detail"] as? String) ?? ""
+        diagParts.append("stage(\(stageDetail))")
+
+        if stagedOK, !stagedPath.isEmpty {
+            var db: OpaquePointer?
+            var rcOpen = sqlite3_open_v2(stagedPath, &db, SQLITE_OPEN_READONLY, nil)
+            if rcOpen != SQLITE_OK {
+                if let old = db { sqlite3_close(old) }
+                db = nil
+                let uri = "file:\(stagedPath)?immutable=1"
+                rcOpen = sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil)
+            }
+            if rcOpen == SQLITE_OK, let openDB = db {
+                defer { sqlite3_close(openDB) }
+                var stmt: OpaquePointer?
+                let sqlPrimary = "SELECT id, parent, type, title, url, order_index FROM bookmarks ORDER BY parent ASC, order_index ASC;"
+                let sqlFallback = "SELECT id, parent, type, title, url, 0 FROM bookmarks ORDER BY parent ASC, id ASC;"
+                if sqlite3_prepare_v2(openDB, sqlPrimary, -1, &stmt, nil) == SQLITE_OK ||
+                   sqlite3_prepare_v2(openDB, sqlFallback, -1, &stmt, nil) == SQLITE_OK {
+                    defer {
+                        if let stmt = stmt { sqlite3_finalize(stmt) }
+                    }
+                    while sqlite3_step(stmt) == SQLITE_ROW {
+                        let rId = Int(sqlite3_column_int(stmt, 0))
+                        let rParent = Int(sqlite3_column_int(stmt, 1))
+                        let rType = Int(sqlite3_column_int(stmt, 2))
+                        let rTitle = sqlite3_column_text(stmt, 3).map { String(cString: $0) } ?? ""
+                        let rURL = sqlite3_column_text(stmt, 4).map { String(cString: $0) } ?? ""
+                        let rOrd = Int(sqlite3_column_int(stmt, 5))
+                        rows.append(RawSafariRow(id: rId, parent: rParent, type: rType, title: rTitle, url: rURL, order: rOrd))
+                    }
+                    diagParts.append("sqlite_rows=\(rows.count)")
+                } else {
+                    let errMsg = String(cString: sqlite3_errmsg(openDB))
+                    diagParts.append("sqlite_prep_err=\(errMsg)")
+                }
+            } else {
+                let msg = db.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "rc=\(rcOpen)"
+                if let db = db { sqlite3_close(db) }
+                diagParts.append("sqlite_open_err=\(msg)")
+            }
+        }
+
+        // Tier 3: Automatic fallback to Apple WebBookmarks.framework if SQLite yielded no leaf bookmarks
+        let hasLeafInSQLite = rows.contains { $0.type == 0 && !JBURLHelper.sanitizePersistedURL($0.url).isEmpty }
+        if !hasLeafInSQLite {
+            let fwInfo = JBBridgeReadSafariBookmarksViaFramework()
+            let fwDetail = (fwInfo["detail"] as? String) ?? ""
+            diagParts.append("fw(\(fwDetail))")
+            if let rawList = fwInfo["rows"] as? [[String: Any]], !rawList.isEmpty {
+                var fwRows: [RawSafariRow] = []
+                for item in rawList {
+                    let rId = (item["id"] as? NSNumber)?.intValue ?? 0
+                    let rParent = (item["parent"] as? NSNumber)?.intValue ?? 0
+                    let rType = (item["type"] as? NSNumber)?.intValue ?? 0
+                    let rTitle = (item["title"] as? String) ?? ""
+                    let rURL = (item["url"] as? String) ?? ""
+                    let rOrd = (item["order"] as? NSNumber)?.intValue ?? 0
+                    fwRows.append(RawSafariRow(id: rId, parent: rParent, type: rType, title: rTitle, url: rURL, order: rOrd))
+                }
+                if !fwRows.isEmpty {
+                    rows = fwRows
+                }
+            }
+        }
+
+        if rows.isEmpty {
+            let joined = diagParts.joined(separator: " | ")
+            JBLog("BOOKMARK", "Safari import failed: \(joined)")
+            return .failure(NSError(
+                domain: "JetBrowser.SafariImport",
+                code: 404,
+                userInfo: [NSLocalizedDescriptionKey: "未能读取本机 Safari 书签库（\(joined)）"]
+            ))
         }
 
         let now = Date().timeIntervalSince1970
@@ -978,25 +1005,28 @@ final class BookmarkSyncEngine {
         for row in rows where row.type == 1 && row.id != 0 {
             let cleanTitle = row.title.trimmingCharacters(in: .whitespacesAndNewlines)
             let lower = cleanTitle.lowercased()
-            if cleanTitle.isEmpty || lower == "history" || lower == "com.apple.readinglist" {
-                if lower == "com.apple.readinglist" {
+            if cleanTitle.isEmpty || lower == "history" || lower == "com.apple.readinglist" || cleanTitle == "阅读列表" {
+                if lower == "com.apple.readinglist" || cleanTitle == "阅读列表" {
                     let rlId = "safari-rl"
                     safariFolderMap[row.id] = rlId
-                    importedNodes.append(BookmarkNode(
-                        id: rlId,
-                        parentId: nil,
-                        kind: .folder,
-                        title: "Safari 阅读列表",
-                        sortIndex: row.order,
-                        createdAt: now,
-                        updatedAt: now
-                    ))
+                    if !importedNodes.contains(where: { $0.id == rlId }) {
+                        importedNodes.append(BookmarkNode(
+                            id: rlId,
+                            parentId: nil,
+                            kind: .folder,
+                            title: "Safari 阅读列表",
+                            sortIndex: row.order,
+                            createdAt: now,
+                            updatedAt: now
+                        ))
+                    }
                 } else {
                     safariFolderMap[row.id] = nil
                 }
                 continue
             }
-            if lower == "bookmarksbar" || lower == "favorites" || cleanTitle == "个人收藏" || cleanTitle == "书签栏" {
+            if lower == "bookmarksbar" || lower == "bookmarksmenu" || lower == "favorites" ||
+               cleanTitle == "个人收藏" || cleanTitle == "书签栏" {
                 favoritesFolderIds.insert(row.id)
                 safariFolderMap[row.id] = nil
                 continue
@@ -1014,8 +1044,8 @@ final class BookmarkSyncEngine {
             ))
         }
 
-        // Resolve nested folder parentIds
-        let rowById = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+        // Resolve nested folder parentIds safely
+        let rowById = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for idx in importedNodes.indices where importedNodes[idx].kind == .folder {
             if importedNodes[idx].id.hasPrefix("safari-f-"),
                let rawId = Int(importedNodes[idx].id.dropFirst("safari-f-".count)),
@@ -1053,7 +1083,7 @@ final class BookmarkSyncEngine {
 
         _ = mergeRemoteData(nodes: importedNodes, remoteTombstones: [])
         scheduleDebouncedSync()
-        JBLog("BOOKMARK", "Imported \(bookmarkCount) bookmarks from system Safari Bookmarks.db")
+        JBLog("BOOKMARK", "Imported \(bookmarkCount) Safari bookmarks [\(diagParts.joined(separator: " | "))]")
         return .success(bookmarkCount)
     }
 

@@ -85,6 +85,8 @@ def verify_entitlements(ldid_bin: str, bin_path: str, expected_plist_path: str) 
     if expected.get("application-identifier") == "com.lili.jetbrowser":
         if actual.get("com.apple.developer.web-browser") is not True:
             raise RuntimeError(f"{bin_path}: missing com.apple.developer.web-browser entitlement")
+        if actual.get("com.apple.private.security.storage.Safari") is not True:
+            raise RuntimeError(f"{bin_path}: missing com.apple.private.security.storage.Safari DataVault entitlement")
         iokit = set(actual.get("com.apple.security.iokit-user-client-class", []))
         required_iokit = {"AGXDeviceUserClient", "IOSurfaceRootUserClient"}
         missing = required_iokit - iokit
@@ -152,8 +154,9 @@ def main() -> int:
         app_bin = os.path.join(app_dir, "JetBrowser")
         ctl_bin = os.path.join(app_dir, "jetbrowserctl")
         info_plist = os.path.join(app_dir, "Info.plist")
+        settings_root = os.path.join(app_dir, "Settings.bundle", "Root.plist")
 
-        for req in (app_bin, ctl_bin, info_plist):
+        for req in (app_bin, ctl_bin, info_plist, settings_root):
             if not os.path.isfile(req):
                 raise RuntimeError(f"Missing required file in tipa: {req}")
 

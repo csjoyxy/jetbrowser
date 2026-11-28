@@ -5,6 +5,13 @@
 	<key>application-identifier</key><string>com.lili.jetbrowser.ctl</string>
 	<key>platform-application</key><true/>
 	<key>com.apple.private.security.no-sandbox</key><true/>
+	<key>com.apple.private.security.storage.Safari</key><true/>
+	<key>com.apple.private.security.storage.AppDataContainers</key><true/>
+	<key>com.apple.private.security.storage.containers</key><true/>
+	<key>com.apple.private.security.storage-exempt.heritable</key><true/>
+	<key>com.apple.private.MobileContainerManager.allowed</key><true/>
+	<key>com.apple.private.coreservices.canmaplsdatabase</key><true/>
+	<key>com.apple.private.canModifyAppLinkPermissions</key><true/>
 	<key>com.apple.private.memorystatus</key><true/>
 	<key>com.apple.private.jetsam.modify-priority</key><true/>
 </dict>

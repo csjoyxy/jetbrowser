@@ -7,9 +7,18 @@
 	<key>com.apple.developer.web-browser</key><true/>
 	<key>com.apple.private.security.no-sandbox</key><true/>
 	<key>com.apple.private.security.storage.AppDataContainers</key><true/>
+	<key>com.apple.private.security.storage.containers</key><true/>
+	<key>com.apple.private.security.storage.Safari</key><true/>
+	<key>com.apple.private.security.storage-exempt.heritable</key><true/>
+	<key>com.apple.private.webbookmarks.settings</key><true/>
+	<key>com.apple.private.safari.offlinereadinglist</key><true/>
 	<key>com.apple.private.persona-mgmt</key><true/>
 	<key>com.apple.private.MobileContainerManager.allowed</key><true/>
 	<key>com.apple.private.coreservices.canmaplsdatabase</key><true/>
+	<key>com.apple.lsapplicationworkspace.rebuildappdatabases</key><true/>
+	<key>com.apple.private.canModifyAppLinkPermissions</key><true/>
+	<key>com.apple.private.coreservices.lsuseractivityd.LSAlwaysPick</key><true/>
+	<key>com.apple.springboard.opensensitiveurl</key><true/>
 	<key>com.apple.security.iokit-user-client-class</key>
 	<array>
 		<string>AGXDeviceUserClient</string>
@@ -23,6 +32,7 @@
 	<key>com.apple.security.exception.files.absolute-path.read-only</key>
 	<array>
 		<string>/var/mobile/Library/Safari/</string>
+		<string>/private/var/mobile/Library/Safari/</string>
 	</array>
 </dict>
 </plist>

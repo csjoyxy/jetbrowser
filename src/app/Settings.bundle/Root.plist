@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>StringsTable</key>
+	<string>Root</string>
+	<key>PreferenceSpecifiers</key>
+	<array>
+		<dict>
+			<key>Type</key>
+			<string>PSGroupSpecifier</string>
+			<key>Title</key>
+			<string>JetBrowser 应用内设置说明</string>
+			<key>FooterText</key>
+			<string>JetBrowser 为 TrollStore 超轻量浏览器。全部功能开关（一键设为默认浏览器、Safari 书签导入、GitHub 云同步、ES2026 软内核、油猴脚本与 4GB 内存护航）请直接在 JetBrowser 应用内点击右上角「设置」或底部「•••」配置。</string>
+		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSTitleValueSpecifier</string>
+			<key>Title</key>
+			<string>Bundle ID</string>
+			<key>Key</key>
+			<string>jb_bundle_id_display</string>
+			<key>DefaultValue</key>
+			<string>com.lili.jetbrowser</string>
+		</dict>
+	</array>
+</dict>
+</plist>

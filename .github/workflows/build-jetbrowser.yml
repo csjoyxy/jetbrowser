@@ -78,6 +78,7 @@ jobs:
           mkdir -p Payload/JetBrowser.app
           cp app/Info.plist Payload/JetBrowser.app/
           cp app/Icon-*.png Payload/JetBrowser.app/
+          cp -R app/Settings.bundle Payload/JetBrowser.app/
           cp JetBrowser jetbrowserctl Payload/JetBrowser.app/
           chmod 755 Payload/JetBrowser.app/JetBrowser Payload/JetBrowser.app/jetbrowserctl
           zip -qr JetBrowser.tipa Payload

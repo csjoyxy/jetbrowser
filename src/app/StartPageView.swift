@@ -7,18 +7,22 @@ final class StartPageView: UIView {
     var onTapManageBookmarks: (() -> Void)?
     var onTapImportSafari: (() -> Void)?
     var onTapSyncGitHub: (() -> Void)?
+    var onTapOpenSettings: (() -> Void)?
+    var onTapSetDefaultBrowser: (() -> Void)?
     var onTapClearIncognito: (() -> Void)?
     var onLongPressBookmark: ((BookmarkNode, UIView) -> Void)?
 
     private let scrollView = UIScrollView()
     private let contentStack = UIStackView()
 
-    // Header Hero
+    // Header Hero & Top Bar
     private let spaceChip = UIButton(type: .system)
+    private let settingsButton = UIButton(type: .system)
     private let brandTitleLabel = UILabel()
     private let brandSubLabel = UILabel()
     private let searchTriggerButton = UIButton(type: .system)
     private let pasteGoButton = UIButton(type: .system)
+    private let defaultBrowserCard = UIView()
     private let incognitoNoticeCard = UIView()
 
     // Favorites Grid
@@ -36,6 +40,7 @@ final class StartPageView: UIView {
         backgroundColor = .systemGroupedBackground
         buildHierarchy()
         reloadBookmarks()
+        refreshDefaultBrowserBanner()
 
         NotificationCenter.default.addObserver(
             self,
@@ -63,6 +68,7 @@ final class StartPageView: UIView {
 
     private func buildHierarchy() {
         scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.contentInsetAdjustmentBehavior = .never
         scrollView.alwaysBounceVertical = true
         scrollView.showsVerticalScrollIndicator = false
         scrollView.keyboardDismissMode = .onDrag
@@ -70,7 +76,7 @@ final class StartPageView: UIView {
 
         contentStack.translatesAutoresizingMaskIntoConstraints = false
         contentStack.axis = .vertical
-        contentStack.spacing = 18
+        contentStack.spacing = 16
         scrollView.addSubview(contentStack)
 
         NSLayoutConstraint.activate([
@@ -79,17 +85,16 @@ final class StartPageView: UIView {
             scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
 
-            contentStack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 20),
+            contentStack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 12),
             contentStack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -110),
             contentStack.centerXAnchor.constraint(equalTo: scrollView.frameLayoutGuide.centerXAnchor),
             contentStack.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor, constant: -32)
         ])
 
-        // 1. Hero Header
-        let heroWrap = UIStackView()
-        heroWrap.axis = .vertical
-        heroWrap.alignment = .center
-        heroWrap.spacing = 8
+        // 0. Top Action Row: Space Chip (left) + Prominent In-App Settings Button (right)
+        let topBarRow = UIStackView()
+        topBarRow.axis = .horizontal
+        topBarRow.alignment = .center
 
         var chipCfg = UIButton.Configuration.tinted()
         chipCfg.cornerStyle = .capsule
@@ -97,7 +102,26 @@ final class StartPageView: UIView {
         chipCfg.imagePadding = 5
         spaceChip.configuration = chipCfg
         spaceChip.isUserInteractionEnabled = false
-        heroWrap.addArrangedSubview(spaceChip)
+
+        var setCfg = UIButton.Configuration.tinted()
+        setCfg.title = "设置"
+        setCfg.image = UIImage(systemName: "gearshape.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold))
+        setCfg.imagePadding = 5
+        setCfg.cornerStyle = .capsule
+        setCfg.buttonSize = .small
+        settingsButton.configuration = setCfg
+        settingsButton.addTarget(self, action: #selector(openSettingsTapped), for: .touchUpInside)
+
+        topBarRow.addArrangedSubview(spaceChip)
+        topBarRow.addArrangedSubview(UIView())
+        topBarRow.addArrangedSubview(settingsButton)
+        contentStack.addArrangedSubview(topBarRow)
+
+        // 1. Hero Header
+        let heroWrap = UIStackView()
+        heroWrap.axis = .vertical
+        heroWrap.alignment = .center
+        heroWrap.spacing = 6
 
         brandTitleLabel.text = "JetBrowser"
         brandTitleLabel.font = .systemFont(ofSize: 27, weight: .heavy)
@@ -138,6 +162,51 @@ final class StartPageView: UIView {
         pasteGoButton.addTarget(self, action: #selector(pasteGoTapped), for: .touchUpInside)
         pasteGoButton.isHidden = true
         contentStack.addArrangedSubview(pasteGoButton)
+
+        // 2b. One-Tap TrollStore Default Browser Card (auto-hidden once JetBrowser is active default browser)
+        defaultBrowserCard.backgroundColor = JBGlassPalette.pillBackground(for: .cobalt)
+        defaultBrowserCard.layer.cornerRadius = 16
+        defaultBrowserCard.layer.cornerCurve = .continuous
+        defaultBrowserCard.isHidden = true
+
+        let defIcon = UIImageView(image: UIImage(
+            systemName: "safari.fill",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
+        ))
+        defIcon.tintColor = .systemBlue
+        defIcon.contentMode = .scaleAspectFit
+        defIcon.setContentHuggingPriority(.required, for: .horizontal)
+        defIcon.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let defLbl = UILabel()
+        defLbl.text = "免进系统设置：一键设为 iOS 默认浏览器"
+        defLbl.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        defLbl.textColor = JBGlassPalette.foreground(for: .cobalt)
+        defLbl.numberOfLines = 2
+
+        var defBtnCfg = UIButton.Configuration.filled()
+        defBtnCfg.title = "设为默认"
+        defBtnCfg.cornerStyle = .capsule
+        defBtnCfg.buttonSize = .mini
+        let defBtn = UIButton(type: .system)
+        defBtn.configuration = defBtnCfg
+        defBtn.setContentHuggingPriority(.required, for: .horizontal)
+        defBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        defBtn.addTarget(self, action: #selector(setDefaultBrowserTapped), for: .touchUpInside)
+
+        let defRow = UIStackView(arrangedSubviews: [defIcon, defLbl, defBtn])
+        defRow.axis = .horizontal
+        defRow.alignment = .center
+        defRow.spacing = 10
+        defRow.translatesAutoresizingMaskIntoConstraints = false
+        defaultBrowserCard.addSubview(defRow)
+        NSLayoutConstraint.activate([
+            defRow.topAnchor.constraint(equalTo: defaultBrowserCard.topAnchor, constant: 11),
+            defRow.bottomAnchor.constraint(equalTo: defaultBrowserCard.bottomAnchor, constant: -11),
+            defRow.leadingAnchor.constraint(equalTo: defaultBrowserCard.leadingAnchor, constant: 13),
+            defRow.trailingAnchor.constraint(equalTo: defaultBrowserCard.trailingAnchor, constant: -13)
+        ])
+        contentStack.addArrangedSubview(defaultBrowserCard)
 
         // 3. Incognito Banner (shown only in .incognito)
         incognitoNoticeCard.backgroundColor = JBGlassPalette.pillBackground(for: .purple)
@@ -201,6 +270,9 @@ final class StartPageView: UIView {
             withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
         ))
         syncIcon.tintColor = .systemBlue
+        syncIcon.contentMode = .scaleAspectFit
+        syncIcon.setContentHuggingPriority(.required, for: .horizontal)
+        syncIcon.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         syncStatusLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
         syncStatusLabel.textColor = .secondaryLabel
@@ -292,12 +364,23 @@ final class StartPageView: UIView {
         spaceChip.configuration = cfg
         incognitoNoticeCard.isHidden = !space.isIncognito
         refreshClipboardHint()
+        refreshDefaultBrowserBanner()
     }
 
     func refreshClipboardHint() {
         // hasURLs or hasStrings metadata check does NOT read pasteboard text or trigger iOS 16 toast!
         let hasCandidate = UIPasteboard.general.hasURLs || UIPasteboard.general.hasStrings
         pasteGoButton.isHidden = !hasCandidate
+    }
+
+    func refreshDefaultBrowserBanner() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let activeID = JBBridgeCurrentDefaultBrowserBundleID().lowercased()
+            let shouldShow = !activeID.isEmpty && (activeID != "com.lili.jetbrowser")
+            DispatchQueue.main.async {
+                self?.defaultBrowserCard.isHidden = !shouldShow
+            }
+        }
     }
 
     @objc private func handleDataChanged() {
@@ -430,6 +513,7 @@ final class StartPageView: UIView {
         tLbl.text = node.title
         tLbl.font = .systemFont(ofSize: 13.5, weight: .semibold)
         tLbl.textColor = .label
+        tLbl.lineBreakMode = .byTruncatingTail
         tLbl.isUserInteractionEnabled = false
 
         let uLbl = UILabel()
@@ -437,6 +521,7 @@ final class StartPageView: UIView {
         uLbl.text = JBURLHelper.displayDomain(node.urlString)
         uLbl.font = .systemFont(ofSize: 11.5)
         uLbl.textColor = .secondaryLabel
+        uLbl.lineBreakMode = .byTruncatingTail
         uLbl.isUserInteractionEnabled = false
 
         let vStack = UIStackView(arrangedSubviews: [tLbl, uLbl])
@@ -451,6 +536,9 @@ final class StartPageView: UIView {
             withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
         ))
         chev.tintColor = .tertiaryLabel
+        chev.contentMode = .scaleAspectFit
+        chev.setContentHuggingPriority(.required, for: .horizontal)
+        chev.setContentCompressionResistancePriority(.required, for: .horizontal)
         chev.translatesAutoresizingMaskIntoConstraints = false
         btn.addSubview(chev)
 
@@ -465,6 +553,8 @@ final class StartPageView: UIView {
             vStack.trailingAnchor.constraint(equalTo: chev.leadingAnchor, constant: -8),
             vStack.centerYAnchor.constraint(equalTo: btn.centerYAnchor),
 
+            chev.widthAnchor.constraint(equalToConstant: 10),
+            chev.heightAnchor.constraint(equalToConstant: 14),
             chev.trailingAnchor.constraint(equalTo: btn.trailingAnchor, constant: -14),
             chev.centerYAnchor.constraint(equalTo: btn.centerYAnchor)
         ])
@@ -489,5 +579,7 @@ final class StartPageView: UIView {
     @objc private func manageBookmarksTapped() { onTapManageBookmarks?() }
     @objc private func importSafariTapped() { onTapImportSafari?() }
     @objc private func syncGitHubTapped() { onTapSyncGitHub?() }
+    @objc private func openSettingsTapped() { onTapOpenSettings?() }
+    @objc private func setDefaultBrowserTapped() { onTapSetDefaultBrowser?() }
     @objc private func clearIncognitoTapped() { onTapClearIncognito?() }
 }

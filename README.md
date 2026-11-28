@@ -1,17 +1,17 @@
-# JetBrowser (`v0.1.0`)
+# JetBrowser (`v0.1.1`)
 
-专为 **iOS 15.0 / 16.4+ 巨魔（TrollStore）设备（主力验证机型：iPhone 11 / iOS 16.4.1 / 4GB RAM）** 打造的**超轻量（~1 MB）、零发热省电、可设为 iOS 系统全局默认浏览器**的现代主力浏览器。
+专为 **iOS 15.0 / 16.4+ 巨魔（TrollStore）设备（主力验证机型：iPhone 11 / iOS 16.4.1 / 4GB RAM）** 打造的**超轻量（~1 MB）、零发热省电、可应用内一键设为 iOS 系统全局默认浏览器**的现代主力浏览器。
 
 - **Bundle ID**：`com.lili.jetbrowser`
 - **最低系统要求**：iOS 15.0+（`-target arm64-apple-ios15.0` / `-miphoneos-version-min=15.0`）
-- **安装包形态**：`JetBrowser.tipa`（内置 `JetBrowser` 主程序与短时按需 root 提档助手 `jetbrowserctl`）
+- **安装包形态**：`JetBrowser.tipa`（内置 `JetBrowser` 主程序、`Settings.bundle` 与短时按需 root 助手 `jetbrowserctl`）
 
 ---
 
 ## 核心特性（六大模块）
 
-### 1. 巨魔特权底座与「系统默认浏览器」注册
-- 声明 `com.apple.developer.web-browser` 与完整 `http` / `https` / `jetbrowser` URL Schemes + `NSUserActivityTypeBrowsingWeb`；安装后前往 **「iOS 设置 → JetBrowser → 默认浏览器 App」** 即可设为系统全局默认浏览器，微信 / 短信 / 备忘录点击链接直接拉起 `JetBrowser` 打开。
+### 1. 巨魔特权底座与「免进系统设置 · 应用内一键默认浏览器」
+- 针对 TrollStore `System` 权限应用被 iOS「系统设置」隐藏的机制，内置 **CoreServices / LaunchServices 直连默认浏览器引擎（`JBBridgeSetDefaultBrowser`）**：直接在起始页横幅或右上角 **「设置」** 面板点击 **「一键将 JetBrowser 设为系统默认浏览器」** 即可接管全局 `http` / `https` 链接（同时支持一键恢复系统原厂 Safari）。
 - **全局锁定模式（Lockdown Mode）实时豁免联动**：在首个 `WKWebView` 初始化前自动执行进程级豁免（满血启用 JIT、WebAssembly、WebGL 与图标字体），实时检测 `<DataContainer>/System/Preferences/com.apple.WebKit.cpmconfig_ignore`（联动 `LockdownBypass`）并监听 `WKCaptivePortalModeContainerConfigurationChanged` Darwin 通知，同时支持单站点独立开启强制锁定沙盒。
 - **外部浏览器一键兜底接力**：页面菜单内置 **Reynard（Gecko 内核）**、**系统原厂 Safari（通过 `LSApplicationWorkspace` 直拉，不回环默认浏览器）**、Firefox、Chrome、Alook、Edge 一键跳转。
 
@@ -31,7 +31,7 @@
 - **多端防冲突增量合并**：多级文件夹树 + 软删除墓碑表（`Tombstone`）+ `updatedAt` 时间戳合并，绝不互相覆盖或复活已删书签。
 - **GitHub Gist 模式（默认最简）**：填入具备 `gist` 权限的 Token，留空 Gist ID 时首次同步自动创建私有 Secret Gist，同步写入 `jetbrowser-bookmarks.json` 与标准 `bookmarks.html`。
 - **GitHub 仓库文件模式（深度对接电脑端 Floccus）**：支持 `owner/repo` + `branch` + `.xbel`（Floccus 默认 XML 树）/ `.html` / `.json` 双向同步电脑 Chrome / Edge / Firefox。
-- **一键迁入系统 Safari 书签**：利用巨魔无沙盒只读拷贝解析 `/var/mobile/Library/Safari/Bookmarks.db`（含 WAL 日志），一键导入本机 Safari / iCloud 存量书签。
+- **一键迁入系统 Safari 书签（APFS DataVault 解锁）**：配备 `com.apple.private.security.storage.Safari` DataVault 权限，支持 POSIX 只读拷贝 + `jetbrowserctl --copy-safari-db` root 兜底 + `WebBookmarks.framework` 三重通道无缝导入本机 Safari / iCloud 存量书签。
 
 ### 4. 单手底部灵动胶囊地址栏 + 零内存起始页 + 多空间分身
 - **底部悬浮胶囊地址栏**：左右横滑胶囊秒切相邻标签（最右端左滑快速新建标签），下滑网页自动收缩为迷你胶囊，输入时自动贴合软键盘顶部；支持一键切回顶部经典地址栏。

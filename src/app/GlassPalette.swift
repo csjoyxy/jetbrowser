@@ -184,6 +184,9 @@ enum JBToastBanner {
             withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
         ))
         icon.tintColor = .systemBlue
+        icon.contentMode = .scaleAspectFit
+        icon.setContentHuggingPriority(.required, for: .horizontal)
+        icon.setContentCompressionResistancePriority(.required, for: .horizontal)
         icon.translatesAutoresizingMaskIntoConstraints = false
 
         let lbl = UILabel()

@@ -5,7 +5,7 @@
 #import <WebKit/WebKit.h>
 #import <Security/Security.h>
 
-#define JB_VERSION "0.1.0"
+#define JB_VERSION "0.1.1"
 #ifndef JB_COMMIT
 #define JB_COMMIT "dev"
 #endif
@@ -55,5 +55,16 @@ FOUNDATION_EXPORT void JBBridgeApplyWebpageLockdownPreference(WKWebpagePreferenc
 FOUNDATION_EXPORT NSDictionary<NSString *, NSString *> *JBBridgeExtractLeafCertInfo(SecTrustRef trust);
 FOUNDATION_EXPORT NSURLCredential *JBBridgeCredentialForAcceptedTrust(SecTrustRef trust);
 FOUNDATION_EXPORT BOOL JBBridgeOpenURLInSafariApp(NSURL * _Nullable url);
+
+// Safari Bookmarks APFS DataVault Staging & WebBookmarks.framework Fallback
+FOUNDATION_EXPORT NSDictionary<NSString *, id> *JBBridgeStageSafariBookmarksDB(NSString *destDir);
+FOUNDATION_EXPORT NSDictionary<NSString *, id> *JBBridgeReadSafariBookmarksViaFramework(void);
+
+// Direct In-App Default Browser Query & One-Tap Switcher (CoreServices / LaunchServices)
+FOUNDATION_EXPORT NSString *JBBridgeCurrentDefaultBrowserBundleID(void);
+FOUNDATION_EXPORT void JBBridgeSetDefaultBrowser(
+    NSString *bundleIdentifier,
+    void (^completion)(BOOL success, NSString *activeBundleID, NSString *detail)
+);
 
 NS_ASSUME_NONNULL_END

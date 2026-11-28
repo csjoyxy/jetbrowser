@@ -11,6 +11,8 @@
 #include <signal.h>
 #include <time.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
+#include <arpa/inet.h>
 #include <unistd.h>
 #include <errno.h>
 #include <malloc/malloc.h>
@@ -20,6 +22,30 @@ extern int posix_spawnattr_set_persona_np(const posix_spawnattr_t *, uid_t, uint
 extern int posix_spawnattr_set_persona_uid_np(const posix_spawnattr_t *, uid_t);
 extern int posix_spawnattr_set_persona_gid_np(const posix_spawnattr_t *, uid_t);
 extern char **environ;
+
+// Pointer-only interface for ARC-safe dynamic SPI dispatch (never instantiated directly)
+@interface JBPrivateDynamicObject : NSObject
+- (nullable instancetype)initWithURL:(NSURL *)url error:(NSError * _Nullable * _Nullable)error;
+- (nullable id)bundleRecord;
+- (nullable NSString *)bundleIdentifier;
+- (nullable instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier
+                                 allowPlaceholder:(BOOL)allowPlaceholder
+                                            error:(NSError * _Nullable * _Nullable)error;
+- (void)setDefaultWebBrowserToApplicationRecord:(id)record
+                              completionHandler:(void (^ _Nullable)(BOOL success, NSError * _Nullable error))completion;
+- (void)setDefaultURLHandlerForScheme:(NSString *)scheme
+                                   to:(id)record
+                           completion:(void (^ _Nullable)(BOOL success, NSError * _Nullable error))completion;
+- (BOOL)registerApplicationDictionary:(NSDictionary *)dict;
+- (nullable instancetype)initWithConfiguration:(id)configuration checkIntegrity:(BOOL)checkIntegrity;
+- (nullable id)listWithID:(int)folderID;
+- (nullable NSArray *)bookmarkArray;
+- (int)identifier;
+- (int)parentID;
+- (BOOL)isFolder;
+- (nullable NSString *)title;
+- (nullable NSString *)address;
+@end
 
 NSString *JBBridgeVersion(void) {
     return @JB_VERSION;
@@ -802,3 +828,544 @@ BOOL JBBridgeOpenURLInSafariApp(NSURL *url) {
     }
     return NO;
 }
+
+// MARK: - Safari Bookmarks APFS DataVault Staging & WebBookmarks.framework Fallback
+
+static void JBLoadCoreServicesAndWebBookmarksOnce(BOOL needWebBookmarks) {
+    static dispatch_once_t csOnce;
+    dispatch_once(&csOnce, ^{
+        (void)dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_NOW);
+        (void)dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices", RTLD_NOW);
+    });
+    if (needWebBookmarks) {
+        static dispatch_once_t wbOnce;
+        dispatch_once(&wbOnce, ^{
+            (void)dlopen("/System/Library/PrivateFrameworks/WebBookmarks.framework/WebBookmarks", RTLD_LAZY);
+        });
+    }
+}
+
+static BOOL JBCopySingleFilePOSIX(const char *srcPath, const char *dstPath, uint64_t *bytesOut, int *errnoOut) {
+    if (!srcPath || !dstPath) return NO;
+    int inFD = open(srcPath, O_RDONLY);
+    if (inFD < 0) {
+        if (errnoOut) *errnoOut = errno;
+        return NO;
+    }
+    (void)unlink(dstPath);
+    int outFD = open(dstPath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (outFD < 0) {
+        if (errnoOut) *errnoOut = errno;
+        close(inFD);
+        return NO;
+    }
+
+    char buf[32768];
+    uint64_t total = 0;
+    BOOL failed = NO;
+    int copyErrno = 0;
+    for (;;) {
+        ssize_t nr = read(inFD, buf, sizeof(buf));
+        if (nr > 0) {
+            ssize_t off = 0;
+            while (off < nr) {
+                ssize_t nw = write(outFD, buf + off, (size_t)(nr - off));
+                if (nw > 0) {
+                    off += nw;
+                } else if (nw < 0 && errno == EINTR) {
+                    continue;
+                } else {
+                    failed = YES;
+                    copyErrno = errno;
+                    break;
+                }
+            }
+            if (failed) break;
+            total += (uint64_t)nr;
+        } else if (nr == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            failed = YES;
+            copyErrno = errno;
+            break;
+        }
+    }
+    (void)fchmod(outFD, 0644);
+    close(outFD);
+    close(inFD);
+
+    if (failed) {
+        (void)unlink(dstPath);
+        if (errnoOut) *errnoOut = copyErrno;
+        return NO;
+    }
+    if (bytesOut) *bytesOut = total;
+    return total > 0;
+}
+
+NSDictionary<NSString *, id> *JBBridgeStageSafariBookmarksDB(NSString *destDir) {
+    if (destDir.length == 0) {
+        return @{@"ok": @NO, @"dbPath": @"", @"detail": @"empty_dest_dir"};
+    }
+    JBLoadCoreServicesAndWebBookmarksOnce(YES);
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:destDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    NSMutableOrderedSet<NSString *> *candidates = [NSMutableOrderedSet orderedSet];
+
+    // 1. Dynamic WebBookmarkCollection +safariDirectoryPath
+    Class wbColCls = NSClassFromString(@"WebBookmarkCollection");
+    SEL safariDirSel = NSSelectorFromString(@"safariDirectoryPath");
+    if (wbColCls && [wbColCls respondsToSelector:safariDirSel]) {
+        @try {
+            NSString *dir = ((NSString *(*)(id, SEL))objc_msgSend)(wbColCls, safariDirSel);
+            if ([dir isKindOfClass:[NSString class]] && dir.length > 0) {
+                [candidates addObject:[dir stringByAppendingPathComponent:@"Bookmarks.db"]];
+            }
+        } @catch (__unused NSException *ex) {}
+    }
+
+    // 2. Canonical APFS DataVault paths on iOS 15 / 16+
+    [candidates addObject:@"/private/var/mobile/Library/Safari/Bookmarks.db"];
+    [candidates addObject:@"/var/mobile/Library/Safari/Bookmarks.db"];
+
+    // 3. MobileSafari Data Container fallback
+    Class proxyCls = NSClassFromString(@"LSApplicationProxy");
+    SEL proxySel = NSSelectorFromString(@"applicationProxyForIdentifier:");
+    SEL urlSel = NSSelectorFromString(@"dataContainerURL");
+    if (proxyCls && [proxyCls respondsToSelector:proxySel]) {
+        @try {
+            id safariProxy = ((id (*)(id, SEL, NSString *))objc_msgSend)(proxyCls, proxySel, @"com.apple.mobilesafari");
+            if (safariProxy && [safariProxy respondsToSelector:urlSel]) {
+                NSURL *cURL = ((NSURL *(*)(id, SEL))objc_msgSend)(safariProxy, urlSel);
+                if (cURL.path.length > 0) {
+                    [candidates addObject:[cURL.path stringByAppendingPathComponent:@"Library/Safari/Bookmarks.db"]];
+                }
+            }
+        } @catch (__unused NSException *ex) {}
+    }
+
+    NSString *dstMain = [destDir stringByAppendingPathComponent:@"Bookmarks.db"];
+    const char *cDstMain = dstMain.fileSystemRepresentation;
+    int lastErrno = 0;
+
+    // Tier 1: Direct POSIX open(O_RDONLY) using JetBrowser's com.apple.private.security.storage.Safari entitlement
+    for (NSString *cand in candidates) {
+        const char *cSrc = cand.fileSystemRepresentation;
+        if (!cSrc || !cDstMain) continue;
+        uint64_t copiedBytes = 0;
+        int curErr = 0;
+        if (JBCopySingleFilePOSIX(cSrc, cDstMain, &copiedBytes, &curErr) && copiedBytes > 0) {
+            for (NSString *suffix in @[@"-wal", @"-shm"]) {
+                NSString *srcAux = [cand stringByAppendingString:suffix];
+                NSString *dstAux = [dstMain stringByAppendingString:suffix];
+                (void)JBCopySingleFilePOSIX(srcAux.fileSystemRepresentation, dstAux.fileSystemRepresentation, NULL, NULL);
+            }
+            return @{
+                @"ok": @YES,
+                @"dbPath": dstMain,
+                @"detail": [NSString stringWithFormat:@"direct:%@ (%lluB)", cand, (unsigned long long)copiedBytes]
+            };
+        }
+        if (curErr != 0) lastErrno = curErr;
+    }
+
+    // Tier 2: Root helper jetbrowserctl --copy-safari-db <destDir>
+    int ctlRC = -1;
+    NSString *ctlOut = JBBridgeRunJetBrowserCtl(@[@"--copy-safari-db", destDir], &ctlRC);
+    struct stat st;
+    memset(&st, 0, sizeof(st));
+    if (cDstMain && stat(cDstMain, &st) == 0 && st.st_size > 0) {
+        return @{
+            @"ok": @YES,
+            @"dbPath": dstMain,
+            @"detail": [NSString stringWithFormat:@"helper:%@", [ctlOut stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]]
+        };
+    }
+
+    NSString *cleanCtl = [ctlOut stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+    return @{
+        @"ok": @NO,
+        @"dbPath": @"",
+        @"detail": [NSString stringWithFormat:@"posix_errno=%d ctl_rc=%d (%@)", lastErrno, ctlRC, cleanCtl]
+    };
+}
+
+NSDictionary<NSString *, id> *JBBridgeReadSafariBookmarksViaFramework(void) {
+    JBLoadCoreServicesAndWebBookmarksOnce(YES);
+    Class colCls = NSClassFromString(@"WebBookmarkCollection");
+    if (!colCls) {
+        return @{@"ok": @NO, @"rows": @[], @"detail": @"WebBookmarkCollection_missing"};
+    }
+
+    id collection = nil;
+    @try {
+        Class cfgCls = NSClassFromString(@"WBCollectionConfiguration");
+        SEL roCfgSel = NSSelectorFromString(@"readonlySafariBookmarkCollectionConfiguration");
+        if (cfgCls && [cfgCls respondsToSelector:roCfgSel] &&
+            [colCls instancesRespondToSelector:@selector(initWithConfiguration:checkIntegrity:)]) {
+            id cfg = ((id (*)(id, SEL))objc_msgSend)(cfgCls, roCfgSel);
+            if (cfg) {
+                collection = [(JBPrivateDynamicObject *)[colCls alloc] initWithConfiguration:cfg checkIntegrity:NO];
+            }
+        }
+        if (!collection) {
+            SEL safariColSel = NSSelectorFromString(@"safariBookmarkCollection");
+            if ([colCls respondsToSelector:safariColSel]) {
+                collection = ((id (*)(id, SEL))objc_msgSend)(colCls, safariColSel);
+            }
+        }
+    } @catch (NSException *ex) {
+        return @{@"ok": @NO, @"rows": @[], @"detail": ex.reason ?: @"collection_exception"};
+    }
+
+    if (!collection || ![collection respondsToSelector:@selector(listWithID:)]) {
+        return @{@"ok": @NO, @"rows": @[], @"detail": @"collection_unavailable"};
+    }
+
+    NSMutableArray<NSDictionary<NSString *, id> *> *rows = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *queue = [NSMutableArray arrayWithObject:@0];
+    NSMutableSet<NSNumber *> *visitedFolders = [NSMutableSet setWithObject:@0];
+
+    @try {
+        while (queue.count > 0 && rows.count < 4096) {
+            int folderID = [queue.firstObject intValue];
+            [queue removeObjectAtIndex:0];
+
+            JBPrivateDynamicObject *listObj = [(JBPrivateDynamicObject *)collection listWithID:folderID];
+            if (!listObj || ![listObj respondsToSelector:@selector(bookmarkArray)]) continue;
+            NSArray *items = [listObj bookmarkArray];
+            if (![items isKindOfClass:[NSArray class]]) continue;
+
+            int orderIdx = 0;
+            for (id rawBM in items) {
+                JBPrivateDynamicObject *bm = (JBPrivateDynamicObject *)rawBM;
+                if (![bm respondsToSelector:@selector(identifier)] ||
+                    ![bm respondsToSelector:@selector(isFolder)]) {
+                    continue;
+                }
+                int bmID = [bm identifier];
+                int parentID = [bm respondsToSelector:@selector(parentID)] ? [bm parentID] : folderID;
+                BOOL isFolder = [bm isFolder];
+                NSString *title = ([bm respondsToSelector:@selector(title)] ? [bm title] : nil) ?: @"";
+                NSString *addr = (!isFolder && [bm respondsToSelector:@selector(address)]) ? ([bm address] ?: @"") : @"";
+
+                [rows addObject:@{
+                    @"id": @(bmID),
+                    @"parent": @(parentID),
+                    @"type": @(isFolder ? 1 : 0),
+                    @"title": title,
+                    @"url": addr,
+                    @"order": @(orderIdx)
+                }];
+                orderIdx++;
+
+                if (isFolder && bmID > 0 && ![visitedFolders containsObject:@(bmID)]) {
+                    [visitedFolders addObject:@(bmID)];
+                    [queue addObject:@(bmID)];
+                }
+            }
+        }
+    } @catch (NSException *ex) {
+        return @{@"ok": @(rows.count > 0), @"rows": rows, @"detail": ex.reason ?: @"traverse_exception"};
+    }
+
+    return @{
+        @"ok": @(rows.count > 0),
+        @"rows": rows,
+        @"detail": [NSString stringWithFormat:@"framework_rows=%lu", (unsigned long)rows.count]
+    };
+}
+
+// MARK: - Direct In-App Default Browser Query & One-Tap Switcher (CoreServices / LaunchServices)
+
+typedef CFStringRef _Nullable (*JBLSCopyDefaultHandlerFn)(CFStringRef scheme);
+typedef OSStatus (*JBLSSetDefaultHandlerFn)(CFStringRef scheme, CFStringRef bundleID);
+
+NSString *JBBridgeCurrentDefaultBrowserBundleID(void) {
+    JBLoadCoreServicesAndWebBookmarksOnce(NO);
+
+    // 1. Primary on iOS 15/16+: LSClaimBinding for https://example.com (exact SPI used by Settings.app)
+    Class claimCls = NSClassFromString(@"LSClaimBinding");
+    NSURL *probeURL = [NSURL URLWithString:@"https://example.com"];
+    if (claimCls && probeURL && [claimCls instancesRespondToSelector:@selector(initWithURL:error:)]) {
+        @try {
+            NSError *err = nil;
+            JBPrivateDynamicObject *binding = [(JBPrivateDynamicObject *)[claimCls alloc] initWithURL:probeURL error:&err];
+            if (binding && [binding respondsToSelector:@selector(bundleRecord)]) {
+                JBPrivateDynamicObject *rec = (JBPrivateDynamicObject *)[binding bundleRecord];
+                if (rec && [rec respondsToSelector:@selector(bundleIdentifier)]) {
+                    NSString *bid = [rec bundleIdentifier];
+                    if ([bid isKindOfClass:[NSString class]] && bid.length > 0) {
+                        return bid;
+                    }
+                }
+            }
+        } @catch (__unused NSException *ex) {}
+    }
+
+    // 2. Fallback: C symbol LSCopyDefaultHandlerForURLScheme("https")
+    JBLSCopyDefaultHandlerFn copyFn = (JBLSCopyDefaultHandlerFn)dlsym(RTLD_DEFAULT, "LSCopyDefaultHandlerForURLScheme");
+    if (copyFn) {
+        CFStringRef cfHandler = copyFn(CFSTR("https"));
+        if (!cfHandler) {
+            cfHandler = copyFn(CFSTR("http"));
+        }
+        if (cfHandler) {
+            NSString *bid = CFBridgingRelease(cfHandler);
+            if ([bid isKindOfClass:[NSString class]] && bid.length > 0) {
+                return bid;
+            }
+        }
+    }
+
+    return @"";
+}
+
+static NSDictionary * _Nullable JBDumpEmbeddedEntitlementsFromExecutable(NSString *execPath) {
+    if (execPath.length == 0) return nil;
+    NSData *bin = [NSData dataWithContentsOfFile:execPath options:NSDataReadingMappedIfSafe error:nil];
+    if (bin.length < 32) return nil;
+    const uint8_t *bytes = (const uint8_t *)bin.bytes;
+    uint32_t magic = 0;
+    uint32_t ncmds = 0;
+    memcpy(&magic, bytes, 4);
+    memcpy(&ncmds, bytes + 16, 4);
+    if (magic != 0xFEEDFACFU) return nil;
+
+    size_t off = 32;
+    for (uint32_t i = 0; i < ncmds; i++) {
+        if (off + 8 > bin.length) break;
+        uint32_t cmd = 0;
+        uint32_t cmdsize = 0;
+        memcpy(&cmd, bytes + off, 4);
+        memcpy(&cmdsize, bytes + off + 4, 4);
+        if (cmdsize < 8) break;
+
+        if (cmd == 0x1DU && off + 16 <= bin.length) {
+            uint32_t csOff = 0;
+            uint32_t csSz = 0;
+            memcpy(&csOff, bytes + off + 8, 4);
+            memcpy(&csSz, bytes + off + 12, 4);
+            if (csOff > 0 && csSz >= 12 && (size_t)csOff + (size_t)csSz <= bin.length) {
+                uint32_t sbMagicBE = 0;
+                uint32_t sbCountBE = 0;
+                memcpy(&sbMagicBE, bytes + csOff, 4);
+                memcpy(&sbCountBE, bytes + csOff + 8, 4);
+                if (ntohl(sbMagicBE) == 0xFADE0CC0U) {
+                    uint32_t count = ntohl(sbCountBE);
+                    for (uint32_t b = 0; b < count; b++) {
+                        size_t idxOff = (size_t)csOff + 12 + (size_t)b * 8;
+                        if (idxOff + 8 > bin.length) break;
+                        uint32_t blobRelBE = 0;
+                        memcpy(&blobRelBE, bytes + idxOff + 4, 4);
+                        size_t blobAbs = (size_t)csOff + (size_t)ntohl(blobRelBE);
+                        if (blobAbs + 8 > bin.length) continue;
+                        uint32_t bMagicBE = 0;
+                        uint32_t bLenBE = 0;
+                        memcpy(&bMagicBE, bytes + blobAbs, 4);
+                        memcpy(&bLenBE, bytes + blobAbs + 4, 4);
+                        uint32_t bLen = ntohl(bLenBE);
+                        if (ntohl(bMagicBE) == 0xFADE7171U && bLen > 8 && blobAbs + bLen <= bin.length) {
+                            NSData *xmlData = [NSData dataWithBytes:bytes + blobAbs + 8 length:bLen - 8];
+                            id plist = [NSPropertyListSerialization propertyListWithData:xmlData
+                                                                                 options:NSPropertyListImmutable
+                                                                                  format:nil
+                                                                                   error:nil];
+                            if ([plist isKindOfClass:[NSDictionary class]]) {
+                                return (NSDictionary *)plist;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        off += cmdsize;
+    }
+    return nil;
+}
+
+static NSDictionary * _Nullable JBBuildTrollStoreRegistrationDict(NSString *appType,
+                                                                  NSDictionary *entitlements,
+                                                                  NSString *containerPath,
+                                                                  NSString *bundlePath) {
+    if (appType.length == 0 || entitlements.count == 0 || containerPath.length == 0 || bundlePath.length == 0) {
+        return nil;
+    }
+    NSString *tmpPath = [containerPath stringByAppendingPathComponent:@"tmp"];
+    return @{
+        @"Entitlements": entitlements,
+        @"ApplicationType": appType,
+        @"CFBundleIdentifier": @"com.lili.jetbrowser",
+        @"CodeInfoIdentifier": @"com.lili.jetbrowser",
+        @"CompatibilityState": @0,
+        @"IsContainerized": @YES,
+        @"Container": containerPath,
+        @"EnvironmentVariables": @{
+            @"CFFIXED_USER_HOME": containerPath,
+            @"HOME": containerPath,
+            @"TMPDIR": tmpPath
+        },
+        @"IsDeletable": @YES,
+        @"Path": bundlePath,
+        @"SignerOrganization": @"Apple Inc.",
+        @"SignatureVersion": @132352,
+        @"SignerIdentity": @"Apple iPhone OS Application Signing",
+        @"IsAdHocSigned": @YES,
+        @"LSInstallType": @1,
+        @"HasMIDBasedSINF": @0,
+        @"MissingSINF": @0,
+        @"FamilyID": @0,
+        @"IsOnDemandInstallCapable": @0
+    };
+}
+
+static void JBInvokeDefaultBrowserBindings(NSString *bundleIdentifier, NSMutableArray<NSString *> *notes) {
+    Class wsCls = NSClassFromString(@"LSApplicationWorkspace");
+    SEL defSel = NSSelectorFromString(@"defaultWorkspace");
+    JBPrivateDynamicObject *ws = nil;
+    if (wsCls && [wsCls respondsToSelector:defSel]) {
+        @try {
+            ws = (JBPrivateDynamicObject *)((id (*)(id, SEL))objc_msgSend)(wsCls, defSel);
+        } @catch (__unused NSException *ex) {}
+    }
+
+    Class recCls = NSClassFromString(@"LSApplicationRecord");
+    JBPrivateDynamicObject *rec = nil;
+    if (recCls && [recCls instancesRespondToSelector:@selector(initWithBundleIdentifier:allowPlaceholder:error:)]) {
+        @try {
+            NSError *recErr = nil;
+            rec = [(JBPrivateDynamicObject *)[recCls alloc] initWithBundleIdentifier:bundleIdentifier
+                                                                    allowPlaceholder:NO
+                                                                               error:&recErr];
+            if (!rec && recErr) {
+                [notes addObject:[NSString stringWithFormat:@"recErr=%ld", (long)recErr.code]];
+            }
+        } @catch (__unused NSException *ex) {}
+    }
+
+    // 1. setDefaultWebBrowserToApplicationRecord:completionHandler:
+    if (ws && rec && [ws respondsToSelector:@selector(setDefaultWebBrowserToApplicationRecord:completionHandler:)]) {
+        @try {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block BOOL okFlag = NO;
+            __block NSError *callErr = nil;
+            [ws setDefaultWebBrowserToApplicationRecord:rec completionHandler:^(BOOL success, NSError *error) {
+                okFlag = success;
+                callErr = error;
+                dispatch_semaphore_signal(sem);
+            }];
+            (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)));
+            if (okFlag) {
+                [notes addObject:@"setDefaultWebBrowser=OK"];
+            } else if (callErr) {
+                [notes addObject:[NSString stringWithFormat:@"setDefaultWebBrowser=%@(%ld)", callErr.domain, (long)callErr.code]];
+            }
+        } @catch (__unused NSException *ex) {}
+    }
+
+    // 2. setDefaultURLHandlerForScheme:to:completion: for http & https
+    if (ws && rec && [ws respondsToSelector:@selector(setDefaultURLHandlerForScheme:to:completion:)]) {
+        for (NSString *scheme in @[@"http", @"https"]) {
+            @try {
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                __block BOOL schemeOK = NO;
+                [ws setDefaultURLHandlerForScheme:scheme to:rec completion:^(BOOL success, __unused NSError *error) {
+                    schemeOK = success;
+                    dispatch_semaphore_signal(sem);
+                }];
+                (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)));
+                if (schemeOK) {
+                    [notes addObject:[NSString stringWithFormat:@"scheme(%@)=OK", scheme]];
+                }
+            } @catch (__unused NSException *ex) {}
+        }
+    }
+
+    // 3. C symbol LSSetDefaultHandlerForURLScheme fallback
+    JBLSSetDefaultHandlerFn setFn = (JBLSSetDefaultHandlerFn)dlsym(RTLD_DEFAULT, "LSSetDefaultHandlerForURLScheme");
+    if (setFn) {
+        OSStatus stHTTP = setFn(CFSTR("http"), (__bridge CFStringRef)bundleIdentifier);
+        OSStatus stHTTPS = setFn(CFSTR("https"), (__bridge CFStringRef)bundleIdentifier);
+        [notes addObject:[NSString stringWithFormat:@"LSSet(%d,%d)", (int)stHTTP, (int)stHTTPS]];
+    }
+}
+
+void JBBridgeSetDefaultBrowser(
+    NSString *bundleIdentifier,
+    void (^completion)(BOOL success, NSString *activeBundleID, NSString *detail)
+) {
+    NSString *targetID = [bundleIdentifier copy] ?: @"com.lili.jetbrowser";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        JBLoadCoreServicesAndWebBookmarksOnce(NO);
+        NSMutableArray<NSString *> *notes = [NSMutableArray array];
+
+        // Pass 1: Direct LaunchServices binding in current registration state
+        JBInvokeDefaultBrowserBindings(targetID, notes);
+        usleep(90000);
+        NSString *active = JBBridgeCurrentDefaultBrowserBundleID();
+
+        // Pass 2: If lsd gated binding on ApplicationType=="User", perform atomic User->bind->System dance
+        if (![active.lowercaseString isEqualToString:targetID.lowercaseString] &&
+            [targetID isEqualToString:@"com.lili.jetbrowser"]) {
+            Class wsCls = NSClassFromString(@"LSApplicationWorkspace");
+            SEL defSel = NSSelectorFromString(@"defaultWorkspace");
+            JBPrivateDynamicObject *ws = (wsCls && [wsCls respondsToSelector:defSel])
+                ? (JBPrivateDynamicObject *)((id (*)(id, SEL))objc_msgSend)(wsCls, defSel)
+                : nil;
+            NSString *execPath = [NSBundle.mainBundle executablePath] ?: @"";
+            NSString *bundlePath = [[NSBundle.mainBundle bundlePath] stringByResolvingSymlinksInPath] ?: @"";
+            NSString *containerPath = JBBridgeResolveDataContainerPath();
+            NSDictionary *ents = JBDumpEmbeddedEntitlementsFromExecutable(execPath);
+
+            if (ws && [ws respondsToSelector:@selector(registerApplicationDictionary:)] &&
+                ents.count > 0 && containerPath.length > 0 && [bundlePath hasPrefix:@"/var/containers/"]) {
+                NSDictionary *userDict = JBBuildTrollStoreRegistrationDict(@"User", ents, containerPath, bundlePath);
+                NSDictionary *sysDict = JBBuildTrollStoreRegistrationDict(@"System", ents, containerPath, bundlePath);
+                if (userDict && sysDict) {
+                    @try {
+                        if ([ws registerApplicationDictionary:userDict]) {
+                            [notes addObject:@"tempUserReg=OK"];
+                            usleep(60000);
+                            JBInvokeDefaultBrowserBindings(targetID, notes);
+                            usleep(80000);
+                        }
+                    } @catch (__unused NSException *ex) {
+                    } @finally {
+                        // Always restore System registration so TrollStore launch across resprings stays intact!
+                        @try {
+                            (void)[ws registerApplicationDictionary:sysDict];
+                            [notes addObject:@"restoreSysReg=OK"];
+                        } @catch (__unused NSException *ex) {}
+                    }
+                    usleep(80000);
+                    active = JBBridgeCurrentDefaultBrowserBundleID();
+                }
+            }
+        }
+
+        BOOL matched = [active.lowercaseString isEqualToString:targetID.lowercaseString];
+        NSString *joinedNotes = [notes componentsJoinedByString:@", "];
+        NSString *detailMsg;
+        if (matched) {
+            if ([targetID isEqualToString:@"com.lili.jetbrowser"]) {
+                detailMsg = @"已成功将 JetBrowser 设为 iOS 系统全局默认浏览器（http / https 已接管）";
+            } else {
+                detailMsg = [NSString stringWithFormat:@"已恢复 %@ 为系统默认浏览器", targetID];
+            }
+        } else {
+            detailMsg = [NSString stringWithFormat:@"当前生效处理器：%@（诊断：%@）",
+                         (active.length > 0 ? active : @"未知"),
+                         (joinedNotes.length > 0 ? joinedNotes : @"无")];
+        }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) {
+                completion(matched, active ?: @"", detailMsg);
+            }
+        });
+    });
+}
+

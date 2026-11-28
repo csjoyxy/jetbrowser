@@ -771,6 +771,7 @@ final class BrowserViewController: UIViewController,
         let proxy = WeakScriptMessageProxy(target: self)
         ucc.add(proxy, name: UserscriptManager.messageHandlerName)
         ucc.add(proxy, name: WebCompatEngine.interactionMessageHandlerName)
+        ucc.add(proxy, name: WebCompatEngine.cssFetchMessageHandlerName)
         injectConfiguredScriptsAndRules(into: ucc, forURL: tab.urlString)
         wkConfig.userContentController = ucc
 
@@ -817,6 +818,7 @@ final class BrowserViewController: UIViewController,
         let compatDisabledForSite = (!host.isEmpty && (config.siteOverrides[host]?.webCompatDisabled == true))
         if config.webCompatEnabled && !compatDisabledForSite {
             ucc.addUserScript(WebCompatEngine.makeCompatUserScript())
+            ucc.addUserScript(WebCompatEngine.makeCSSCompatUserScript())
         }
         ucc.addUserScript(WebCompatEngine.makeInteractionHelperUserScript())
         ucc.addUserScript(WebCompatEngine.makeInputContrastFixUserScript())
@@ -854,6 +856,7 @@ final class BrowserViewController: UIViewController,
         wv.uiDelegate = nil
         wv.configuration.userContentController.removeScriptMessageHandler(forName: UserscriptManager.messageHandlerName)
         wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.interactionMessageHandlerName)
+        wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.cssFetchMessageHandlerName)
         wv.configuration.userContentController.removeAllUserScripts()
         wv.configuration.userContentController.removeAllContentRuleLists()
         JBBridgeTrimWebViewMemory(wv, true, true)
@@ -2105,6 +2108,11 @@ final class BrowserViewController: UIViewController,
             return
         }
 
+        if message.name == WebCompatEngine.cssFetchMessageHandlerName {
+            handleNativeCSSFetchMessage(message)
+            return
+        }
+
         guard message.name == UserscriptManager.messageHandlerName else { return }
         UserscriptManager.shared.handleScriptMessage(message) { [weak self] url, inBackground in
             guard let self = self else { return }
@@ -2114,6 +2122,59 @@ final class BrowserViewController: UIViewController,
                 selectImmediately: !inBackground
             )
         }
+    }
+
+    private func handleNativeCSSFetchMessage(_ message: WKScriptMessage) {
+        guard let dict = message.body as? [String: Any],
+              let reqId = dict["id"] as? String,
+              let urlStr = dict["url"] as? String,
+              let url = URL(string: urlStr),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let webView = message.webView else {
+            return
+        }
+        let frameInfo = message.frameInfo
+        var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 8.0)
+        req.setValue("text/css,*/*;q=0.1", forHTTPHeaderField: "Accept")
+        if let ua = webView.customUserAgent, !ua.isEmpty {
+            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        }
+
+        URLSession.shared.dataTask(with: req) { [weak webView] data, response, error in
+            guard let webView = webView else { return }
+            var cssPayloadLit = "null"
+            if error == nil,
+               let http = response as? HTTPURLResponse,
+               (200...299).contains(http.statusCode),
+               let data = data,
+               data.count > 0 && data.count <= 2_097_152 {
+                let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
+                if let text = text,
+                   let encoded = try? JSONSerialization.data(withJSONObject: [text], options: []),
+                   let arrStr = String(data: encoded, encoding: .utf8),
+                   arrStr.count >= 2 {
+                    let sIdx = arrStr.index(after: arrStr.startIndex)
+                    let eIdx = arrStr.index(before: arrStr.endIndex)
+                    cssPayloadLit = String(arrStr[sIdx..<eIdx])
+                }
+            }
+            guard let idData = try? JSONSerialization.data(withJSONObject: [reqId], options: []),
+                  let idArrStr = String(data: idData, encoding: .utf8),
+                  idArrStr.count >= 2 else { return }
+            let idStart = idArrStr.index(after: idArrStr.startIndex)
+            let idEnd = idArrStr.index(before: idArrStr.endIndex)
+            let idLit = String(idArrStr[idStart..<idEnd])
+
+            DispatchQueue.main.async {
+                webView.evaluateJavaScript(
+                    "window.__jbResolveCSSFetch && window.__jbResolveCSSFetch(\(idLit), \(cssPayloadLit));",
+                    in: frameInfo,
+                    in: .page,
+                    completionHandler: nil
+                )
+            }
+        }.resume()
     }
 
     // MARK: - WKNavigationDelegate & WKDownloadDelegate

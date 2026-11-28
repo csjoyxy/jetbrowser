@@ -46,13 +46,16 @@ final class BottomBarView: UIView {
     private let miniDomainLabel = UILabel()
     private let miniProgressView = UIProgressView(progressViewStyle: .bar)
 
-    private var edgeHighlightPositionConstraint: NSLayoutConstraint?
     private var rowPinConstraints: [NSLayoutConstraint] = []
+    private var currentPosition: AddressBarPosition = .bottom
+    private weak var currentSafeAreaGuide: UILayoutGuide?
+    private var minimizedTapGesture: UITapGestureRecognizer!
     private var didTriggerSwipeInGesture: Bool = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         translatesAutoresizingMaskIntoConstraints = false
+        clipsToBounds = true
         setupViews()
         updateSpecularMaterials()
     }
@@ -81,10 +84,15 @@ final class BottomBarView: UIView {
         miniStripControl.alpha = 0
         miniStripControl.isUserInteractionEnabled = false
         miniStripControl.addTarget(self, action: #selector(miniStripTapped), for: .touchUpInside)
+        blurView.contentView.addSubview(miniStripControl)
+
+        minimizedTapGesture = UITapGestureRecognizer(target: self, action: #selector(miniStripTapped))
+        minimizedTapGesture.isEnabled = false
+        addGestureRecognizer(minimizedTapGesture)
+
         let miniSwipeUp = UISwipeGestureRecognizer(target: self, action: #selector(miniStripTapped))
         miniSwipeUp.direction = .up
-        miniStripControl.addGestureRecognizer(miniSwipeUp)
-        blurView.contentView.addSubview(miniStripControl)
+        addGestureRecognizer(miniSwipeUp)
 
         let hairline = 1.0 / UIScreen.main.scale
 
@@ -99,17 +107,18 @@ final class BottomBarView: UIView {
             blurView.trailingAnchor.constraint(equalTo: trailingAnchor),
             blurView.bottomAnchor.constraint(equalTo: bottomAnchor),
 
-            edgeHighlight.leadingAnchor.constraint(equalTo: blurView.contentView.leadingAnchor),
-            edgeHighlight.trailingAnchor.constraint(equalTo: blurView.contentView.trailingAnchor),
+            edgeHighlight.leadingAnchor.constraint(equalTo: leadingAnchor),
+            edgeHighlight.trailingAnchor.constraint(equalTo: trailingAnchor),
             edgeHighlight.heightAnchor.constraint(equalToConstant: hairline),
 
-            barRow.leadingAnchor.constraint(equalTo: blurView.contentView.leadingAnchor, constant: 10),
-            barRow.trailingAnchor.constraint(equalTo: blurView.contentView.trailingAnchor, constant: -10),
+            barRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            barRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
             barRow.heightAnchor.constraint(equalToConstant: 44),
 
-            miniStripControl.leadingAnchor.constraint(equalTo: blurView.contentView.leadingAnchor),
-            miniStripControl.trailingAnchor.constraint(equalTo: blurView.contentView.trailingAnchor),
-            miniStripControl.heightAnchor.constraint(equalToConstant: 21)
+            miniStripControl.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            miniStripControl.leadingAnchor.constraint(equalTo: leadingAnchor),
+            miniStripControl.trailingAnchor.constraint(equalTo: trailingAnchor),
+            miniStripControl.heightAnchor.constraint(equalToConstant: 20)
         ])
 
         // Mini Strip Subviews (Safari-style centered tiny lock + domain)
@@ -305,39 +314,39 @@ final class BottomBarView: UIView {
         updateReloadIcon(loading: false)
     }
 
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        if let guide = currentSafeAreaGuide, isMinimized {
+            configureLayout(position: currentPosition, minimized: true, safeAreaGuide: guide)
+        }
+    }
+
     func configureLayout(position: AddressBarPosition, minimized: Bool, safeAreaGuide: UILayoutGuide) {
+        currentPosition = position
+        currentSafeAreaGuide = safeAreaGuide
         let effectiveMin = (position == .bottom) && minimized
         isMinimized = effectiveMin
 
         NSLayoutConstraint.deactivate(rowPinConstraints)
-        edgeHighlightPositionConstraint?.isActive = false
 
         if position == .bottom {
-            let hl = edgeHighlight.topAnchor.constraint(equalTo: blurView.contentView.topAnchor)
-            edgeHighlightPositionConstraint = hl
-            if effectiveMin {
-                rowPinConstraints = [
-                    hl,
-                    miniStripControl.topAnchor.constraint(equalTo: blurView.contentView.topAnchor, constant: 2),
-                    miniStripControl.bottomAnchor.constraint(equalTo: safeAreaGuide.bottomAnchor),
-                    barRow.topAnchor.constraint(equalTo: blurView.contentView.topAnchor, constant: 6)
-                ]
-            } else {
-                rowPinConstraints = [
-                    hl,
-                    barRow.topAnchor.constraint(equalTo: blurView.contentView.topAnchor, constant: 5),
-                    barRow.bottomAnchor.constraint(equalTo: safeAreaGuide.bottomAnchor, constant: -2),
-                    miniStripControl.bottomAnchor.constraint(equalTo: safeAreaGuide.bottomAnchor)
-                ]
-            }
-        } else {
-            let hl = edgeHighlight.bottomAnchor.constraint(equalTo: blurView.contentView.bottomAnchor)
-            edgeHighlightPositionConstraint = hl
+            // On Face ID iPhones (bottom safeArea ~34pt), tuck the 20pt Safari mini domain strip
+            // right into the upper portion of the Home Indicator zone (topAnchor only 4pt above safeAreaGuide.bottomAnchor -> 38pt total vs 85pt expanded!).
+            // On Touch ID iPhones (bottom safeArea == 0pt), keep 24pt above bottom edge.
+            let bottomSafe = window?.safeAreaInsets.bottom ?? superview?.safeAreaInsets.bottom ?? safeAreaInsets.bottom
+            let minHeightAboveSafeArea: CGFloat = (bottomSafe >= 20) ? max(4, 38 - bottomSafe) : 24
+            let targetHeightAboveSafeArea: CGFloat = effectiveMin ? minHeightAboveSafeArea : 51
+
             rowPinConstraints = [
-                hl,
-                barRow.topAnchor.constraint(equalTo: safeAreaGuide.topAnchor, constant: 2),
-                barRow.bottomAnchor.constraint(equalTo: blurView.contentView.bottomAnchor, constant: -5),
-                miniStripControl.bottomAnchor.constraint(equalTo: blurView.contentView.bottomAnchor)
+                edgeHighlight.topAnchor.constraint(equalTo: topAnchor),
+                topAnchor.constraint(equalTo: safeAreaGuide.bottomAnchor, constant: -targetHeightAboveSafeArea),
+                barRow.topAnchor.constraint(equalTo: topAnchor, constant: effectiveMin ? 14 : 5)
+            ]
+        } else {
+            rowPinConstraints = [
+                edgeHighlight.bottomAnchor.constraint(equalTo: bottomAnchor),
+                bottomAnchor.constraint(equalTo: safeAreaGuide.topAnchor, constant: 51),
+                barRow.topAnchor.constraint(equalTo: safeAreaGuide.topAnchor, constant: 2)
             ]
         }
         NSLayoutConstraint.activate(rowPinConstraints)
@@ -346,6 +355,7 @@ final class BottomBarView: UIView {
         barRow.isUserInteractionEnabled = !effectiveMin
         miniStripControl.alpha = effectiveMin ? 1.0 : 0.0
         miniStripControl.isUserInteractionEnabled = effectiveMin
+        minimizedTapGesture.isEnabled = effectiveMin
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {

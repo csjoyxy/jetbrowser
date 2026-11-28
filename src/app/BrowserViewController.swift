@@ -60,6 +60,18 @@ private final class JSPromptGuard {
     deinit { invoke(nil) }
 }
 
+private final class WebViewportContainerView: UIView {
+    var onNativeTouchHit: (() -> Void)?
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        if hit != nil && event?.type == .touches {
+            onNativeTouchHit?()
+        }
+        return hit
+    }
+}
+
 // MARK: - BrowserViewController
 
 final class BrowserViewController: UIViewController,
@@ -67,7 +79,8 @@ final class BrowserViewController: UIViewController,
     WKUIDelegate,
     WKDownloadDelegate,
     WKScriptMessageHandler,
-    UIDocumentPickerDelegate
+    UIDocumentPickerDelegate,
+    UIGestureRecognizerDelegate
 {
     private var config: BrowserConfig = BrowserConfig.load()
 
@@ -88,11 +101,13 @@ final class BrowserViewController: UIViewController,
     private var lastUserTouchTime: TimeInterval = 0
     private var lastBarTransitionAt: TimeInterval = 0
     private var isAddressBarMinimized: Bool = false
+    private var panAnchorY: CGFloat = 0
     private var bgEpochCounter: UInt = 1
     private var idleDehydrateTimer: Timer?
 
     // UI Hierarchy (JetWeb-aligned non-overlapping viewport + Safari-interactive specular dock)
-    private let webContainerView = UIView()
+    private let webContainerView = WebViewportContainerView()
+    private var webScrollPanObserver: UIPanGestureRecognizer!
     private let startPageView = StartPageView(frame: .zero)
     private let errorOverlay = ErrorOverlayView(frame: .zero)
     private let addressBar = BottomBarView(frame: .zero)
@@ -147,7 +162,20 @@ final class BrowserViewController: UIViewController,
     private func setupViewHierarchy() {
         webContainerView.translatesAutoresizingMaskIntoConstraints = false
         webContainerView.backgroundColor = .systemBackground
+        webContainerView.onNativeTouchHit = { [weak self] in
+            self?.lastUserTouchTime = Date().timeIntervalSince1970
+        }
         view.addSubview(webContainerView)
+
+        // Native UIKit simultaneous vertical pan observer: drives Safari bottom-bar shrink/expand
+        // with zero interference on WKScrollView, inner SPA scroll divs (Hermes), or CSP pages!
+        let panObs = UIPanGestureRecognizer(target: self, action: #selector(handleWebViewportPan(_:)))
+        panObs.cancelsTouchesInView = false
+        panObs.delaysTouchesBegan = false
+        panObs.delaysTouchesEnded = false
+        panObs.delegate = self
+        webContainerView.addGestureRecognizer(panObs)
+        webScrollPanObserver = panObs
 
         view.addSubview(startPageView)
         view.addSubview(errorOverlay)
@@ -180,6 +208,72 @@ final class BrowserViewController: UIViewController,
         ])
 
         rebuildDynamicViewportConstraints(animated: false)
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        if gestureRecognizer === webScrollPanObserver {
+            return true
+        }
+        return false
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === webScrollPanObserver else { return true }
+        let loc = webScrollPanObserver.location(in: webContainerView)
+        let w = webContainerView.bounds.width
+        // Never touch left/right 24pt screen edges reserved for WebKit back/forward swipe
+        if w > 80 && (loc.x < 24 || loc.x > w - 24) {
+            return false
+        }
+        let vel = webScrollPanObserver.velocity(in: webContainerView)
+        // Ignore horizontal carousels & sliders
+        return abs(vel.y) > abs(vel.x) * 1.15
+    }
+
+    @objc private func handleWebViewportPan(_ pan: UIPanGestureRecognizer) {
+        guard config.isAutoHideBarEnabled,
+              config.addressBarPosition == .bottom,
+              currentTab?.isStartPage == false,
+              omnibarOverlay.isHidden,
+              findBar.isHidden,
+              presentedViewController == nil else {
+            return
+        }
+
+        let tr = pan.translation(in: view)
+        switch pan.state {
+        case .began:
+            panAnchorY = tr.y
+        case .changed:
+            // Track extremum in current state so reversing finger direction mid-drag responds immediately
+            if isAddressBarMinimized {
+                if tr.y < panAnchorY { panAnchorY = tr.y }
+            } else {
+                if tr.y > panAnchorY { panAnchorY = tr.y }
+            }
+            let dy = tr.y - panAnchorY
+            if dy <= -26 && !isAddressBarMinimized {
+                // Finger dragging UP = scrolling DOWN the page -> shrink to Safari mini strip
+                panAnchorY = tr.y
+                setAddressBarMinimized(true, animated: true)
+            } else if dy >= 24 && isAddressBarMinimized {
+                // Finger dragging DOWN = scrolling UP the page -> expand full bar
+                panAnchorY = tr.y
+                setAddressBarMinimized(false, animated: true)
+            }
+        case .ended:
+            let vy = pan.velocity(in: view).y
+            if vy < -520 && !isAddressBarMinimized {
+                setAddressBarMinimized(true, animated: true)
+            } else if vy > 480 && isAddressBarMinimized {
+                setAddressBarMinimized(false, animated: true)
+            }
+        default:
+            break
+        }
     }
 
     private func rebuildDynamicViewportConstraints(animated: Bool) {

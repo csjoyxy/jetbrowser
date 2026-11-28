@@ -831,7 +831,7 @@ enum WebCompatEngine {
 })();
 """#
 
-    // MARK: - Unthrottled Gesture Tracker & Safari-Style Directional Scroll Observer
+    // MARK: - Lightweight Gesture & Image Context Tracker (Zero Scroll Overhead)
 
     static let interactionHelperJavaScript: String = #"""
 (function() {
@@ -840,28 +840,12 @@ enum WebCompatEngine {
   window.__jbInteractionReady = true;
   window.__jbLastUserGestureAt = 0;
   window.__jbContextImgSrc = '';
-
   var lastGesturePostAt = 0;
-  var lastBarCmdPostAt = 0;
-  var lastTouchActiveAt = 0;
-  var isFingerDown = false;
-  var scrollPosMap = typeof WeakMap === 'function' ? new WeakMap() : null;
-  var lastWinY = 0;
-  var accumDeltaY = 0;
-
-  function postHost(msg) {
-    try {
-      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.jbInteraction) {
-        window.webkit.messageHandlers.jbInteraction.postMessage(msg);
-      }
-    } catch (_) {}
-  }
 
   function recordGesture(e) {
     var now = Date.now();
     window.__jbLastUserGestureAt = now;
-    lastTouchActiveAt = now;
-    if (e && e.target) {
+    if (e && e.target && (e.type === 'touchstart' || e.type === 'contextmenu' || e.type === 'mousedown')) {
       var el = e.target;
       var found = '';
       for (var depth = 0; el && depth < 4; depth++, el = el.parentElement) {
@@ -870,92 +854,23 @@ enum WebCompatEngine {
           if (found) break;
         }
       }
-      if (e.type === 'touchstart' || e.type === 'contextmenu' || e.type === 'mousedown') {
-        window.__jbContextImgSrc = found;
-      }
+      window.__jbContextImgSrc = found;
     }
     if (now - lastGesturePostAt >= 60) {
       lastGesturePostAt = now;
-      postHost('gesture');
+      try {
+        if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.jbInteraction) {
+          window.webkit.messageHandlers.jbInteraction.postMessage('gesture');
+        }
+      } catch (_) {}
     }
   }
 
-  function onScrollEvent(e) {
-    var now = Date.now();
-    if (!isFingerDown && (now - lastTouchActiveAt) > 750) return;
-
-    var t = e ? e.target : null;
-    var curY = 0;
-    var maxY = 0;
-    var prevY = 0;
-
-    if (!t || t === document || t === window || t === document.documentElement || t === document.body) {
-      var docEl = document.scrollingElement || document.documentElement || document.body;
-      curY = window.pageYOffset || (docEl ? docEl.scrollTop : 0) || 0;
-      maxY = docEl ? Math.max(0, docEl.scrollHeight - window.innerHeight) : 0;
-      prevY = lastWinY;
-      lastWinY = curY;
-    } else if (t.nodeType === 1) {
-      if (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT') return;
-      if (t.clientHeight < 140 || (t.scrollHeight - t.clientHeight) < 48) return;
-      curY = t.scrollTop || 0;
-      maxY = Math.max(0, t.scrollHeight - t.clientHeight);
-      prevY = (scrollPosMap && scrollPosMap.has(t)) ? scrollPosMap.get(t) : curY;
-      if (scrollPosMap) scrollPosMap.set(t, curY);
-    } else {
-      return;
-    }
-
-    if (curY < 0) return;
-    if (curY <= 10 && prevY > 10) {
-      accumDeltaY = 0;
-      if (now - lastBarCmdPostAt >= 180) {
-        lastBarCmdPostAt = now;
-        postHost('bar:expand');
-      }
-      return;
-    }
-
-    var dy = curY - prevY;
-    if (Math.abs(dy) < 0.5 || Math.abs(dy) > 260) return;
-    if (dy < 0 && maxY > 0 && curY >= maxY - 14) return;
-
-    if (dy > 0) {
-      accumDeltaY = accumDeltaY > 0 ? (accumDeltaY + dy) : dy;
-      if (curY > 30 && accumDeltaY >= 28 && (now - lastBarCmdPostAt) >= 220) {
-        accumDeltaY = 0;
-        lastBarCmdPostAt = now;
-        postHost('bar:collapse');
-      }
-    } else {
-      accumDeltaY = accumDeltaY < 0 ? (accumDeltaY + dy) : dy;
-      if (accumDeltaY <= -26 && (now - lastBarCmdPostAt) >= 220) {
-        accumDeltaY = 0;
-        lastBarCmdPostAt = now;
-        postHost('bar:expand');
-      }
-    }
-  }
-
-  document.addEventListener('touchstart', function(e) {
-    isFingerDown = true;
-    accumDeltaY = 0;
-    recordGesture(e);
-  }, { capture: true, passive: true });
-  document.addEventListener('touchmove', function() {
-    lastTouchActiveAt = Date.now();
-  }, { capture: true, passive: true });
-  document.addEventListener('touchend', function(e) {
-    isFingerDown = false;
-    recordGesture(e);
-  }, { capture: true, passive: true });
-  document.addEventListener('touchcancel', function() {
-    isFingerDown = false;
-  }, { capture: true, passive: true });
+  document.addEventListener('touchstart', recordGesture, { capture: true, passive: true });
+  document.addEventListener('touchend', recordGesture, { capture: true, passive: true });
   document.addEventListener('mousedown', recordGesture, { capture: true, passive: true });
   document.addEventListener('click', recordGesture, { capture: true, passive: true });
   document.addEventListener('contextmenu', recordGesture, { capture: true, passive: true });
-  document.addEventListener('scroll', onScrollEvent, { capture: true, passive: true });
 })();
 """#
 

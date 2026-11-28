@@ -67,6 +67,20 @@ final class StartPageView: UIView {
     var mainScrollView: UIScrollView { scrollView }
 
     private func buildHierarchy() {
+        let orbA = UIView()
+        orbA.translatesAutoresizingMaskIntoConstraints = false
+        orbA.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.08)
+        orbA.layer.cornerRadius = 105
+        orbA.isUserInteractionEnabled = false
+        addSubview(orbA)
+
+        let orbB = UIView()
+        orbB.translatesAutoresizingMaskIntoConstraints = false
+        orbB.backgroundColor = UIColor.systemIndigo.withAlphaComponent(0.07)
+        orbB.layer.cornerRadius = 115
+        orbB.isUserInteractionEnabled = false
+        addSubview(orbB)
+
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.contentInsetAdjustmentBehavior = .never
         scrollView.alwaysBounceVertical = true
@@ -80,13 +94,23 @@ final class StartPageView: UIView {
         scrollView.addSubview(contentStack)
 
         NSLayoutConstraint.activate([
+            orbA.widthAnchor.constraint(equalToConstant: 210),
+            orbA.heightAnchor.constraint(equalToConstant: 210),
+            orbA.centerXAnchor.constraint(equalTo: centerXAnchor, constant: -85),
+            orbA.topAnchor.constraint(equalTo: topAnchor, constant: -30),
+
+            orbB.widthAnchor.constraint(equalToConstant: 230),
+            orbB.heightAnchor.constraint(equalToConstant: 230),
+            orbB.centerXAnchor.constraint(equalTo: centerXAnchor, constant: 90),
+            orbB.topAnchor.constraint(equalTo: topAnchor, constant: 130),
+
             scrollView.topAnchor.constraint(equalTo: topAnchor),
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
 
             contentStack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 12),
-            contentStack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -110),
+            contentStack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -32),
             contentStack.centerXAnchor.constraint(equalTo: scrollView.frameLayoutGuide.centerXAnchor),
             contentStack.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor, constant: -32)
         ])
@@ -145,10 +169,10 @@ final class StartPageView: UIView {
         searchTriggerButton.configuration = searchCfg
         searchTriggerButton.contentHorizontalAlignment = .leading
         searchTriggerButton.backgroundColor = .secondarySystemGroupedBackground
-        searchTriggerButton.layer.cornerRadius = 16
+        searchTriggerButton.layer.cornerRadius = 17
         searchTriggerButton.layer.cornerCurve = .continuous
         searchTriggerButton.layer.borderWidth = 1.0 / UIScreen.main.scale
-        searchTriggerButton.layer.borderColor = UIColor.separator.withAlphaComponent(0.32).cgColor
+        searchTriggerButton.layer.borderColor = JBGlassPalette.specularBorderColor(isDark: traitCollection.userInterfaceStyle == .dark)
         searchTriggerButton.addTarget(self, action: #selector(searchBarTapped), for: .touchUpInside)
         contentStack.addArrangedSubview(searchTriggerButton)
 

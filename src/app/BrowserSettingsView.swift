@@ -165,13 +165,19 @@ struct BrowserSettingsSheetView: View {
                     }
                 }
 
-                Section(header: Text("单手交互与搜索引擎")) {
+                Section(
+                    header: Text("单手交互与搜索引擎"),
+                    footer: Text("开启「浏览网页时自动隐藏地址栏」后，进入网站会自动收起底栏释放 100% 全屏视野，仅留可自由拖动的半透明微胶囊（轻点展开底栏，长按直开控制中心）。")
+                ) {
                     Picker("地址栏布局", selection: $model.config.addressBarPosition) {
                         ForEach(AddressBarPosition.allCases, id: \.self) { pos in
                             Text(pos.displayName).tag(pos)
                         }
                     }
                     .onChange(of: model.config.addressBarPosition) { _ in model.commitChange() }
+
+                    Toggle("浏览网页时自动隐藏地址栏", isOn: $model.config.isAutoHideBarEnabled)
+                        .onChange(of: model.config.isAutoHideBarEnabled) { _ in model.commitChange() }
 
                     Picker("默认搜索引擎", selection: $model.config.searchEngine) {
                         ForEach(SearchEngine.allCases, id: \.self) { eng in

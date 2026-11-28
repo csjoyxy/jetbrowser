@@ -427,6 +427,9 @@ struct BrowserConfig: Codable {
     static let allowedDehydrateMinutes = [0, 10, 20, 30, 60]
 
     var addressBarPosition: AddressBarPosition = .bottom
+    var autoHideAddressBar: Bool? = true
+    var floatingPillTrailing: Double? = -14.0
+    var floatingPillBottom: Double? = -18.0
     var searchEngine: SearchEngine = .google
     var customSearchTemplate: String = "https://www.google.com/search?q=%s"
     var defaultUAMode: UAMode = .safari18Mobile
@@ -446,6 +449,11 @@ struct BrowserConfig: Codable {
     var tabs: [TabItem] = []
     var siteOverrides: [String: SitePolicyOverride] = [:]
     var trustedCertFingerprints: [String: String] = [:]
+
+    var isAutoHideBarEnabled: Bool {
+        get { autoHideAddressBar ?? true }
+        set { autoHideAddressBar = newValue }
+    }
 
     static func load() -> BrowserConfig {
         let path = JBStoragePaths.configPath

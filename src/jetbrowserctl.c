@@ -955,11 +955,12 @@ static int apply_ldm_to_single_db(const char *db_path, const char *clean_domain,
     int ok = 1;
     if (!whitelisted) {
         const char *del_sql =
-            "DELETE FROM preference_values WHERE LOWER(domain) = LOWER(?) AND "
+            "DELETE FROM preference_values WHERE (LOWER(domain) = LOWER(?) OR LOWER(domain) = LOWER('www.' || ?)) AND "
             "(preference LIKE '%Lockdown%' OR preference LIKE '%CaptivePortal%');";
         sqlite3_stmt *dstmt = NULL;
         if (sqlite3_prepare_v2(db, del_sql, -1, &dstmt, NULL) == SQLITE_OK) {
             sqlite3_bind_text(dstmt, 1, clean_domain, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(dstmt, 2, clean_domain, -1, SQLITE_TRANSIENT);
             if (sqlite3_step(dstmt) != SQLITE_DONE) {
                 ok = 0;
             }

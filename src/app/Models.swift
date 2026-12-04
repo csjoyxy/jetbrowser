@@ -307,8 +307,12 @@ enum JBLockdownPolicy {
         let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !host.isEmpty, !whitelistedDomains.isEmpty else { return false }
         if whitelistedDomains.contains(host) { return true }
+        if !host.hasPrefix("www.") && whitelistedDomains.contains("www." + host) { return true }
         let labels = host.split(separator: ".").map(String.init)
-        guard labels.count >= 2 else { return false }
+        // A 1- or 2-label host (e.g. "localhost", "google.com") has no parent domain with >= 2 labels,
+        // and its exact match was already checked above. Bail out here: for 2 labels the range below
+        // would be `1...0`, which traps at runtime (EXC_BREAKPOINT on launch).
+        guard labels.count > 2 else { return false }
         // Walk parent domains requiring at least 2 labels (e.g. antigravity.google.com -> google.com)
         for start in 1...(labels.count - 2) {
             let suffix = labels[start...].joined(separator: ".")

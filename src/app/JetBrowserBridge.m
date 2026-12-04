@@ -478,6 +478,10 @@ void JBBridgeReleaseHostMemory(void) {
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+@interface WKProcessPool (JBPrivateInit)
+- (instancetype)_initWithConfiguration:(id)configuration;
+@end
+
 static WKProcessPool *JBSharedBFCacheProcessPool(void) {
     static WKProcessPool *sPool = nil;
     static dispatch_once_t onceToken;
@@ -494,7 +498,7 @@ static WKProcessPool *JBSharedBFCacheProcessPool(void) {
                             ((void (*)(id, SEL, BOOL))objc_msgSend)(poolCfg, s, YES);
                         }
                     }
-                    sPool = ((WKProcessPool *(*)(id, SEL, id))objc_msgSend)([WKProcessPool alloc], initCfgSel, poolCfg);
+                    sPool = [[WKProcessPool alloc] _initWithConfiguration:poolCfg];
                 }
             } @catch (__unused NSException *ex) {}
         }
@@ -1107,11 +1111,12 @@ static BOOL JBWriteDomainToSingleSQLiteDB(NSString *dbPath, NSString *cleanDomai
     BOOL ok = YES;
     if (!whitelisted) {
         const char *delSQL =
-            "DELETE FROM preference_values WHERE LOWER(domain) = LOWER(?) AND "
+            "DELETE FROM preference_values WHERE (LOWER(domain) = LOWER(?) OR LOWER(domain) = LOWER('www.' || ?)) AND "
             "(preference LIKE '%Lockdown%' OR preference LIKE '%CaptivePortal%');";
         sqlite3_stmt *dstmt = NULL;
         if (sqlite3_prepare_v2(db, delSQL, -1, &dstmt, NULL) == SQLITE_OK) {
             sqlite3_bind_text(dstmt, 1, cleanDomain.UTF8String, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(dstmt, 2, cleanDomain.UTF8String, -1, SQLITE_TRANSIENT);
             if (sqlite3_step(dstmt) != SQLITE_DONE) ok = NO;
         } else {
             ok = NO;

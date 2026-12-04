@@ -154,6 +154,72 @@ enum PopupPolicy: String, CaseIterable, Codable {
     }
 }
 
+enum TranslateProvider: String, CaseIterable, Codable {
+    case freeAggregator = "free_aggregator"
+    case openAICompatible = "openai_compatible"
+
+    var displayName: String {
+        switch self {
+        case .freeAggregator: return "免配置极速通道（开箱即用）"
+        case .openAICompatible: return "自定义 OpenAI 兼容接口 (LLM)"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .freeAggregator: return "免配置通道"
+        case .openAICompatible: return "OpenAI 接口"
+        }
+    }
+}
+
+enum TranslateDisplayMode: String, CaseIterable, Codable {
+    case bilingual = "bilingual"
+    case targetOnly = "replace"
+
+    var displayName: String {
+        switch self {
+        case .bilingual: return "双语对照（保留原文）"
+        case .targetOnly: return "仅显示译文（沉浸替换）"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .bilingual: return "双语对照"
+        case .targetOnly: return "仅显示译文"
+        }
+    }
+}
+
+enum TranslateTargetLanguage: String, CaseIterable, Codable {
+    case zhCN = "zh-CN"
+    case zhTW = "zh-TW"
+    case en = "en"
+    case ja = "ja"
+    case ko = "ko"
+
+    var displayName: String {
+        switch self {
+        case .zhCN: return "简体中文"
+        case .zhTW: return "繁體中文"
+        case .en: return "English"
+        case .ja: return "日本語"
+        case .ko: return "한국어"
+        }
+    }
+
+    var llmLanguageName: String {
+        switch self {
+        case .zhCN: return "Simplified Chinese (简体中文)"
+        case .zhTW: return "Traditional Chinese (繁體中文)"
+        case .en: return "English"
+        case .ja: return "Japanese (日本語)"
+        case .ko: return "Korean (한국어)"
+        }
+    }
+}
+
 enum JBLockdownPolicy {
     static let exempt = "exempt"
     static let auto = "auto"
@@ -410,6 +476,7 @@ struct SitePolicyOverride: Codable, Equatable {
     var domPurifierDisabled: Bool = false
     var webCompatDisabled: Bool = false
     var allowPopups: Bool? = nil
+    var autoTranslate: Bool? = nil
 
     var isDefault: Bool {
         uaMode == "inherit"
@@ -417,6 +484,7 @@ struct SitePolicyOverride: Codable, Equatable {
             && !domPurifierDisabled
             && !webCompatDisabled
             && (allowPopups ?? false) == false
+            && (autoTranslate ?? false) == false
     }
 }
 
@@ -481,6 +549,15 @@ struct BrowserConfig: Codable {
     var siteOverrides: [String: SitePolicyOverride] = [:]
     var trustedCertFingerprints: [String: String] = [:]
 
+    // Native Ultra-Lightweight Page Translation Settings (Optional for lossless upgrade from <= v0.1.3)
+    var translateProvider: TranslateProvider? = nil
+    var translateDisplayMode: TranslateDisplayMode? = nil
+    var translateTargetLang: TranslateTargetLanguage? = nil
+    var autoTranslateForeignPages: Bool? = nil
+    var translateOpenAIBaseURL: String? = nil
+    var translateOpenAIKey: String? = nil
+    var translateOpenAIModel: String? = nil
+
     var isAutoHideBarEnabled: Bool {
         get { autoHideAddressBar ?? true }
         set { autoHideAddressBar = newValue }
@@ -495,6 +572,47 @@ struct BrowserConfig: Codable {
             popupPolicy = newValue
             blockPopupsWithoutGesture = (newValue != .allowAll)
         }
+    }
+
+    var effectiveTranslateProvider: TranslateProvider {
+        get { translateProvider ?? .freeAggregator }
+        set { translateProvider = newValue }
+    }
+
+    var effectiveTranslateDisplayMode: TranslateDisplayMode {
+        get { translateDisplayMode ?? .bilingual }
+        set { translateDisplayMode = newValue }
+    }
+
+    var effectiveTranslateTargetLang: TranslateTargetLanguage {
+        get { translateTargetLang ?? .zhCN }
+        set { translateTargetLang = newValue }
+    }
+
+    var isAutoTranslateEnabled: Bool {
+        get { autoTranslateForeignPages ?? false }
+        set { autoTranslateForeignPages = newValue }
+    }
+
+    var effectiveOpenAIBaseURL: String {
+        get {
+            let v = (translateOpenAIBaseURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return v.isEmpty ? "https://api.openai.com/v1" : v
+        }
+        set { translateOpenAIBaseURL = newValue }
+    }
+
+    var effectiveOpenAIKey: String {
+        get { translateOpenAIKey ?? "" }
+        set { translateOpenAIKey = newValue }
+    }
+
+    var effectiveOpenAIModel: String {
+        get {
+            let v = (translateOpenAIModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return v.isEmpty ? "gpt-4o-mini" : v
+        }
+        set { translateOpenAIModel = newValue }
     }
 
     static func load() -> BrowserConfig {

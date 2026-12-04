@@ -13,6 +13,7 @@ final class BrowserSettingsBridgeModel: ObservableObject {
     @Published var isSwitchingDefaultBrowser: Bool = false
     @Published var liveTabSummary: String = ""
     @Published var statusToast: String = ""
+    @Published var isTestingTranslation: Bool = false
 
     var onApplyConfig: ((BrowserConfig) -> Void)?
     var onLockdownWhitelistChanged: (() -> Void)?
@@ -101,6 +102,23 @@ final class BrowserSettingsBridgeModel: ObservableObject {
         config.save()
         refreshSystemDiagnostics()
         onApplyConfig?(config)
+    }
+
+    func testTranslationChannel() {
+        guard !isTestingTranslation else { return }
+        commitChange()
+        isTestingTranslation = true
+        statusToast = "正在测试「\(config.effectiveTranslateProvider.shortTitle)」连通性…"
+        PageTranslationEngine.shared.probeConnectivity(config: config) { [weak self] result in
+            guard let self = self else { return }
+            self.isTestingTranslation = false
+            switch result {
+            case .success(let info):
+                self.statusToast = "连通正常 (\(info.elapsedMS) ms)：\(info.translated)"
+            case .failure(let err):
+                self.statusToast = "翻译通道测试失败：\(err.localizedDescription)"
+            }
+        }
     }
 }
 
@@ -227,6 +245,106 @@ struct BrowserSettingsSheetView: View {
                         Text("始终深色").tag("dark")
                     }
                     .onChange(of: model.config.appearanceMode) { _ in model.commitChange() }
+                }
+
+                Section(
+                    header: Text("原生超轻量网页翻译引擎"),
+                    footer: Text("不点翻译时 0 MB 内存开销：轻点地址栏右侧气泡图标即可一键翻译/还原网页，长按该图标可实时切换「双语对照」与「仅显示译文」。原生 URLSession 免受网页 CSP 跨域拦截，代码块与命令参数自动原样保留。")
+                ) {
+                    Picker("翻译服务通道", selection: $model.config.effectiveTranslateProvider) {
+                        ForEach(TranslateProvider.allCases, id: \.self) { prov in
+                            Text(prov.displayName).tag(prov)
+                        }
+                    }
+                    .onChange(of: model.config.effectiveTranslateProvider) { _ in model.commitChange() }
+
+                    Picker("默认显示样式", selection: $model.config.effectiveTranslateDisplayMode) {
+                        ForEach(TranslateDisplayMode.allCases, id: \.self) { dm in
+                            Text(dm.displayName).tag(dm)
+                        }
+                    }
+                    .onChange(of: model.config.effectiveTranslateDisplayMode) { _ in model.commitChange() }
+
+                    Picker("目标翻译语言", selection: $model.config.effectiveTranslateTargetLang) {
+                        ForEach(TranslateTargetLanguage.allCases, id: \.self) { lang in
+                            Text(lang.displayName).tag(lang)
+                        }
+                    }
+                    .onChange(of: model.config.effectiveTranslateTargetLang) { _ in model.commitChange() }
+
+                    Toggle("自动检测并翻译外文网页", isOn: $model.config.isAutoTranslateEnabled)
+                        .onChange(of: model.config.isAutoTranslateEnabled) { _ in model.commitChange() }
+
+                    if model.config.effectiveTranslateProvider == .openAICompatible {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("API Base URL")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(.secondary)
+                            TextField(
+                                "https://api.openai.com/v1",
+                                text: Binding(
+                                    get: { model.config.translateOpenAIBaseURL ?? "https://api.openai.com/v1" },
+                                    set: { val in
+                                        model.config.translateOpenAIBaseURL = val
+                                        model.commitChange()
+                                    }
+                                )
+                            )
+                            .font(.system(size: 13.5, design: .monospaced))
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("API Key（仅保存在本机沙盒外私有目录）")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(.secondary)
+                            SecureField(
+                                "sk-...",
+                                text: Binding(
+                                    get: { model.config.translateOpenAIKey ?? "" },
+                                    set: { val in
+                                        model.config.translateOpenAIKey = val
+                                        model.commitChange()
+                                    }
+                                )
+                            )
+                            .font(.system(size: 13.5, design: .monospaced))
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("模型名称 (Model)")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(.secondary)
+                            TextField(
+                                "gpt-4o-mini / deepseek-chat",
+                                text: Binding(
+                                    get: { model.config.translateOpenAIModel ?? "gpt-4o-mini" },
+                                    set: { val in
+                                        model.config.translateOpenAIModel = val
+                                        model.commitChange()
+                                    }
+                                )
+                            )
+                            .font(.system(size: 13.5, design: .monospaced))
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                        }
+                    }
+
+                    Button(action: {
+                        model.testTranslationChannel()
+                    }) {
+                        HStack {
+                            Image(systemName: model.isTestingTranslation ? "hourglass" : "bolt.horizontal.circle.fill")
+                                .foregroundColor(.blue)
+                            Text(model.isTestingTranslation ? "正在测试翻译通道…" : "一键测试当前翻译通道连通性")
+                                .font(.system(size: 14, weight: .semibold))
+                        }
+                    }
+                    .disabled(model.isTestingTranslation)
                 }
 
                 Section(

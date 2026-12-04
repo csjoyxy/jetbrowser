@@ -53,6 +53,7 @@ jobs:
             app/Logger.swift \
             app/Models.swift \
             app/WebCompatEngine.swift \
+            app/PageTranslationEngine.swift \
             app/BookmarkSyncEngine.swift \
             app/UserscriptManager.swift \
             app/DOMPurifier.swift \

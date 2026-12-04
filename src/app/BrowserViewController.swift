@@ -514,6 +514,18 @@ final class BrowserViewController: UIViewController,
         addressBar.onTapAddress = { [weak self] in
             self?.presentAddressOmnibar()
         }
+        addressBar.onTapTranslate = { [weak self] in
+            self?.togglePageTranslationOnCurrentTab()
+        }
+        addressBar.onSelectTranslateMode = { [weak self] mode in
+            self?.switchPageTranslationModeOnCurrentTab(to: mode)
+        }
+        addressBar.onRestoreOriginal = { [weak self] in
+            self?.restorePageTranslationOnCurrentTab()
+        }
+        addressBar.onToggleTranslateProvider = { [weak self] in
+            self?.toggleTranslateProviderQuick()
+        }
         addressBar.onTapReloadOrStop = { [weak self] in
             guard let self = self, let wv = self.currentWebView else { return }
             self.errorOverlay.isHidden = true
@@ -800,6 +812,7 @@ final class BrowserViewController: UIViewController,
         ucc.add(proxy, name: UserscriptManager.messageHandlerName)
         ucc.add(proxy, name: WebCompatEngine.interactionMessageHandlerName)
         ucc.add(proxy, name: WebCompatEngine.cssFetchMessageHandlerName)
+        ucc.add(proxy, name: PageTranslationEngine.messageHandlerName)
         injectConfiguredScriptsAndRules(into: ucc, forURL: tab.urlString)
         wkConfig.userContentController = ucc
 
@@ -879,12 +892,14 @@ final class BrowserViewController: UIViewController,
     private func destroyWebView(forTabId id: String) {
         kvoTokens.removeValue(forKey: id)?.forEach { $0.invalidate() }
         guard let wv = webViews.removeValue(forKey: id) else { return }
+        PageTranslationEngine.shared.removeWebView(wv)
         wv.stopLoading()
         wv.navigationDelegate = nil
         wv.uiDelegate = nil
         wv.configuration.userContentController.removeScriptMessageHandler(forName: UserscriptManager.messageHandlerName)
         wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.interactionMessageHandlerName)
         wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.cssFetchMessageHandlerName)
+        wv.configuration.userContentController.removeScriptMessageHandler(forName: PageTranslationEngine.messageHandlerName)
         wv.configuration.userContentController.removeAllUserScripts()
         wv.configuration.userContentController.removeAllContentRuleLists()
         JBBridgeTrimWebViewMemory(wv, true, true)
@@ -1018,6 +1033,8 @@ final class BrowserViewController: UIViewController,
         }
         let wv = webViews[tab.id]
         let urlStr = tab.isStartPage ? "" : (wv?.url?.absoluteString ?? tab.urlString)
+        let isTranslated = PageTranslationEngine.shared.isTranslated(webView: wv)
+        let activeMode = PageTranslationEngine.shared.activeMode(for: wv, fallback: config.effectiveTranslateDisplayMode)
         addressBar.updateState(
             urlString: urlStr,
             space: config.activeSpace,
@@ -1025,7 +1042,10 @@ final class BrowserViewController: UIViewController,
             canGoForward: wv?.canGoForward ?? false,
             isLoading: wv?.isLoading ?? false,
             progress: wv?.estimatedProgress ?? 0,
-            tabCount: spaceTabs.count
+            tabCount: spaceTabs.count,
+            isPageTranslated: isTranslated,
+            translateMode: activeMode,
+            translateProvider: config.effectiveTranslateProvider
         )
     }
 
@@ -1506,6 +1526,11 @@ final class BrowserViewController: UIViewController,
             siteOverrides: config.siteOverrides
         )
         let toggleUATarget: UAMode = (curUA == .desktopMac) ? .safari18Mobile : .desktopMac
+        let isPageTranslated = hasLivePage && PageTranslationEngine.shared.isTranslated(webView: wv)
+        let curTranslateMode = PageTranslationEngine.shared.activeMode(
+            for: wv,
+            fallback: config.effectiveTranslateDisplayMode
+        )
 
         let tiles: [JBGlassTileItem] = [
             JBGlassTileItem(
@@ -1530,6 +1555,16 @@ final class BrowserViewController: UIViewController,
                 }
             },
             JBGlassTileItem(
+                symbol: isPageTranslated ? "character.bubble.fill" : "character.bubble",
+                title: isPageTranslated ? "还原原文" : "网页翻译",
+                subtitle: isPageTranslated ? "当前\(curTranslateMode.shortTitle)" : curTranslateMode.shortTitle,
+                tint: .systemBlue,
+                isActive: isPageTranslated,
+                isEnabled: hasLivePage
+            ) { [weak self] in
+                self?.togglePageTranslationOnCurrentTab()
+            },
+            JBGlassTileItem(
                 symbol: curUA == .desktopMac ? "desktopcomputer" : "iphone",
                 title: curUA == .desktopMac ? "桌面模式" : "移动模式",
                 subtitle: curUA == .desktopMac ? "切回移动" : "切换桌面",
@@ -1543,22 +1578,11 @@ final class BrowserViewController: UIViewController,
                 symbol: "doc.text.magnifyingglass",
                 title: "页内查找",
                 subtitle: "高亮定位",
-                tint: .systemBlue,
+                tint: .systemTeal,
                 isActive: !findBar.isHidden,
                 isEnabled: hasLivePage
             ) { [weak self] in
                 self?.findBar.activate()
-            },
-            JBGlassTileItem(
-                symbol: isAddressBarMinimized ? "rectangle.bottomthird.inset.filled" : "chevron.down.circle.fill",
-                title: isAddressBarMinimized ? "展开底栏" : "收缩底栏",
-                subtitle: isAddressBarMinimized ? "完整工具栏" : "极窄域名条",
-                tint: .systemTeal,
-                isActive: isAddressBarMinimized,
-                isEnabled: hasLivePage && config.addressBarPosition == .bottom
-            ) { [weak self] in
-                guard let self = self else { return }
-                self.setAddressBarMinimized(!self.isAddressBarMinimized, animated: true)
             }
         ]
 
@@ -1573,6 +1597,8 @@ final class BrowserViewController: UIViewController,
             let siteForcedLockdown = (curSiteLockdown == JBLockdownPolicy.enforce)
             let nextSiteLockdown = siteForcedLockdown ? JBLockdownPolicy.inherit : JBLockdownPolicy.enforce
             let siteAllowsPopups = config.siteOverrides[host]?.allowPopups ?? false
+            let siteAutoTrans = config.siteOverrides[host]?.autoTranslate ?? false
+            let flippedTransMode: TranslateDisplayMode = (curTranslateMode == .bilingual) ? .targetOnly : .bilingual
 
             var pageRows: [JBGlassRowItem] = [
                 JBGlassRowItem(
@@ -1582,6 +1608,23 @@ final class BrowserViewController: UIViewController,
                     trailingText: host
                 ) { [weak self] in
                     self?.currentWebView?.reload()
+                },
+                JBGlassRowItem(
+                    symbol: "text.bubble.fill",
+                    tint: .systemBlue,
+                    title: "切换翻译显示样式",
+                    trailingText: "\(curTranslateMode.shortTitle) → \(flippedTransMode.shortTitle)"
+                ) { [weak self] in
+                    self?.switchPageTranslationModeOnCurrentTab(to: flippedTransMode)
+                },
+                JBGlassRowItem(
+                    symbol: "globe",
+                    tint: .systemTeal,
+                    title: "此域名自动翻译外文",
+                    trailingText: siteAutoTrans ? "自动翻译" : "手动触发",
+                    isSelected: siteAutoTrans
+                ) { [weak self] in
+                    self?.setSiteAutoTranslate(host: host, enabled: !siteAutoTrans)
                 },
                 JBGlassRowItem(
                     symbol: "square.and.arrow.up",
@@ -1627,6 +1670,19 @@ final class BrowserViewController: UIViewController,
                     self?.setSiteLockdown(host: host, policy: nextSiteLockdown)
                 }
             ]
+
+            if config.addressBarPosition == .bottom {
+                pageRows.append(
+                    JBGlassRowItem(
+                        symbol: isAddressBarMinimized ? "rectangle.bottomthird.inset.filled" : "chevron.down.circle.fill",
+                        tint: .systemTeal,
+                        title: isAddressBarMinimized ? "展开底部完整地址栏" : "收缩底栏为极窄域名条"
+                    ) { [weak self] in
+                        guard let self = self else { return }
+                        self.setAddressBarMinimized(!self.isAddressBarMinimized, animated: true)
+                    }
+                )
+            }
 
             if curUA != .nativeIOS16 {
                 pageRows.append(
@@ -1708,6 +1764,109 @@ final class BrowserViewController: UIViewController,
             sections: sections
         )
         present(sheet, animated: false)
+    }
+
+    private func togglePageTranslationOnCurrentTab() {
+        guard currentTab?.isStartPage == false, let wv = currentWebView else { return }
+        PageTranslationEngine.shared.toggleTranslation(on: wv, config: config) { [weak self] active, msg in
+            guard let self = self else { return }
+            self.refreshAddressBarState()
+            if let msg = msg, !msg.isEmpty {
+                JBToastBanner.show(
+                    in: self.view,
+                    message: msg,
+                    symbol: active ? "character.bubble.fill" : "arrow.uturn.backward.circle.fill",
+                    tint: active ? .systemBlue : .secondaryLabel
+                )
+            }
+        }
+    }
+
+    private func switchPageTranslationModeOnCurrentTab(to mode: TranslateDisplayMode) {
+        config.effectiveTranslateDisplayMode = mode
+        config.save()
+        guard currentTab?.isStartPage == false, let wv = currentWebView else {
+            refreshAddressBarState()
+            return
+        }
+        PageTranslationEngine.shared.switchDisplayMode(on: wv, to: mode, config: config) { [weak self] active, msg in
+            guard let self = self else { return }
+            self.refreshAddressBarState()
+            if let msg = msg, !msg.isEmpty {
+                JBToastBanner.show(
+                    in: self.view,
+                    message: msg,
+                    symbol: active ? "character.bubble.fill" : "exclamationmark.triangle.fill",
+                    tint: active ? .systemBlue : .systemOrange
+                )
+            }
+        }
+    }
+
+    private func restorePageTranslationOnCurrentTab() {
+        guard let wv = currentWebView else { return }
+        PageTranslationEngine.shared.restoreOriginal(on: wv) { [weak self] in
+            guard let self = self else { return }
+            self.refreshAddressBarState()
+            JBToastBanner.show(in: self.view, message: "已还原网页原文", symbol: "arrow.uturn.backward.circle.fill")
+        }
+    }
+
+    private func toggleTranslateProviderQuick() {
+        let next: TranslateProvider = (config.effectiveTranslateProvider == .freeAggregator)
+            ? .openAICompatible
+            : .freeAggregator
+        if next == .openAICompatible && config.effectiveOpenAIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            JBToastBanner.show(
+                in: view,
+                message: "请先在「设置 → 网页翻译引擎」填写 OpenAI API Key",
+                symbol: "key.fill",
+                tint: .systemOrange
+            )
+            presentGlobalSettings()
+            return
+        }
+        config.effectiveTranslateProvider = next
+        config.save()
+        refreshAddressBarState()
+        if let wv = currentWebView, PageTranslationEngine.shared.isTranslated(webView: wv) {
+            let curMode = PageTranslationEngine.shared.activeMode(for: wv, fallback: config.effectiveTranslateDisplayMode)
+            PageTranslationEngine.shared.restoreOriginal(on: wv) { [weak self, weak wv] in
+                guard let self = self, let wv = wv else { return }
+                PageTranslationEngine.shared.activateTranslation(on: wv, mode: curMode, config: self.config) { [weak self] _, _ in
+                    self?.refreshAddressBarState()
+                }
+            }
+        }
+        JBToastBanner.show(
+            in: view,
+            message: "已切换为「\(next.shortTitle)」",
+            symbol: "bolt.horizontal.circle.fill",
+            tint: .systemBlue
+        )
+    }
+
+    private func setSiteAutoTranslate(host: String, enabled: Bool) {
+        guard !host.isEmpty else { return }
+        var ov = config.siteOverrides[host] ?? SitePolicyOverride()
+        ov.autoTranslate = enabled ? true : nil
+        config.siteOverrides[host] = ov.isDefault ? nil : ov
+        config.save()
+        if enabled, let wv = currentWebView, !PageTranslationEngine.shared.isTranslated(webView: wv) {
+            PageTranslationEngine.shared.activateTranslation(
+                on: wv,
+                mode: config.effectiveTranslateDisplayMode,
+                config: config
+            ) { [weak self] _, _ in
+                self?.refreshAddressBarState()
+            }
+        }
+        JBToastBanner.show(
+            in: view,
+            message: enabled ? "已开启 \(host) 自动外文翻译" : "\(host) 已恢复手动触发翻译",
+            symbol: "globe",
+            tint: enabled ? .systemTeal : .systemBlue
+        )
     }
 
     private func setSiteUAMode(host: String, mode: UAMode) {
@@ -1966,6 +2125,7 @@ final class BrowserViewController: UIViewController,
             guard let self = self else { return }
             let barChanged = (self.config.addressBarPosition != updated.addressBarPosition)
             let lockdownPolicyChanged = (self.config.lockdownGlobalPolicy != updated.lockdownGlobalPolicy)
+            let transModeChanged = (self.config.effectiveTranslateDisplayMode != updated.effectiveTranslateDisplayMode)
             self.config = updated
             self.applyAppearanceStyle()
             self.syncGlobalLockdownPolicy()
@@ -1978,6 +2138,16 @@ final class BrowserViewController: UIViewController,
             self.refreshRuleListsOnLiveWebViews()
             if lockdownPolicyChanged, let wv = self.currentWebView {
                 wv.reload()
+            } else if transModeChanged,
+                      let wv = self.currentWebView,
+                      PageTranslationEngine.shared.isTranslated(webView: wv) {
+                PageTranslationEngine.shared.switchDisplayMode(
+                    on: wv,
+                    to: updated.effectiveTranslateDisplayMode,
+                    config: updated
+                ) { [weak self] _, _ in
+                    self?.refreshAddressBarState()
+                }
             }
             self.refreshAddressBarState()
         }
@@ -2150,6 +2320,26 @@ final class BrowserViewController: UIViewController,
 
         if message.name == WebCompatEngine.cssFetchMessageHandlerName {
             handleNativeCSSFetchMessage(message)
+            return
+        }
+
+        if message.name == PageTranslationEngine.messageHandlerName {
+            PageTranslationEngine.shared.handleScriptMessage(
+                message,
+                config: config,
+                onStateChanged: { [weak self] in
+                    self?.refreshAddressBarState()
+                },
+                onErrorToast: { [weak self] errMsg in
+                    guard let self = self else { return }
+                    JBToastBanner.show(
+                        in: self.view,
+                        message: errMsg,
+                        symbol: "exclamationmark.triangle.fill",
+                        tint: .systemOrange
+                    )
+                }
+            )
             return
         }
 
@@ -2346,6 +2536,7 @@ final class BrowserViewController: UIViewController,
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         UserscriptManager.shared.resetMenuCommands(for: webView)
+        PageTranslationEngine.shared.resetState(for: webView)
         if webView === currentWebView {
             errorOverlay.isHidden = true
             refreshAddressBarState()
@@ -2375,6 +2566,9 @@ setTimeout(function() {
 """
                 webView.evaluateJavaScript(js, in: nil, in: .page, completionHandler: nil)
             }
+        }
+        PageTranslationEngine.shared.probeAndAutoTranslateIfNeeded(on: webView, config: config) { [weak self] in
+            self?.refreshAddressBarState()
         }
         if webView === currentWebView {
             applyForegroundJetsamProtectionSoon()

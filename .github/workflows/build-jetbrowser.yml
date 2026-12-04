@@ -22,6 +22,9 @@ jobs:
       - name: Install ldid
         run: brew install ldid
 
+      - name: Regression test (JBLockdownPolicy.isHostWhitelisted)
+        run: bash scripts/test-lockdown-whitelist.sh
+
       - name: Inject git commit into Info.plist
         run: |
           COMMIT="$(git rev-parse --short=7 HEAD)"

@@ -599,6 +599,12 @@ struct BrowserConfig: Codable {
     var translateOpenAIBaseURL: String? = nil
     var translateOpenAIKey: String? = nil
     var translateOpenAIModel: String? = nil
+    var logLevel: String? = JBLogLevel.verbose.rawValue
+
+    var effectiveLogLevel: JBLogLevel {
+        get { JBLogLevel.normalize(logLevel) }
+        set { logLevel = newValue.rawValue }
+    }
 
     var effectiveCustomWhitelist: [String] {
         get {
@@ -679,6 +685,7 @@ struct BrowserConfig: Codable {
            var decoded = try? JSONDecoder().decode(BrowserConfig.self, from: data) {
             let needsSave = (decoded.lockdownDefaultAutoV014Applied != true)
             decoded.sanitizeAfterLoad()
+            JBLogger.shared.setLevel(decoded.effectiveLogLevel)
             if needsSave {
                 decoded.save()
             }
@@ -686,6 +693,7 @@ struct BrowserConfig: Codable {
         }
         var fresh = BrowserConfig()
         fresh.sanitizeAfterLoad()
+        JBLogger.shared.setLevel(fresh.effectiveLogLevel)
         fresh.save()
         return fresh
     }
@@ -696,6 +704,7 @@ struct BrowserConfig: Codable {
             lockdownDefaultAutoV014Applied = true
         }
         lockdownGlobalPolicy = JBLockdownPolicy.normalizeGlobal(lockdownGlobalPolicy)
+        logLevel = JBLogLevel.normalize(logLevel).rawValue
         if !BrowserConfig.allowedDehydrateMinutes.contains(idleDehydrateMinutes) {
             idleDehydrateMinutes = 20
         }
@@ -722,6 +731,8 @@ struct BrowserConfig: Codable {
 
     func save() {
         var snapshot = self
+        snapshot.logLevel = effectiveLogLevel.rawValue
+        JBLogger.shared.setLevel(effectiveLogLevel)
         snapshot.tabs.removeAll { $0.space == .incognito }
         if snapshot.activeSpace == .incognito {
             snapshot.activeSpace = .standard

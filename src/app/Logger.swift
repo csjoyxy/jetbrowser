@@ -87,11 +87,24 @@ enum JBStoragePaths {
     }
 }
 
+enum JBLogLevel: String, CaseIterable {
+    case off = "off"
+    case standard = "standard"
+    case verbose = "verbose"
+
+    static func normalize(_ raw: String?) -> JBLogLevel {
+        guard let raw = raw, let lv = JBLogLevel(rawValue: raw) else { return .verbose }
+        return lv
+    }
+}
+
 final class JBLogger {
     static let shared = JBLogger()
 
     private let queue = DispatchQueue(label: "com.lili.jetbrowser.logger", qos: .utility)
+    private let levelLock = NSLock()
     private let maxFileBytes: UInt64 = 256 * 1024
+    private var levelFlag: JBLogLevel = .verbose
     private var enabledFlag: Bool = true
     private let formatter: DateFormatter = {
         let df = DateFormatter()
@@ -112,13 +125,27 @@ final class JBLogger {
         (JBStoragePaths.effectiveDir() as NSString).appendingPathComponent("jetbrowser.prev.log")
     }
 
-    func setEnabled(_ enabled: Bool) {
+    func currentLevel() -> JBLogLevel {
+        levelLock.lock()
+        let lv = levelFlag
+        levelLock.unlock()
+        return lv
+    }
+
+    func setLevel(_ level: JBLogLevel) {
+        levelLock.lock()
+        levelFlag = level
+        enabledFlag = (level != .off)
+        levelLock.unlock()
         queue.async {
-            self.enabledFlag = enabled
-            if enabled {
+            if level != .off {
                 self.ensureLogFileReadyOnQueue()
             }
         }
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        setLevel(enabled ? .verbose : .off)
     }
 
     private func ensureLogFileReadyOnQueue() {
@@ -129,10 +156,15 @@ final class JBLogger {
         }
     }
 
-    func log(_ tag: String, _ message: String) {
+    func log(_ tag: String, _ message: String, verboseOnly: Bool = false) {
+        let lv = currentLevel()
+        if lv == .off || (verboseOnly && lv != .verbose) {
+            return
+        }
         let now = Date()
         queue.async {
-            guard self.enabledFlag else { return }
+            let activeLv = self.currentLevel()
+            if activeLv == .off || (verboseOnly && activeLv != .verbose) { return }
             self.ensureLogFileReadyOnQueue()
             let path = JBLogger.logFilePath
             let fm = FileManager.default
@@ -215,4 +247,8 @@ final class JBLogger {
 
 func JBLog(_ tag: String, _ message: String) {
     JBLogger.shared.log(tag, message)
+}
+
+func JBLogVerbose(_ tag: String, _ message: String) {
+    JBLogger.shared.log(tag, message, verboseOnly: true)
 }

@@ -529,14 +529,23 @@ void JBBridgeConfigureBFCachePreferences(WKPreferences *prefs) {
 
 // MARK: - Unlock Hidden Stable WebKit Experimental & Internal Features
 
+static NSArray<NSString *> *sLastUnlockedFeatureKeys = nil;
+
+NSArray<NSString *> *JBBridgeLastUnlockedExperimentalFeatureKeys(void) {
+    @synchronized([WKPreferences class]) {
+        return sLastUnlockedFeatureKeys ?: @[];
+    }
+}
+
 NSInteger JBBridgeUnlockExperimentalWebKitFeatures(WKPreferences *prefs) {
     if (!prefs) return 0;
 
     static NSSet<NSString *> *sTargetKeys = nil;
     static dispatch_once_t onceKeys;
     dispatch_once(&onceKeys, ^{
+        // Keep production-stable or beneficial WebKit features while excluding unfinished iOS 16.4
+        // flags that conflict with WebCompatEngine or break Angular/Gemini async hydration.
         sTargetKeys = [NSSet setWithArray:@[
-            @"RequestIdleCallback",
             @"OffscreenCanvas",
             @"OffscreenCanvasInWorkers",
             @"CSSSubgrid",
@@ -545,14 +554,6 @@ NSInteger JBBridgeUnlockExperimentalWebKitFeatures(WKPreferences *prefs) {
             @"WebCodecs",
             @"ImportMaps",
             @"ConstructableStylesheets",
-            @"BroadcastChannelOriginPartitioning",
-            @"HTMLPopoverAttribute",
-            @"PopoverAttribute",
-            @"CSSNesting",
-            @"CSSScopedStyle",
-            @"CSSScopeAtRule",
-            @"CSSLightDark",
-            @"CSSStartingStyle",
             @"CSSRelativeColorSyntax",
             @"LazyImageLoading",
             @"StorageAccessAPI",
@@ -621,6 +622,11 @@ NSInteger JBBridgeUnlockExperimentalWebKitFeatures(WKPreferences *prefs) {
                 }
             }
         }
+    }
+
+    NSArray<NSString *> *sortedKeys = [[alreadyEnabled allObjects] sortedArrayUsingSelector:@selector(compare:)];
+    @synchronized([WKPreferences class]) {
+        sLastUnlockedFeatureKeys = sortedKeys;
     }
 
     return unlockedCount;

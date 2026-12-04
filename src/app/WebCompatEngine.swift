@@ -4,6 +4,7 @@ import WebKit
 enum WebCompatEngine {
     static let interactionMessageHandlerName = "jbInteraction"
     static let cssFetchMessageHandlerName = "jbCSSFetch"
+    static let diagnosticMessageHandlerName = "jbDiag"
     static let safari18MobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1"
     static let safari18DesktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15"
 
@@ -1825,6 +1826,78 @@ enum WebCompatEngine {
     if (document.documentElement) scanSubtree(document.documentElement);
     syncExplicitColorScheme();
   }, { once: true });
+})();
+"""#
+
+    static func makeDiagnosticUserScript() -> WKUserScript {
+        return WKUserScript(
+            source: diagnosticJavaScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true,
+            in: .page
+        )
+    }
+
+    private static let diagnosticJavaScript = #"""
+(() => {
+  'use strict';
+  if (window.__jbDiagInstalled) return;
+  window.__jbDiagInstalled = true;
+
+  var sent = 0;
+  var maxCount = 8;
+
+  function sanitizeSource(raw) {
+    try {
+      if (!raw || typeof raw !== 'string') return '';
+      if (/^(https?:)?\/\//i.test(raw)) {
+        var u = new URL(raw, location.href);
+        return (u.host || '') + (u.pathname || '/');
+      }
+      var qIdx = raw.indexOf('?');
+      return qIdx >= 0 ? raw.slice(0, qIdx) : raw;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function postDiag(kind, msg, src, line, col) {
+    try {
+      if (sent >= maxCount) return;
+      var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.jbDiag;
+      if (!handler) return;
+      sent += 1;
+      var text = String(msg || '').slice(0, 240);
+      handler.postMessage({
+        kind: String(kind || 'error'),
+        msg: text,
+        src: sanitizeSource(src),
+        line: Number(line) || 0,
+        col: Number(col) || 0
+      });
+    } catch (_) {}
+  }
+
+  try {
+    window.addEventListener('error', function(e) {
+      try {
+        if (!e) return;
+        var msg = e.message || (e.error && e.error.message) || '';
+        if (!msg) return;
+        postDiag('error', msg, e.filename || '', e.lineno || 0, e.colno || 0);
+      } catch (_) {}
+    });
+  } catch (_) {}
+
+  try {
+    window.addEventListener('unhandledrejection', function(e) {
+      try {
+        var reason = e && e.reason;
+        var msg = (reason && typeof reason === 'object' && reason.message) ? reason.message : String(reason || 'UnhandledRejection');
+        postDiag('rejection', msg, location.pathname || '/', 0, 0);
+      } catch (_) {}
+    });
+  } catch (_) {}
 })();
 """#
 }

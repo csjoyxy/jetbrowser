@@ -623,6 +623,18 @@ struct BrowserSettingsSheetView: View {
                         model.onClearStandardCache?()
                         model.statusToast = "已清理网页离线与图片缓存"
                     }
+                    Picker("诊断日志详细程度", selection: Binding(
+                        get: { model.config.effectiveLogLevel },
+                        set: { newLevel in
+                            model.config.effectiveLogLevel = newLevel
+                            JBLogger.shared.setLevel(newLevel)
+                            model.commitChange()
+                        }
+                    )) {
+                        Text("详细诊断（初期推荐）").tag(JBLogLevel.verbose)
+                        Text("标准精简").tag(JBLogLevel.standard)
+                        Text("关闭日志").tag(JBLogLevel.off)
+                    }
                     Button("查看运行与诊断日志 (jetbrowser.log)") {
                         JBLogger.shared.readCombinedLogs { txt in
                             logText = txt.isEmpty ? "(暂无日志)" : txt

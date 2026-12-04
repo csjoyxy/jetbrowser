@@ -46,6 +46,7 @@ FOUNDATION_EXPORT void JBBridgeReleaseHostMemory(void);
 FOUNDATION_EXPORT void JBBridgeAttachSharedBFCacheProcessPool(WKWebViewConfiguration * _Nullable config);
 FOUNDATION_EXPORT void JBBridgeConfigureBFCachePreferences(WKPreferences * _Nullable prefs);
 FOUNDATION_EXPORT NSInteger JBBridgeUnlockExperimentalWebKitFeatures(WKPreferences * _Nullable prefs);
+FOUNDATION_EXPORT NSArray<NSString *> *JBBridgeLastUnlockedExperimentalFeatureKeys(void);
 FOUNDATION_EXPORT void JBBridgeConfigureWebViewModernExtras(WKWebView * _Nullable webView);
 
 FOUNDATION_EXPORT NSString *JBBridgeResolveDataContainerPath(void);

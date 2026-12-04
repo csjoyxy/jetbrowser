@@ -279,6 +279,7 @@ final class BrowserViewController: UIViewController,
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
+        JBLogger.shared.setLevel(config.effectiveLogLevel)
 
         syncGlobalLockdownPolicy()
         JBBridgeRegisterLockdownConfigChangedHandler { [weak self] in
@@ -1026,6 +1027,8 @@ final class BrowserViewController: UIViewController,
         ])
     }
 
+    private static var didLogUnlockedWebKitFeatures = false
+
     private func buildWebView(for tab: TabItem, inheritedConfiguration: WKWebViewConfiguration? = nil) -> WKWebView {
         let wkConfig = inheritedConfiguration ?? WKWebViewConfiguration()
         if inheritedConfiguration == nil {
@@ -1046,6 +1049,11 @@ final class BrowserViewController: UIViewController,
             if count > unlockedWebKitFeaturesCount {
                 unlockedWebKitFeaturesCount = count
             }
+            if !BrowserViewController.didLogUnlockedWebKitFeatures {
+                BrowserViewController.didLogUnlockedWebKitFeatures = true
+                let keys = JBBridgeLastUnlockedExperimentalFeatureKeys().joined(separator: ", ")
+                JBLog("WEBKIT", "Unlocked \(count) features: [\(keys)]")
+            }
         }
 
         let ucc = WKUserContentController()
@@ -1053,6 +1061,7 @@ final class BrowserViewController: UIViewController,
         ucc.add(proxy, name: UserscriptManager.messageHandlerName)
         ucc.add(proxy, name: WebCompatEngine.interactionMessageHandlerName)
         ucc.add(proxy, name: WebCompatEngine.cssFetchMessageHandlerName)
+        ucc.add(proxy, name: WebCompatEngine.diagnosticMessageHandlerName)
         ucc.add(proxy, name: PageTranslationEngine.messageHandlerName)
         injectConfiguredScriptsAndRules(into: ucc, forURL: tab.urlString)
         wkConfig.userContentController = ucc
@@ -1098,6 +1107,10 @@ final class BrowserViewController: UIViewController,
     private func injectConfiguredScriptsAndRules(into ucc: WKUserContentController, forURL urlString: String?) {
         ucc.removeAllUserScripts()
         ucc.removeAllContentRuleLists()
+
+        if config.effectiveLogLevel == .verbose {
+            ucc.addUserScript(WebCompatEngine.makeDiagnosticUserScript())
+        }
 
         let host = JBURLHelper.hostKey(urlString)
         let compatDisabledForSite = (!host.isEmpty && (config.siteOverrides[host]?.webCompatDisabled == true))
@@ -1163,6 +1176,7 @@ final class BrowserViewController: UIViewController,
         wv.configuration.userContentController.removeScriptMessageHandler(forName: UserscriptManager.messageHandlerName)
         wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.interactionMessageHandlerName)
         wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.cssFetchMessageHandlerName)
+        wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.diagnosticMessageHandlerName)
         wv.configuration.userContentController.removeScriptMessageHandler(forName: PageTranslationEngine.messageHandlerName)
         wv.configuration.userContentController.removeAllUserScripts()
         wv.configuration.userContentController.removeAllContentRuleLists()
@@ -2144,6 +2158,18 @@ final class BrowserViewController: UIViewController,
                         self?.setSiteUAMode(host: host, mode: .nativeIOS16)
                     }
                 )
+            } else {
+                let restoreMode: UAMode = (config.defaultUAMode == .nativeIOS16) ? .safari18Mobile : config.defaultUAMode
+                pageRows.append(
+                    JBGlassRowItem(
+                        symbol: "iphone.radiowaves.left.and.right",
+                        tint: .systemIndigo,
+                        title: "此域名恢复伪装 UA",
+                        trailingText: "→ \(restoreMode.shortLabel)"
+                    ) { [weak self] in
+                        self?.setSiteUAMode(host: host, mode: restoreMode)
+                    }
+                )
             }
             sections.append(pageRows)
 
@@ -2576,6 +2602,7 @@ final class BrowserViewController: UIViewController,
             let lockdownPolicyChanged = (self.config.lockdownGlobalPolicy != updated.lockdownGlobalPolicy)
             let transModeChanged = (self.config.effectiveTranslateDisplayMode != updated.effectiveTranslateDisplayMode)
             self.config = updated
+            JBLogger.shared.setLevel(updated.effectiveLogLevel)
             self.applyAppearanceStyle()
             self.syncGlobalLockdownPolicy()
             if !updated.isAutoHideBarEnabled || updated.addressBarPosition != .bottom {
@@ -2780,6 +2807,18 @@ final class BrowserViewController: UIViewController,
             return
         }
 
+        if message.name == WebCompatEngine.diagnosticMessageHandlerName {
+            guard let dict = message.body as? [String: Any] else { return }
+            let host = JBURLHelper.hostKey(message.webView?.url?.absoluteString)
+            let kind = (dict["kind"] as? String) ?? "error"
+            let src = (dict["src"] as? String) ?? ""
+            let line = (dict["line"] as? NSNumber)?.intValue ?? 0
+            let col = (dict["col"] as? NSNumber)?.intValue ?? 0
+            let msg = (dict["msg"] as? String) ?? ""
+            JBLogVerbose("WEB-ERR", "host=\(host) kind=\(kind) src=\(src):\(line):\(col) msg=\(msg)")
+            return
+        }
+
         if message.name == PageTranslationEngine.messageHandlerName {
             PageTranslationEngine.shared.handleScriptMessage(
                 message,
@@ -2914,6 +2953,13 @@ final class BrowserViewController: UIViewController,
 
             let enforceLockdown = shouldEnforceLockdown(forURL: url.absoluteString)
             JBBridgeApplyWebpageLockdownPreference(preferences, enforceLockdown)
+
+            if (navigationAction.targetFrame?.isMainFrame ?? true) && (scheme == "http" || scheme == "https") {
+                JBLogVerbose(
+                    "NAV",
+                    "url=\(JBLogger.maskURL(url)) ua=\(uaMode.rawValue) lockdown=\(enforceLockdown) compat=\(config.webCompatEnabled) exp=\(config.unlockExperimentalWebKit)"
+                )
+            }
         }
 
         decisionHandler(.allow, preferences)
@@ -3041,11 +3087,19 @@ setTimeout(function() {
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
-        handleWebLoadError(webView: webView, error: error as NSError)
+        let nsErr = error as NSError
+        if !(nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled) {
+            JBLogVerbose("NAV-FAIL", "stage=provisional url=\(JBLogger.maskURL(webView.url)) code=\(nsErr.code) domain=\(nsErr.domain) err=\(error.localizedDescription)")
+        }
+        handleWebLoadError(webView: webView, error: nsErr)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
-        handleWebLoadError(webView: webView, error: error as NSError)
+        let nsErr = error as NSError
+        if !(nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled) {
+            JBLogVerbose("NAV-FAIL", "stage=commit url=\(JBLogger.maskURL(webView.url)) code=\(nsErr.code) domain=\(nsErr.domain) err=\(error.localizedDescription)")
+        }
+        handleWebLoadError(webView: webView, error: nsErr)
     }
 
     private func handleWebLoadError(webView: WKWebView, error: NSError) {

@@ -408,19 +408,119 @@ void JBBridgeTrimWebViewMemory(WKWebView *webView, BOOL clearBFCache, BOOL suspe
     if (suspendMedia) {
         JBInvokeVoidSelectorSafely(webView, @"_suspendAllMediaPlayback");
     }
+}
+
+NSInteger JBBridgeForceCloseAndReapWebView(WKWebView *webView,
+                                           NSArray<NSNumber *> *protectedPIDs,
+                                           BOOL flushSharedPool) {
+    if (!webView) return 0;
+
+    pid_t cpid = JBBridgeWebViewContentPID(webView);
+    pid_t ppid = JBBridgeWebViewProvisionalPID(webView);
+
+    JBInvokeVoidSelectorSafely(webView, @"_suspendAllMediaPlayback");
+    JBInvokeVoidSelectorSafely(webView, @"_clearBackForwardCache");
+
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     id pool = webView.configuration.processPool;
 #pragma clang diagnostic pop
-    if (pool) {
+
+    // Synchronously tear down WebPageProxy so WebContent does not wait for autorelease drain
+    JBInvokeVoidSelectorSafely(webView, @"_close");
+
+    if (flushSharedPool && pool) {
         JBInvokeVoidSelectorSafely(pool, @"_clearWebProcessCache");
         JBInvokeVoidSelectorSafely(pool, @"_garbageCollectJavaScriptObjectsForTesting");
     }
+
+    NSSet<NSNumber *> *protectedSet = [NSSet setWithArray:(protectedPIDs ?: @[])];
+    NSMutableOrderedSet<NSString *> *victimArgs = [NSMutableOrderedSet orderedSet];
+    if (cpid > 1 && ![protectedSet containsObject:@(cpid)]) {
+        [victimArgs addObject:[NSString stringWithFormat:@"%d", (int)cpid]];
+    }
+    if (ppid > 1 && ppid != cpid && ![protectedSet containsObject:@(ppid)]) {
+        [victimArgs addObject:[NSString stringWithFormat:@"%d", (int)ppid]];
+    }
+
+    NSInteger freedMB = 0;
+    if (victimArgs.count > 0) {
+        NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObject:@"--reap-webcontent"];
+        [args addObjectsFromArray:victimArgs.array];
+        int rc = -1;
+        NSString *out = JBBridgeRunJetBrowserCtl(args, &rc);
+        NSRange mbRange = [out rangeOfString:@"freed_mb="];
+        if (mbRange.location != NSNotFound) {
+            NSString *tail = [out substringFromIndex:NSMaxRange(mbRange)];
+            freedMB = [tail integerValue];
+        }
+        // Fallback direct POSIX signal if helper was unavailable
+        if (rc != 0) {
+            for (NSString *pStr in victimArgs) {
+                pid_t p = (pid_t)[pStr intValue];
+                if (p > 1) (void)kill(p, SIGKILL);
+            }
+        }
+    }
+
+    (void)malloc_zone_pressure_relief(NULL, 0);
+    return freedMB;
+}
+
+void JBBridgeReleaseMallocPressure(void) {
+    (void)malloc_zone_pressure_relief(NULL, 0);
 }
 
 void JBBridgeReleaseHostMemory(void) {
     [[NSURLCache sharedURLCache] removeAllCachedResponses];
     (void)malloc_zone_pressure_relief(NULL, 0);
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static WKProcessPool *JBSharedBFCacheProcessPool(void) {
+    static WKProcessPool *sPool = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class cfgCls = NSClassFromString(@"_WKProcessPoolConfiguration");
+        SEL initCfgSel = NSSelectorFromString(@"_initWithConfiguration:");
+        if (cfgCls && [WKProcessPool instancesRespondToSelector:initCfgSel]) {
+            @try {
+                id poolCfg = [[cfgCls alloc] init];
+                if (poolCfg) {
+                    for (NSString *selStr in @[@"setPageCacheEnabled:", @"setUsesBackForwardCache:"]) {
+                        SEL s = NSSelectorFromString(selStr);
+                        if ([poolCfg respondsToSelector:s]) {
+                            ((void (*)(id, SEL, BOOL))objc_msgSend)(poolCfg, s, YES);
+                        }
+                    }
+                    sPool = ((WKProcessPool *(*)(id, SEL, id))objc_msgSend)([WKProcessPool alloc], initCfgSel, poolCfg);
+                }
+            } @catch (__unused NSException *ex) {}
+        }
+        if (!sPool) {
+            sPool = [[WKProcessPool alloc] init];
+        }
+    });
+    return sPool;
+}
+
+void JBBridgeAttachSharedBFCacheProcessPool(WKWebViewConfiguration *config) {
+    if (!config) return;
+    config.processPool = JBSharedBFCacheProcessPool();
+}
+#pragma clang diagnostic pop
+
+void JBBridgeConfigureBFCachePreferences(WKPreferences *prefs) {
+    if (!prefs) return;
+    for (NSString *selStr in @[@"_setUsesPageCache:", @"_setPageCacheSupportsPlugins:"]) {
+        SEL s = NSSelectorFromString(selStr);
+        if ([prefs respondsToSelector:s]) {
+            @try {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(prefs, s, YES);
+            } @catch (__unused NSException *ex) {}
+        }
+    }
 }
 
 // MARK: - Unlock Hidden Stable WebKit Experimental & Internal Features
@@ -899,11 +999,7 @@ static void JBReadLockdownDomainsFromSQLite(NSString *dbPath, NSMutableSet<NSStr
     }
 }
 
-NSArray<NSString *> *JBBridgeLoadLockdownWhitelistedDomains(void) {
-    NSMutableOrderedSet<NSString *> *dbPaths = [NSMutableOrderedSet orderedSet];
-    NSFileManager *fm = [NSFileManager defaultManager];
-
-    // 1. SafariShared WBSPerSitePreferencesSQLiteStore.defaultDatabaseURL
+static NSString *JBResolveSafariPerSiteDBHintPath(void) {
     static dispatch_once_t safSharedOnce;
     dispatch_once(&safSharedOnce, ^{
         (void)dlopen("/System/Library/PrivateFrameworks/SafariShared.framework/SafariShared", RTLD_LAZY);
@@ -914,24 +1010,39 @@ NSArray<NSString *> *JBBridgeLoadLockdownWhitelistedDomains(void) {
         @try {
             NSURL *u = ((NSURL *(*)(id, SEL))objc_msgSend)(storeCls, defUrlSel);
             if ([u isKindOfClass:[NSURL class]] && u.path.length > 0) {
-                [dbPaths addObject:u.path];
+                return u.path;
             }
         } @catch (__unused NSException *ex) {}
     }
+    NSURL *groupURL = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:@"group.com.apple.safari"];
+    if (groupURL.path.length > 0) {
+        return [groupURL.path stringByAppendingPathComponent:@"Library/Safari/PerSitePreferences.db"];
+    }
+    return @"";
+}
 
-    // 2. group.com.apple.safari AppGroup container
+NSArray<NSString *> *JBBridgeLoadLockdownWhitelistedDomains(void) {
+    NSMutableOrderedSet<NSString *> *dbPaths = [NSMutableOrderedSet orderedSet];
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    // 1. SafariShared WBSPerSitePreferencesSQLiteStore.defaultDatabaseURL & group.com.apple.safari AppGroup
+    NSString *hintPath = JBResolveSafariPerSiteDBHintPath();
+    if (hintPath.length > 0) {
+        [dbPaths addObject:hintPath];
+    }
+
     NSURL *groupURL = [fm containerURLForSecurityApplicationGroupIdentifier:@"group.com.apple.safari"];
     if (groupURL.path.length > 0) {
         NSString *gp = [groupURL.path stringByAppendingPathComponent:@"Library/Safari/PerSitePreferences.db"];
         [dbPaths addObject:gp];
     }
 
-    // 3. Scan AppGroup, SystemGroup, and MobileSafari Data containers (exact parity with lockdown-whitelist-ios)
+    // 2. Scan AppGroup, SystemGroup, and MobileSafari Data containers (exact parity with lockdown-whitelist-ios)
     JBScanContainerRootForSafariDBs(@"/var/mobile/Containers/Shared/AppGroup", NO, dbPaths);
     JBScanContainerRootForSafariDBs(@"/var/mobile/Containers/Shared/SystemGroup", NO, dbPaths);
     JBScanContainerRootForSafariDBs(@"/var/mobile/Containers/Data/Application", YES, dbPaths);
 
-    // 4. Shared /var/mobile/Library/Safari/PerSitePreferences.db
+    // 3. Shared /var/mobile/Library/Safari/PerSitePreferences.db
     [dbPaths addObject:@"/private/var/mobile/Library/Safari/PerSitePreferences.db"];
     [dbPaths addObject:@"/var/mobile/Library/Safari/PerSitePreferences.db"];
 
@@ -942,7 +1053,171 @@ NSArray<NSString *> *JBBridgeLoadLockdownWhitelistedDomains(void) {
         }
     }
 
+    // 4. Root-level container staging via jetbrowserctl --stage-safari-ldm (reads 0700 SystemGroup & MobileSafari containers)
+    NSString *stageRoot = [NSString stringWithFormat:@"/var/mobile/Library/JetBrowser/.ldm_stage_%u", arc4random()];
+    if ([fm createDirectoryAtPath:stageRoot withIntermediateDirectories:YES attributes:nil error:nil]) {
+        int rc = -1;
+        (void)JBBridgeRunJetBrowserCtl(@[@"--stage-safari-ldm", stageRoot], &rc);
+        if (rc == 0) {
+            NSArray<NSString *> *stagedFiles = [fm contentsOfDirectoryAtPath:stageRoot error:nil];
+            for (NSString *fname in stagedFiles) {
+                if ([fname hasSuffix:@".db"]) {
+                    NSString *fullPath = [stageRoot stringByAppendingPathComponent:fname];
+                    JBReadLockdownDomainsFromSQLite(fullPath, domains);
+                }
+            }
+        }
+        [fm removeItemAtPath:stageRoot error:nil];
+    }
+
     return [[domains allObjects] sortedArrayUsingSelector:@selector(compare:)];
+}
+
+static BOOL JBWriteDomainToSingleSQLiteDB(NSString *dbPath, NSString *cleanDomain, BOOL whitelisted) {
+    if (dbPath.length == 0 || cleanDomain.length == 0) return NO;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *dir = [dbPath stringByDeletingLastPathComponent];
+    [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @(0755)} error:nil];
+
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(dbPath.fileSystemRepresentation, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) != SQLITE_OK || !db) {
+        if (db) sqlite3_close(db);
+        return NO;
+    }
+    sqlite3_busy_timeout(db, 1500);
+
+    BOOL hasPrefTable = NO;
+    sqlite3_stmt *chkStmt = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='preference_values' LIMIT 1;", -1, &chkStmt, NULL) == SQLITE_OK) {
+        if (sqlite3_step(chkStmt) == SQLITE_ROW) {
+            hasPrefTable = YES;
+        }
+    }
+    if (chkStmt) sqlite3_finalize(chkStmt);
+
+    if (!hasPrefTable) {
+        const char *initSQL =
+            "CREATE TABLE IF NOT EXISTS default_preferences (id INTEGER PRIMARY KEY AUTOINCREMENT, preference TEXT NOT NULL UNIQUE, default_value NUMERIC, sync_data BLOB NULL);"
+            "CREATE TABLE IF NOT EXISTS preference_values (id INTEGER PRIMARY KEY AUTOINCREMENT, domain TEXT NOT NULL, preference TEXT NOT NULL, preference_value NUMERIC, timestamp TEXT NULL, sync_data BLOB NULL, record_name TEXT NULL, UNIQUE(domain, preference));"
+            "CREATE TABLE IF NOT EXISTS deleted_cloudkit_records (record_name TEXT NOT NULL UNIQUE, sync_data BLOB);"
+            "PRAGMA user_version = 5;";
+        (void)sqlite3_exec(db, initSQL, NULL, NULL, NULL);
+    }
+
+    BOOL ok = YES;
+    if (!whitelisted) {
+        const char *delSQL =
+            "DELETE FROM preference_values WHERE LOWER(domain) = LOWER(?) AND "
+            "(preference LIKE '%Lockdown%' OR preference LIKE '%CaptivePortal%');";
+        sqlite3_stmt *dstmt = NULL;
+        if (sqlite3_prepare_v2(db, delSQL, -1, &dstmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(dstmt, 1, cleanDomain.UTF8String, -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(dstmt) != SQLITE_DONE) ok = NO;
+        } else {
+            ok = NO;
+        }
+        if (dstmt) sqlite3_finalize(dstmt);
+    } else {
+        BOOL hasTs = NO;
+        sqlite3_stmt *tstmt = NULL;
+        if (sqlite3_prepare_v2(db, "PRAGMA table_info(preference_values);", -1, &tstmt, NULL) == SQLITE_OK) {
+            while (sqlite3_step(tstmt) == SQLITE_ROW) {
+                const unsigned char *cname = sqlite3_column_text(tstmt, 1);
+                if (cname && strcasecmp((const char *)cname, "timestamp") == 0) {
+                    hasTs = YES;
+                    break;
+                }
+            }
+        }
+        if (tstmt) sqlite3_finalize(tstmt);
+
+        time_t now = time(NULL);
+        struct tm gmt;
+        memset(&gmt, 0, sizeof(gmt));
+        gmtime_r(&now, &gmt);
+        char utcTS[32] = {0};
+        (void)strftime(utcTS, sizeof(utcTS), "%Y-%m-%d %H:%M:%S", &gmt);
+
+        const char *upSQL = hasTs
+            ? "INSERT INTO preference_values (domain, preference, preference_value, timestamp) VALUES (?, 'PerSitePreferencesLockdownMode', 0, ?) "
+              "ON CONFLICT(domain, preference) DO UPDATE SET domain = excluded.domain, preference_value = 0, timestamp = excluded.timestamp;"
+            : "INSERT INTO preference_values (domain, preference, preference_value) VALUES (?, 'PerSitePreferencesLockdownMode', 0) "
+              "ON CONFLICT(domain, preference) DO UPDATE SET domain = excluded.domain, preference_value = 0;";
+        sqlite3_stmt *istmt = NULL;
+        if (sqlite3_prepare_v2(db, upSQL, -1, &istmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(istmt, 1, cleanDomain.UTF8String, -1, SQLITE_TRANSIENT);
+            if (hasTs) {
+                sqlite3_bind_text(istmt, 2, utcTS, -1, SQLITE_TRANSIENT);
+            }
+            if (sqlite3_step(istmt) != SQLITE_DONE) ok = NO;
+        } else {
+            ok = NO;
+        }
+        if (istmt) sqlite3_finalize(istmt);
+    }
+
+    (void)sqlite3_exec(db, "PRAGMA wal_checkpoint(PASSIVE);", NULL, NULL, NULL);
+    sqlite3_close(db);
+    return ok;
+}
+
+BOOL JBBridgeSetDomainLockdownWhitelisted(NSString *domain, BOOL whitelisted) {
+    NSString *trimmed = [[domain stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+    while ([trimmed hasPrefix:@"."]) {
+        trimmed = [trimmed substringFromIndex:1];
+    }
+    if (trimmed.length == 0) return NO;
+
+    NSString *dbHint = JBResolveSafariPerSiteDBHintPath();
+    NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObjects:
+                                        @"--set-safari-ldm",
+                                        trimmed,
+                                        whitelisted ? @"1" : @"0",
+                                        nil];
+    if (dbHint.length > 0) {
+        [args addObject:dbHint];
+    }
+
+    int rc = -1;
+    (void)JBBridgeRunJetBrowserCtl(args, &rc);
+    BOOL ok = (rc == 0);
+
+    if (!ok) {
+        if (dbHint.length > 0 && JBWriteDomainToSingleSQLiteDB(dbHint, trimmed, whitelisted)) {
+            ok = YES;
+        } else if (JBWriteDomainToSingleSQLiteDB(@"/var/mobile/Library/Safari/PerSitePreferences.db", trimmed, whitelisted)) {
+            ok = YES;
+        }
+    }
+
+    if (ok) {
+        CFNotificationCenterRef darwin = CFNotificationCenterGetDarwinNotifyCenter();
+        if (darwin) {
+            CFNotificationCenterPostNotification(
+                darwin,
+                CFSTR("WKCaptivePortalModeContainerConfigurationChanged"),
+                NULL,
+                NULL,
+                YES
+            );
+        }
+    }
+    return ok;
+}
+
+void JBBridgeFlushWebsiteDataStoreCookies(WKWebsiteDataStore *store) {
+    if (!store) return;
+    WKHTTPCookieStore *cookieStore = store.httpCookieStore;
+    if (!cookieStore) return;
+    SEL flushCompSel = NSSelectorFromString(@"_flushCookiesWithCompletionHandler:");
+    if ([cookieStore respondsToSelector:flushCompSel]) {
+        @try {
+            void (^noop)(void) = ^{};
+            ((void (*)(id, SEL, void (^)(void)))objc_msgSend)(cookieStore, flushCompSel, noop);
+            return;
+        } @catch (__unused NSException *ex) {}
+    }
+    JBInvokeVoidSelectorSafely(cookieStore, @"_flushCookies");
 }
 
 static BOOL sInitialRawSystemCaptivePortalMode = NO;
@@ -1004,10 +1279,10 @@ BOOL JBBridgeSyncProcessLockdownState(int overrideMode) {
     JBCaptureInitialSystemCaptivePortalModeOnce();
 
     SEL setSel = NSSelectorFromString(@"_setCaptivePortalModeEnabledGloballyForTesting:");
-    SEL clearSel = NSSelectorFromString(@"_clearCaptivePortalModeEnabledGloballyForTesting");
     Class poolCls = NSClassFromString(@"WKProcessPool");
     if (!poolCls) return NO;
 
+    // overrideMode == 1: Global Exempt (all webpages run with JIT / Wasm / WebGL enabled)
     if (overrideMode == 1) {
         if ([poolCls respondsToSelector:setSel]) {
             @try {
@@ -1017,38 +1292,14 @@ BOOL JBBridgeSyncProcessLockdownState(int overrideMode) {
         return YES;
     }
 
-    if (overrideMode == 2) {
-        if ([poolCls respondsToSelector:setSel]) {
-            @try {
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(poolCls, setSel, YES);
-            } @catch (__unused NSException *ex) {}
-        }
-        return NO;
-    }
-
-    // overrideMode == 0: follow system Lockdown Mode + LockdownBypass container whitelist
-    if (!JBBridgeIsSystemLockdownModeEnabled()) {
-        if ([poolCls respondsToSelector:setSel]) {
-            @try {
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(poolCls, setSel, NO);
-            } @catch (__unused NSException *ex) {}
-        }
-        return YES;
-    }
-
-    BOOL hasBypassIgnore = JBBridgeIsLockdownBypassIgnored();
-    if (hasBypassIgnore) {
-        if ([poolCls respondsToSelector:setSel]) {
-            @try {
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(poolCls, setSel, NO);
-            } @catch (__unused NSException *ex) {}
-        }
-        return YES;
-    }
-
-    if ([poolCls respondsToSelector:clearSel]) {
+    // overrideMode == 2 (Default Enforce Lockdown on All Pages) OR
+    // overrideMode == 0 (Smart Whitelist Linkage: Lockdown ON for unknown sites, OFF for whitelisted sites):
+    // Always enforce CaptivePortal/Lockdown baseline at WKProcessPool level so neither a stale
+    // cpmconfig_ignore marker nor system Lockdown OFF can silently disable Lockdown protection!
+    // Individual whitelisted or site-exempted domains cleanly override per-navigation via WKWebpagePreferences.
+    if ([poolCls respondsToSelector:setSel]) {
         @try {
-            ((void (*)(id, SEL))objc_msgSend)(poolCls, clearSel);
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(poolCls, setSel, YES);
         } @catch (__unused NSException *ex) {}
     }
     return NO;
@@ -1098,7 +1349,6 @@ void JBBridgeApplyWebpageLockdownPreference(WKWebpagePreferences *prefs, BOOL lo
     if ([prefs respondsToSelector:pubSel]) {
         @try {
             ((void (*)(id, SEL, BOOL))objc_msgSend)(prefs, pubSel, lockdownEnabled);
-            return;
         } @catch (__unused NSException *ex) {}
     }
     SEL privSel = NSSelectorFromString(@"_setCaptivePortalModeEnabled:");

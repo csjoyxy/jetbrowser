@@ -33,7 +33,7 @@ jobs:
         run: |
           xcrun -sdk iphoneos clang -arch arm64 -O2 -Wall \
             -miphoneos-version-min=15.0 \
-            jetbrowserctl.c -o jetbrowserctl
+            jetbrowserctl.c -lsqlite3 -o jetbrowserctl
           ldid -Sentitlements-helper.plist jetbrowserctl
 
       - name: Build JetBrowser app (Swift UIKit + SwiftUI + C/ObjC Bridge)

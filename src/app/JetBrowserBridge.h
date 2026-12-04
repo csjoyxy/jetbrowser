@@ -37,8 +37,14 @@ FOUNDATION_EXPORT void JBBridgePurgeIsolatedDataStore(NSString *uuidString,
 FOUNDATION_EXPORT void JBBridgeTrimWebViewMemory(WKWebView * _Nullable webView,
                                                  BOOL clearBFCache,
                                                  BOOL suspendMedia);
+FOUNDATION_EXPORT NSInteger JBBridgeForceCloseAndReapWebView(WKWebView * _Nullable webView,
+                                                             NSArray<NSNumber *> *protectedPIDs,
+                                                             BOOL flushSharedPool);
+FOUNDATION_EXPORT void JBBridgeReleaseMallocPressure(void);
 FOUNDATION_EXPORT void JBBridgeReleaseHostMemory(void);
 
+FOUNDATION_EXPORT void JBBridgeAttachSharedBFCacheProcessPool(WKWebViewConfiguration * _Nullable config);
+FOUNDATION_EXPORT void JBBridgeConfigureBFCachePreferences(WKPreferences * _Nullable prefs);
 FOUNDATION_EXPORT NSInteger JBBridgeUnlockExperimentalWebKitFeatures(WKPreferences * _Nullable prefs);
 FOUNDATION_EXPORT void JBBridgeConfigureWebViewModernExtras(WKWebView * _Nullable webView);
 
@@ -46,6 +52,8 @@ FOUNDATION_EXPORT NSString *JBBridgeResolveDataContainerPath(void);
 FOUNDATION_EXPORT BOOL JBBridgeIsLockdownBypassIgnored(void);
 FOUNDATION_EXPORT BOOL JBBridgeSetSelfLockdownBypassIgnored(BOOL ignored);
 FOUNDATION_EXPORT NSArray<NSString *> *JBBridgeLoadLockdownWhitelistedDomains(void);
+FOUNDATION_EXPORT BOOL JBBridgeSetDomainLockdownWhitelisted(NSString *domain, BOOL whitelisted);
+FOUNDATION_EXPORT void JBBridgeFlushWebsiteDataStoreCookies(WKWebsiteDataStore * _Nullable store);
 FOUNDATION_EXPORT BOOL JBBridgeIsSystemLockdownModeEnabled(void);
 // overrideMode: 0 = auto (follow system + LockdownBypass cpmconfig_ignore), 1 = force exempt, 2 = force lockdown.
 // Returns YES when process-level Lockdown Mode exemption is active (_setCaptivePortalModeEnabledGloballyForTesting:NO).

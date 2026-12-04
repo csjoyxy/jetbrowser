@@ -72,6 +72,12 @@ enum JBStoragePaths {
         (effectiveDir() as NSString).appendingPathComponent("bg_epoch.txt")
     }
 
+    static var snapshotsDir: String {
+        let p = (effectiveDir() as NSString).appendingPathComponent("Snapshots")
+        try? FileManager.default.createDirectory(atPath: p, withIntermediateDirectories: true, attributes: nil)
+        return p
+    }
+
     static var downloadsDir: String {
         let docs = NSSearchPathForDirectoriesInDomains(.documentDirectory, .userDomainMask, true).first
             ?? effectiveDir()

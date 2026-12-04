@@ -227,11 +227,11 @@ enum JBLockdownPolicy {
     static let inherit = "inherit"
 
     static func normalizeGlobal(_ raw: String?) -> String {
-        guard let raw = raw else { return exempt }
+        guard let raw = raw else { return auto }
         if raw == auto || raw == enforce || raw == exempt {
             return raw
         }
-        return exempt
+        return auto
     }
 
     static func normalizeSite(_ raw: String?) -> String {
@@ -252,10 +252,10 @@ enum JBLockdownPolicy {
 
     static func globalTitle(for mode: String) -> String {
         switch normalizeGlobal(mode) {
-        case exempt: return "默认豁免（满血 JIT / Wasm / WebGL）"
-        case auto: return "智能联动安全模式白名单"
-        case enforce: return "全局强制开启锁定沙盒"
-        default: return "默认豁免"
+        case auto: return "默认全部锁定 · 仅白名单例外满血"
+        case enforce: return "无视白名单 · 强制全部网页锁定"
+        case exempt: return "全局关闭锁定（全部满血 JIT）"
+        default: return "默认全部锁定 · 仅白名单例外满血"
         }
     }
 
@@ -265,6 +265,42 @@ enum JBLockdownPolicy {
         case enforce: return "强制锁定（高危站点隔离）"
         default: return "跟随全局策略"
         }
+    }
+
+    static func normalizeDomainEntry(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains(" "),
+              !trimmed.contains("\n"),
+              !trimmed.contains("\t") else {
+            return ""
+        }
+        var candidate = trimmed
+        if candidate.contains("://") || candidate.contains("/") {
+            let withScheme = candidate.contains("://") ? candidate : ("https://" + candidate)
+            if let url = URL(string: withScheme), let h = url.host {
+                candidate = h
+            } else {
+                return ""
+            }
+        } else if let colonIdx = candidate.firstIndex(of: ":") {
+            candidate = String(candidate[..<colonIdx])
+        }
+        candidate = candidate.lowercased()
+        while candidate.hasPrefix(".") {
+            candidate = String(candidate.dropFirst())
+        }
+        if candidate.hasPrefix("www.") && candidate.count > 4 {
+            candidate = String(candidate.dropFirst(4))
+        }
+        guard candidate.contains("."), !candidate.hasSuffix("."), !candidate.contains("..") else {
+            return ""
+        }
+        let validChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789-.")
+        guard candidate.unicodeScalars.allSatisfy({ validChars.contains($0) }) else {
+            return ""
+        }
+        return candidate
     }
 
     static func isHostWhitelisted(_ rawHost: String, in whitelistedDomains: Set<String>) -> Bool {
@@ -533,7 +569,9 @@ struct BrowserConfig: Codable {
     var defaultUAMode: UAMode = .safari18Mobile
     var webCompatEnabled: Bool = true
     var unlockExperimentalWebKit: Bool = true
-    var lockdownGlobalPolicy: String = JBLockdownPolicy.exempt
+    var lockdownGlobalPolicy: String = JBLockdownPolicy.auto
+    var lockdownDefaultAutoV014Applied: Bool? = true
+    var customLockdownWhitelist: [String]? = nil
     var domPurifierEnabled: Bool = true
     var blockPopupsWithoutGesture: Bool = true
     var popupPolicy: PopupPolicy? = nil
@@ -557,6 +595,22 @@ struct BrowserConfig: Codable {
     var translateOpenAIBaseURL: String? = nil
     var translateOpenAIKey: String? = nil
     var translateOpenAIModel: String? = nil
+
+    var effectiveCustomWhitelist: [String] {
+        get {
+            let normalized = (customLockdownWhitelist ?? [])
+                .map { JBLockdownPolicy.normalizeDomainEntry($0) }
+                .filter { !$0.isEmpty }
+            return Array(Set(normalized)).sorted()
+        }
+        set {
+            let normalized = newValue
+                .map { JBLockdownPolicy.normalizeDomainEntry($0) }
+                .filter { !$0.isEmpty }
+            let cleaned = Array(Set(normalized)).sorted()
+            customLockdownWhitelist = cleaned.isEmpty ? nil : cleaned
+        }
+    }
 
     var isAutoHideBarEnabled: Bool {
         get { autoHideAddressBar ?? true }
@@ -619,7 +673,11 @@ struct BrowserConfig: Codable {
         let path = JBStoragePaths.configPath
         if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
            var decoded = try? JSONDecoder().decode(BrowserConfig.self, from: data) {
+            let needsSave = (decoded.lockdownDefaultAutoV014Applied != true)
             decoded.sanitizeAfterLoad()
+            if needsSave {
+                decoded.save()
+            }
             return decoded
         }
         var fresh = BrowserConfig()
@@ -629,6 +687,10 @@ struct BrowserConfig: Codable {
     }
 
     mutating func sanitizeAfterLoad() {
+        if lockdownDefaultAutoV014Applied != true {
+            lockdownGlobalPolicy = JBLockdownPolicy.auto
+            lockdownDefaultAutoV014Applied = true
+        }
         lockdownGlobalPolicy = JBLockdownPolicy.normalizeGlobal(lockdownGlobalPolicy)
         if !BrowserConfig.allowedDehydrateMinutes.contains(idleDehydrateMinutes) {
             idleDehydrateMinutes = 20
@@ -760,5 +822,113 @@ final class HistoryStore {
                 $0.title.lowercased().contains(q) || $0.urlString.lowercased().contains(q)
             }.prefix(limit)
         )
+    }
+}
+
+// MARK: - Ultra-Lightweight Safari Tab Preview Thumbnail Store (Disk JPEG + Bounded LRU, Incognito RAM-Only)
+
+final class TabSnapshotStore {
+    static let shared = TabSnapshotStore()
+
+    private let lock = NSLock()
+    private let ioQueue = DispatchQueue(label: "com.lili.jetbrowser.snapshots", qos: .utility)
+    private var memoryCache: [String: UIImage] = [:]
+    private var lruOrder: [String] = []
+    private var incognitoCache: [String: UIImage] = [:]
+    private let maxMemoryItems = 14
+
+    private init() {}
+
+    private func filePath(forTabId id: String) -> String {
+        let safe = id.replacingOccurrences(of: "/", with: "_")
+        return (JBStoragePaths.snapshotsDir as NSString).appendingPathComponent("\(safe).jpg")
+    }
+
+    func image(forTabId id: String, isIncognito: Bool) -> UIImage? {
+        lock.lock()
+        if isIncognito {
+            let img = incognitoCache[id]
+            lock.unlock()
+            return img
+        }
+        if let hit = memoryCache[id] {
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+
+        let path = filePath(forTabId: id)
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let img = UIImage(data: data) else {
+            return nil
+        }
+        storeInMemoryLRU(id: id, image: img)
+        return img
+    }
+
+    func store(image: UIImage, forTabId id: String, isIncognito: Bool) {
+        if isIncognito {
+            lock.lock()
+            incognitoCache[id] = image
+            lock.unlock()
+            return
+        }
+        storeInMemoryLRU(id: id, image: image)
+        let path = filePath(forTabId: id)
+        ioQueue.async {
+            if let jpeg = image.jpegData(compressionQuality: 0.72) {
+                try? jpeg.write(to: URL(fileURLWithPath: path), options: .atomic)
+            }
+        }
+    }
+
+    private func storeInMemoryLRU(id: String, image: UIImage) {
+        lock.lock()
+        if memoryCache[id] == nil {
+            if lruOrder.count >= maxMemoryItems, let oldest = lruOrder.first {
+                lruOrder.removeFirst()
+                memoryCache.removeValue(forKey: oldest)
+            }
+            lruOrder.append(id)
+        }
+        memoryCache[id] = image
+        lock.unlock()
+    }
+
+    func remove(forTabId id: String) {
+        lock.lock()
+        memoryCache.removeValue(forKey: id)
+        lruOrder.removeAll { $0 == id }
+        incognitoCache.removeValue(forKey: id)
+        lock.unlock()
+
+        let path = filePath(forTabId: id)
+        ioQueue.async {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+    }
+
+    func clearIncognito() {
+        lock.lock()
+        incognitoCache.removeAll()
+        lock.unlock()
+    }
+
+    func purgeMemoryCache() {
+        lock.lock()
+        memoryCache.removeAll()
+        lruOrder.removeAll()
+        lock.unlock()
+    }
+
+    func pruneOrphanFiles(validTabIds: Set<String>) {
+        let validFiles = Set(validTabIds.map { "\($0.replacingOccurrences(of: "/", with: "_")).jpg" })
+        let dir = JBStoragePaths.snapshotsDir
+        ioQueue.async {
+            guard let files = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return }
+            for f in files where f.hasSuffix(".jpg") && !validFiles.contains(f) {
+                try? FileManager.default.removeItem(atPath: (dir as NSString).appendingPathComponent(f))
+            }
+        }
     }
 }

@@ -14,6 +14,7 @@ final class BottomBarView: UIView {
     var onTapTabs: (() -> Void)?
     var onQuickNewTab: (() -> Void)?
     var onQuickNewIncognitoTab: (() -> Void)?
+    var onQuickDehydrateCurrentTab: (() -> Void)?
     var onQuickCloseCurrentTab: (() -> Void)?
     var onTapMore: (() -> Void)?
     var onRequestMinimize: (() -> Void)?
@@ -247,6 +248,9 @@ final class BottomBarView: UIView {
             },
             UIAction(title: "新建无痕标签", image: UIImage(systemName: "eye.slash")) { [weak self] _ in
                 self?.onQuickNewIncognitoTab?()
+            },
+            UIAction(title: "立即脱水当前页（释放内存）", image: UIImage(systemName: "moon.zzz.fill")) { [weak self] _ in
+                self?.onQuickDehydrateCurrentTab?()
             },
             UIAction(title: "关闭当前标签", image: UIImage(systemName: "xmark"), attributes: .destructive) { [weak self] _ in
                 self?.onQuickCloseCurrentTab?()
@@ -493,7 +497,8 @@ final class BottomBarView: UIView {
         tabCount: Int,
         isPageTranslated: Bool = false,
         translateMode: TranslateDisplayMode = .bilingual,
-        translateProvider: TranslateProvider = .freeAggregator
+        translateProvider: TranslateProvider = .freeAggregator,
+        isLockdownActive: Bool = true
     ) {
         backButton.isEnabled = canGoBack
         backButton.alpha = canGoBack ? 1.0 : 0.34
@@ -527,10 +532,11 @@ final class BottomBarView: UIView {
             miniSecurityIcon.image = UIImage(systemName: "magnifyingglass", withConfiguration: miniIconCfg)
             miniSecurityIcon.tintColor = .secondaryLabel
         } else if urlString.lowercased().hasPrefix("https://") {
-            let fg = JBGlassPalette.foreground(for: .emerald)
-            securityIcon.image = UIImage(systemName: "lock.fill", withConfiguration: iconCfg)
+            let sym = isLockdownActive ? "lock.shield.fill" : "lock.fill"
+            let fg = JBGlassPalette.foreground(for: isLockdownActive ? .cobalt : .emerald)
+            securityIcon.image = UIImage(systemName: sym, withConfiguration: iconCfg)
             securityIcon.tintColor = fg
-            miniSecurityIcon.image = UIImage(systemName: "lock.fill", withConfiguration: miniIconCfg)
+            miniSecurityIcon.image = UIImage(systemName: sym, withConfiguration: miniIconCfg)
             miniSecurityIcon.tintColor = .secondaryLabel
         } else {
             securityIcon.image = UIImage(systemName: "exclamationmark.triangle.fill", withConfiguration: iconCfg)

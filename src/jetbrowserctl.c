@@ -22,6 +22,9 @@
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <dirent.h>
+#include <ctype.h>
+#include <sqlite3.h>
 #include <signal.h>
 #include <time.h>
 #include <sys/types.h>
@@ -782,6 +785,347 @@ static int run_copy_safari_db(const char *dest_dir) {
     return 4;
 }
 
+static void stage_single_ldm_db(const char *src_db, const char *dest_dir,
+                                uid_t uid, gid_t gid, int *idx_io) {
+    struct stat st;
+    if (!src_db || !dest_dir || !idx_io || *idx_io >= 24) return;
+    if (stat(src_db, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return;
+
+    int cur = *idx_io;
+    char dst_main[1024];
+    snprintf(dst_main, sizeof(dst_main), "%s/ldm_%d.db", dest_dir, cur);
+    uint64_t copied = 0;
+    if (copy_single_file_readonly(src_db, dst_main, uid, gid, &copied) == 0 && copied > 0) {
+        const char *suffixes[2] = { "-wal", "-shm" };
+        for (int s = 0; s < 2; s++) {
+            char src_aux[1024];
+            char dst_aux[1024];
+            snprintf(src_aux, sizeof(src_aux), "%s%s", src_db, suffixes[s]);
+            snprintf(dst_aux, sizeof(dst_aux), "%s/ldm_%d.db%s", dest_dir, cur, suffixes[s]);
+            (void)copy_single_file_readonly(src_aux, dst_aux, uid, gid, NULL);
+        }
+        *idx_io = cur + 1;
+    }
+}
+
+static int run_stage_safari_ldm(const char *dest_dir) {
+    if (!is_allowed_safari_stage_dir(dest_dir)) {
+        printf("ERR invalid_dest_dir\n");
+        return 4;
+    }
+    struct stat dir_st;
+    memset(&dir_st, 0, sizeof(dir_st));
+    if (stat(dest_dir, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
+        printf("ERR missing_dest_dir errno=%d\n", errno);
+        return 4;
+    }
+
+    int count = 0;
+    const char *roots[3] = {
+        "/var/mobile/Containers/Shared/AppGroup",
+        "/var/mobile/Containers/Shared/SystemGroup",
+        "/var/mobile/Containers/Data/Application"
+    };
+    for (int r = 0; r < 3 && count < 24; r++) {
+        DIR *dp = opendir(roots[r]);
+        if (!dp) continue;
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL && count < 24) {
+            if (de->d_name[0] == '.') continue;
+            char cand[1024];
+            snprintf(cand, sizeof(cand), "%s/%s/Library/Safari/PerSitePreferences.db", roots[r], de->d_name);
+            stage_single_ldm_db(cand, dest_dir, dir_st.st_uid, dir_st.st_gid, &count);
+        }
+        closedir(dp);
+    }
+
+    stage_single_ldm_db("/private/var/mobile/Library/Safari/PerSitePreferences.db",
+                        dest_dir, dir_st.st_uid, dir_st.st_gid, &count);
+    if (count == 0) {
+        stage_single_ldm_db("/var/mobile/Library/Safari/PerSitePreferences.db",
+                            dest_dir, dir_st.st_uid, dir_st.st_gid, &count);
+    }
+
+    printf("OK count=%d\n", count);
+    return 0;
+}
+
+static int is_valid_ldm_db_hint(const char *p) {
+    if (!p || p[0] == '\0' || strlen(p) >= 900) return 0;
+    if (strstr(p, "..") != NULL) return 0;
+    if (!has_prefix(p, "/var/mobile/") && !has_prefix(p, "/private/var/mobile/")) return 0;
+    return has_suffix(p, "/Library/Safari/PerSitePreferences.db");
+}
+
+static void add_unique_db_path(char paths[][1024], int *count_io, const char *cand) {
+    if (!paths || !count_io || !cand || cand[0] == '\0' || *count_io >= 24) return;
+    if (strlen(cand) >= 1024) return;
+    for (int i = 0; i < *count_io; i++) {
+        if (strcmp(paths[i], cand) == 0) return;
+    }
+    snprintf(paths[*count_io], 1024, "%s", cand);
+    (*count_io)++;
+}
+
+static void fix_mobile_owner(const char *path) {
+    if (!path || path[0] == '\0') return;
+    (void)chown(path, 501, 501);
+    (void)chmod(path, 0644);
+}
+
+static void ensure_mobile_dir_recursive(const char *dir) {
+    if (!dir || dir[0] != '/' || strlen(dir) >= 960) return;
+    char buf[1024];
+    snprintf(buf, sizeof(buf), "%s", dir);
+    for (char *p = buf + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(buf, 0755) == 0) {
+                (void)chown(buf, 501, 501);
+                (void)chmod(buf, 0755);
+            }
+            *p = '/';
+        }
+    }
+    if (mkdir(buf, 0755) == 0) {
+        (void)chown(buf, 501, 501);
+        (void)chmod(buf, 0755);
+    }
+}
+
+static int ldm_sqlite_table_exists(sqlite3 *db, const char *table_name) {
+    const char *sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1;";
+    sqlite3_stmt *stmt = NULL;
+    int exists = 0;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, table_name, -1, SQLITE_STATIC);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            exists = 1;
+        }
+    }
+    if (stmt) sqlite3_finalize(stmt);
+    return exists;
+}
+
+static int ldm_table_has_column(sqlite3 *db, const char *table_name, const char *col_name) {
+    char sql[256];
+    snprintf(sql, sizeof(sql), "PRAGMA table_info(%s);", table_name);
+    sqlite3_stmt *stmt = NULL;
+    int found = 0;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            const unsigned char *name = sqlite3_column_text(stmt, 1);
+            if (name && strcasecmp((const char *)name, col_name) == 0) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    if (stmt) sqlite3_finalize(stmt);
+    return found;
+}
+
+static int apply_ldm_to_single_db(const char *db_path, const char *clean_domain,
+                                  int whitelisted, const char *utc_ts) {
+    char dir_buf[1024];
+    snprintf(dir_buf, sizeof(dir_buf), "%s", db_path);
+    char *slash = strrchr(dir_buf, '/');
+    if (slash) {
+        *slash = '\0';
+        ensure_mobile_dir_recursive(dir_buf);
+    }
+
+    sqlite3 *db = NULL;
+    int rc = sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
+    if (rc != SQLITE_OK || !db) {
+        if (db) sqlite3_close(db);
+        return 0;
+    }
+    sqlite3_busy_timeout(db, 2000);
+
+    if (!ldm_sqlite_table_exists(db, "preference_values")) {
+        const char *init_sql =
+            "CREATE TABLE IF NOT EXISTS default_preferences (id INTEGER PRIMARY KEY AUTOINCREMENT, preference TEXT NOT NULL UNIQUE, default_value NUMERIC, sync_data BLOB NULL);"
+            "CREATE TABLE IF NOT EXISTS preference_values (id INTEGER PRIMARY KEY AUTOINCREMENT, domain TEXT NOT NULL, preference TEXT NOT NULL, preference_value NUMERIC, timestamp TEXT NULL, sync_data BLOB NULL, record_name TEXT NULL, UNIQUE(domain, preference));"
+            "CREATE TABLE IF NOT EXISTS deleted_cloudkit_records (record_name TEXT NOT NULL UNIQUE, sync_data BLOB);"
+            "PRAGMA user_version = 5;";
+        (void)sqlite3_exec(db, init_sql, NULL, NULL, NULL);
+    }
+
+    int ok = 1;
+    if (!whitelisted) {
+        const char *del_sql =
+            "DELETE FROM preference_values WHERE LOWER(domain) = LOWER(?) AND "
+            "(preference LIKE '%Lockdown%' OR preference LIKE '%CaptivePortal%');";
+        sqlite3_stmt *dstmt = NULL;
+        if (sqlite3_prepare_v2(db, del_sql, -1, &dstmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(dstmt, 1, clean_domain, -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(dstmt) != SQLITE_DONE) {
+                ok = 0;
+            }
+        } else {
+            ok = 0;
+        }
+        if (dstmt) sqlite3_finalize(dstmt);
+    } else {
+        const char *clean_dup_sql =
+            "DELETE FROM preference_values WHERE LOWER(domain) = LOWER(?) AND domain != ? AND "
+            "(preference LIKE '%Lockdown%' OR preference LIKE '%CaptivePortal%');";
+        sqlite3_stmt *cstmt = NULL;
+        if (sqlite3_prepare_v2(db, clean_dup_sql, -1, &cstmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(cstmt, 1, clean_domain, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(cstmt, 2, clean_domain, -1, SQLITE_TRANSIENT);
+            (void)sqlite3_step(cstmt);
+        }
+        if (cstmt) sqlite3_finalize(cstmt);
+
+        int has_ts = ldm_table_has_column(db, "preference_values", "timestamp");
+        const char *upsert_sql = has_ts
+            ? "INSERT INTO preference_values (domain, preference, preference_value, timestamp) VALUES (?, 'PerSitePreferencesLockdownMode', 0, ?) "
+              "ON CONFLICT(domain, preference) DO UPDATE SET domain = excluded.domain, preference_value = 0, timestamp = excluded.timestamp;"
+            : "INSERT INTO preference_values (domain, preference, preference_value) VALUES (?, 'PerSitePreferencesLockdownMode', 0) "
+              "ON CONFLICT(domain, preference) DO UPDATE SET domain = excluded.domain, preference_value = 0;";
+        sqlite3_stmt *istmt = NULL;
+        if (sqlite3_prepare_v2(db, upsert_sql, -1, &istmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(istmt, 1, clean_domain, -1, SQLITE_TRANSIENT);
+            if (has_ts) {
+                sqlite3_bind_text(istmt, 2, utc_ts, -1, SQLITE_TRANSIENT);
+            }
+            if (sqlite3_step(istmt) != SQLITE_DONE) {
+                ok = 0;
+            }
+        } else {
+            ok = 0;
+        }
+        if (istmt) sqlite3_finalize(istmt);
+    }
+
+    (void)sqlite3_exec(db, "PRAGMA wal_checkpoint(PASSIVE);", NULL, NULL, NULL);
+    sqlite3_close(db);
+
+    fix_mobile_owner(db_path);
+    char aux[1040];
+    snprintf(aux, sizeof(aux), "%s-wal", db_path);
+    fix_mobile_owner(aux);
+    snprintf(aux, sizeof(aux), "%s-shm", db_path);
+    fix_mobile_owner(aux);
+    return ok;
+}
+
+static int run_set_safari_ldm(const char *raw_domain, const char *mode_str, const char *db_hint) {
+    if (!raw_domain || !mode_str) {
+        printf("ERR invalid_args\n");
+        return 1;
+    }
+
+    char clean[260];
+    size_t out_len = 0;
+    const char *src = raw_domain;
+    while (*src == '.') src++;
+    for (; *src != '\0' && out_len < 252; src++) {
+        unsigned char ch = (unsigned char)*src;
+        if (ch <= 0x20 || ch == '/' || ch == '\\') {
+            printf("ERR invalid_domain\n");
+            return 1;
+        }
+        clean[out_len++] = (char)tolower(ch);
+    }
+    clean[out_len] = '\0';
+    if (out_len == 0 || *src != '\0' || strstr(clean, "..") != NULL || strchr(clean, '.') == NULL) {
+        printf("ERR invalid_domain\n");
+        return 1;
+    }
+
+    int whitelisted = (strcmp(mode_str, "1") == 0) ? 1 : 0;
+
+    char db_paths[24][1024];
+    int db_count = 0;
+
+    const char *roots[3] = {
+        "/var/mobile/Containers/Shared/AppGroup",
+        "/var/mobile/Containers/Shared/SystemGroup",
+        "/var/mobile/Containers/Data/Application"
+    };
+    for (int r = 0; r < 3 && db_count < 24; r++) {
+        DIR *dp = opendir(roots[r]);
+        if (!dp) continue;
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL && db_count < 24) {
+            if (de->d_name[0] == '.') continue;
+            char cand[1024];
+            snprintf(cand, sizeof(cand), "%s/%s/Library/Safari/PerSitePreferences.db", roots[r], de->d_name);
+            struct stat st;
+            if (stat(cand, &st) == 0 && S_ISREG(st.st_mode)) {
+                add_unique_db_path(db_paths, &db_count, cand);
+            }
+        }
+        closedir(dp);
+    }
+
+    const char *shared_candidates[2] = {
+        "/private/var/mobile/Library/Safari/PerSitePreferences.db",
+        "/var/mobile/Library/Safari/PerSitePreferences.db"
+    };
+    for (int i = 0; i < 2; i++) {
+        struct stat st;
+        if (stat(shared_candidates[i], &st) == 0 && S_ISREG(st.st_mode)) {
+            add_unique_db_path(db_paths, &db_count, shared_candidates[i]);
+            break;
+        }
+    }
+
+    if (db_hint && is_valid_ldm_db_hint(db_hint)) {
+        struct stat st;
+        if (stat(db_hint, &st) == 0 && S_ISREG(st.st_mode)) {
+            add_unique_db_path(db_paths, &db_count, db_hint);
+        }
+    }
+
+    if (db_count == 0 && whitelisted) {
+        if (db_hint && is_valid_ldm_db_hint(db_hint)) {
+            add_unique_db_path(db_paths, &db_count, db_hint);
+        }
+        add_unique_db_path(db_paths, &db_count, "/var/mobile/Library/Safari/PerSitePreferences.db");
+    }
+
+    time_t now = time(NULL);
+    struct tm gmt;
+    memset(&gmt, 0, sizeof(gmt));
+    gmtime_r(&now, &gmt);
+    char utc_ts[32] = {0};
+    (void)strftime(utc_ts, sizeof(utc_ts), "%Y-%m-%d %H:%M:%S", &gmt);
+
+    int updated = 0;
+    for (int i = 0; i < db_count; i++) {
+        if (apply_ldm_to_single_db(db_paths[i], clean, whitelisted, utc_ts)) {
+            updated++;
+        }
+    }
+
+    printf("OK updated=%d\n", updated);
+    return (updated > 0 || !whitelisted) ? 0 : 1;
+}
+
+static int run_reap_webcontent(int count, char **specs) {
+    int killed = 0;
+    uint64_t freed_mb = 0;
+    for (int i = 0; i < count; i++) {
+        pid_t pid = 0;
+        int unused_band = 85;
+        if (parse_pid_spec(specs[i], 85, &pid, &unused_band) != 0 || pid <= 1) continue;
+        char path[PROC_PIDPATHINFO_MAXSIZE] = {0};
+        if (proc_pidpath((int)pid, path, sizeof(path)) <= 0) continue;
+        if (classify_allowed_path(path) != JB_TARGET_WEBCONTENT) continue;
+        uint64_t fp = read_phys_footprint_mb(pid);
+        if (kill(pid, SIGKILL) == 0) {
+            killed++;
+            freed_mb += fp;
+        }
+    }
+    printf("REAP_SUM killed=%d freed_mb=%llu\n", killed, (unsigned long long)freed_mb);
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
     if (argc >= 2 && strcmp(argv[1], "--probe") == 0) {
         return (JB_GETEUID() == 0) ? 0 : 2;
@@ -794,6 +1138,18 @@ int main(int argc, char *argv[]) {
 
     if (argc == 3 && strcmp(argv[1], "--copy-safari-db") == 0) {
         return run_copy_safari_db(argv[2]);
+    }
+
+    if (argc == 3 && strcmp(argv[1], "--stage-safari-ldm") == 0) {
+        return run_stage_safari_ldm(argv[2]);
+    }
+
+    if ((argc == 4 || argc == 5) && strcmp(argv[1], "--set-safari-ldm") == 0) {
+        return run_set_safari_ldm(argv[2], argv[3], (argc == 5) ? argv[4] : NULL);
+    }
+
+    if (argc >= 3 && strcmp(argv[1], "--reap-webcontent") == 0) {
+        return run_reap_webcontent(argc - 2, &argv[2]);
     }
 
     if (argc >= 3 && strcmp(argv[1], "--query") == 0) {

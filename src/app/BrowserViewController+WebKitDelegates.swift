@@ -77,6 +77,7 @@ extension BrowserViewController:
                 return
             }
             guard config.isAutoHideBarEnabled,
+                  !isAddressBarManuallyLockedMinimized,
                   config.addressBarPosition == .bottom,
                   currentTab?.isStartPage == false,
                   omnibarOverlay.isHidden,

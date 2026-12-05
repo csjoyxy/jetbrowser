@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 // MARK: - BrowserViewController + Control Center & Site Policy
 
 extension BrowserViewController {
-    func presentMoreControlSheet() {
+    func presentMoreControlSheet(startAtSiteSettings: Bool = false) {
         dismissFloatingZoomPill(animated: false)
         let wv = currentWebView
         let liveURLStr = (currentTab?.isStartPage == true)
@@ -290,7 +290,26 @@ extension BrowserViewController {
                 }
             ]
 
-            return [displayAndPerfGroup, contentAndTranslateGroup, lowLevelGroup]
+            var groups: [[JBGlassRowItem]] = [displayAndPerfGroup, contentAndTranslateGroup, lowLevelGroup]
+            if startAtSiteSettings {
+                let zoomURL = self.currentWebView?.url ?? URL(string: liveURLStr)
+                let zoomPct = self.sitePageZoomPercent(for: zoomURL)
+                let zoomQuickGroup: [JBGlassRowItem] = [
+                    JBGlassRowItem(
+                        symbol: "textformat.size",
+                        tint: .systemBlue,
+                        title: "页面缩放",
+                        trailingText: "\(zoomPct)%",
+                        isSelected: zoomPct != 100,
+                        showsChevron: zoomPct == 100,
+                        dismissesSheet: true
+                    ) { [weak self] in
+                        self?.presentFloatingZoomPill()
+                    }
+                ]
+                groups.insert(zoomQuickGroup, at: 0)
+            }
+            return groups
         } : nil
 
         let sheet = JBGlassSheetController(
@@ -302,7 +321,8 @@ extension BrowserViewController {
             sections: buildPrimarySections(),
             primaryChipsProvider: buildPrimaryChips,
             primarySectionsProvider: buildPrimarySections,
-            secondaryPage: secondaryPage
+            secondaryPage: secondaryPage,
+            startAtSecondary: startAtSiteSettings
         )
         present(sheet, animated: false)
     }
@@ -393,6 +413,7 @@ extension BrowserViewController {
         ov.autoTranslate = enabled ? true : nil
         config.siteOverrides[host] = ov.isDefault ? nil : ov
         config.save()
+        refreshAddressBarState()
         if enabled, let wv = currentWebView, !PageTranslationEngine.shared.isTranslated(webView: wv) {
             PageTranslationEngine.shared.activateTranslation(
                 on: wv,
@@ -416,6 +437,7 @@ extension BrowserViewController {
         ov.uaMode = (mode == config.defaultUAMode) ? "inherit" : mode.rawValue
         config.siteOverrides[host] = ov.isDefault ? nil : ov
         config.save()
+        refreshAddressBarState()
 
         if let wv = currentWebView {
             wv.customUserAgent = WebCompatEngine.customUserAgentString(for: mode)
@@ -430,6 +452,7 @@ extension BrowserViewController {
         ov.domPurifierDisabled.toggle()
         config.siteOverrides[host] = ov.isDefault ? nil : ov
         config.save()
+        refreshAddressBarState()
 
         if let wv = currentWebView {
             injectConfiguredScriptsAndRules(into: wv.configuration.userContentController, forURL: wv.url?.absoluteString)
@@ -444,6 +467,7 @@ extension BrowserViewController {
         ov.liteModeEnabled = nextEnabled ? true : nil
         config.siteOverrides[host] = ov.isDefault ? nil : ov
         config.save()
+        refreshAddressBarState()
 
         let domJS = SiteLiteModeEngine.liveToggleJavaScript(enabled: nextEnabled)
         let applyToTargets: () -> Void = { [weak self] in
@@ -479,6 +503,7 @@ extension BrowserViewController {
         let compatOn = !ov.webCompatDisabled
         config.siteOverrides[host] = ov.isDefault ? nil : ov
         config.save()
+        refreshAddressBarState()
 
         if let wv = currentWebView {
             injectConfiguredScriptsAndRules(into: wv.configuration.userContentController, forURL: wv.url?.absoluteString)
@@ -498,6 +523,7 @@ extension BrowserViewController {
         ov.lockdownMode = policy
         config.siteOverrides[host] = ov.isDefault ? nil : ov
         config.save()
+        refreshAddressBarState()
         currentWebView?.reload()
         JBToastBanner.show(
             in: view,
@@ -513,6 +539,7 @@ extension BrowserViewController {
         ov.allowPopups = allow ? true : nil
         config.siteOverrides[host] = ov.isDefault ? nil : ov
         config.save()
+        refreshAddressBarState()
         JBToastBanner.show(
             in: view,
             message: allow ? "已始终允许 \(host) 打开新窗口" : "\(host) 已恢复默认弹窗策略",
@@ -565,6 +592,7 @@ extension BrowserViewController {
         ov.pageZoomPercent = (clampedPercent == 100) ? nil : clampedPercent
         config.siteOverrides[host] = ov.isDefault ? nil : ov
         config.save()
+        refreshAddressBarState()
 
         if let curWV = currentWebView {
             applyPageZoom(to: curWV, url: curWV.url ?? url)
@@ -716,6 +744,7 @@ extension BrowserViewController: UIContextMenuInteractionDelegate {
                         title: "收缩为极窄底栏",
                         image: UIImage(systemName: "chevron.down.circle")
                     ) { [weak self] _ in
+                        self?.isAddressBarManuallyLockedMinimized = true
                         self?.setAddressBarMinimized(true, animated: true)
                     }
                 )

@@ -394,6 +394,7 @@ final class BrowserViewController: UIViewController,
     var lastUserTouchTime: TimeInterval = 0
     var lastBarTransitionAt: TimeInterval = 0
     var isAddressBarMinimized: Bool = false
+    var isAddressBarManuallyLockedMinimized: Bool = false
     private var panAnchorY: CGFloat = 0
     var bgEpochCounter: UInt = 1
     var lastDidFinishJetsamApplyAt: TimeInterval = 0
@@ -548,6 +549,7 @@ final class BrowserViewController: UIViewController,
 
     @objc private func handleWebViewportPan(_ pan: UIPanGestureRecognizer) {
         guard config.isAutoHideBarEnabled,
+              !isAddressBarManuallyLockedMinimized,
               config.addressBarPosition == .bottom,
               currentTab?.isStartPage == false,
               omnibarOverlay.isHidden,
@@ -833,6 +835,12 @@ final class BrowserViewController: UIViewController,
         addressBar.onTapMore = { [weak self] in
             self?.presentMoreControlSheet()
         }
+        addressBar.onTapSiteSettings = { [weak self] in
+            self?.presentMoreControlSheet(startAtSiteSettings: true)
+        }
+        addressBar.onLongPressSiteSettings = { [weak self] in
+            self?.presentFloatingZoomPill()
+        }
         addressBar.onLongPressMore = { [weak self] in
             self?.presentFloatingZoomPill()
         }
@@ -844,9 +852,11 @@ final class BrowserViewController: UIViewController,
             self?.resetCurrentSitePageZoom() ?? 100
         }
         addressBar.onRequestMinimize = { [weak self] in
+            self?.isAddressBarManuallyLockedMinimized = true
             self?.setAddressBarMinimized(true, animated: true)
         }
         addressBar.onRequestExpand = { [weak self] in
+            self?.isAddressBarManuallyLockedMinimized = false
             self?.setAddressBarMinimized(false, animated: true)
         }
         addressBar.onSwipeAddressStep = { [weak self] step in
@@ -1269,6 +1279,7 @@ final class BrowserViewController: UIViewController,
         if tab.isStartPage && webViews[tab.id] == nil {
             dehydratedStandbyView.isHidden = true
             startPageView.isHidden = false
+            isAddressBarManuallyLockedMinimized = false
             setAddressBarMinimized(false, animated: false)
             startPageView.updateSpace(config.activeSpace)
             startPageView.reloadBookmarks()
@@ -1286,7 +1297,9 @@ final class BrowserViewController: UIViewController,
             let dom = JBURLHelper.displayDomain(tab.urlString)
             dehydratedStandbyView.configure(title: tab.title, domain: dom, snapshot: snap)
             dehydratedStandbyView.isHidden = false
-            setAddressBarMinimized(false, animated: false)
+            if !isAddressBarManuallyLockedMinimized {
+                setAddressBarMinimized(false, animated: false)
+            }
             refreshAddressBarState()
             return
         } else {
@@ -1305,7 +1318,9 @@ final class BrowserViewController: UIViewController,
             config.save()
         }
 
-        setAddressBarMinimized(false, animated: false)
+        if !isAddressBarManuallyLockedMinimized {
+            setAddressBarMinimized(false, animated: false)
+        }
         refreshAddressBarState()
         applyForegroundJetsamProtectionSoon()
     }
@@ -1399,7 +1414,9 @@ final class BrowserViewController: UIViewController,
         injectConfiguredScriptsAndRules(into: wv.configuration.userContentController, forURL: url.absoluteString)
         performCookieSafeLoad(url, forTabId: tab.id, on: wv)
 
-        setAddressBarMinimized(false, animated: true)
+        if !isAddressBarManuallyLockedMinimized {
+            setAddressBarMinimized(false, animated: true)
+        }
         refreshAddressBarState()
     }
 
@@ -1439,6 +1456,14 @@ final class BrowserViewController: UIViewController,
         let isTranslated = PageTranslationEngine.shared.isTranslated(webView: wv)
         let activeMode = PageTranslationEngine.shared.activeMode(for: wv, fallback: config.effectiveTranslateDisplayMode)
         let isLockdownActive = tab.isStartPage ? false : shouldEnforceLockdown(forURL: urlStr)
+        let lowerURL = urlStr.lowercased()
+        let isHTTP = !tab.isStartPage && (lowerURL.hasPrefix("http://") || lowerURL.hasPrefix("https://"))
+        let host = JBURLHelper.hostKey(urlStr)
+        let ov = host.isEmpty ? nil : config.siteOverrides[host]
+        let isLockdownWhitelisted = isHTTP
+            && !isLockdownActive
+            && (JBLockdownPolicy.normalizeGlobal(config.lockdownGlobalPolicy) != JBLockdownPolicy.exempt)
+        let hasCustomSitePolicy = isHTTP && ((ov != nil && !ov!.isDefault) || isLockdownWhitelisted)
         addressBar.updateState(
             urlString: urlStr,
             space: config.activeSpace,
@@ -1450,7 +1475,8 @@ final class BrowserViewController: UIViewController,
             isPageTranslated: isTranslated,
             translateMode: activeMode,
             translateProvider: config.effectiveTranslateProvider,
-            isLockdownActive: isLockdownActive
+            isLockdownActive: isLockdownActive,
+            hasCustomSitePolicy: hasCustomSitePolicy
         )
     }
 
@@ -1584,6 +1610,7 @@ final class BrowserViewController: UIViewController,
         guard !host.isEmpty else { return }
 
         if config.addressBarPosition == .bottom && isAddressBarMinimized {
+            isAddressBarManuallyLockedMinimized = false
             setAddressBarMinimized(false, animated: true)
         }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -1964,6 +1991,7 @@ final class BrowserViewController: UIViewController,
             self.applyAppearanceStyle()
             self.syncGlobalLockdownPolicy()
             if !updated.isAutoHideBarEnabled || updated.addressBarPosition != .bottom {
+                self.isAddressBarManuallyLockedMinimized = false
                 self.setAddressBarMinimized(false, animated: true)
             }
             if barChanged {

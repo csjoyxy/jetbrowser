@@ -15,6 +15,8 @@ final class BottomBarView: UIView {
     var onTapBack: (() -> Void)?
     var onTapForward: (() -> Void)?
     var onTapAddress: (() -> Void)?
+    var onTapSiteSettings: (() -> Void)?
+    var onLongPressSiteSettings: (() -> Void)?
     var onTapTranslate: (() -> Void)?
     var onSelectTranslateMode: ((TranslateDisplayMode) -> Void)?
     var onRestoreOriginal: (() -> Void)?
@@ -45,6 +47,7 @@ final class BottomBarView: UIView {
     private let forwardButton = UIButton(type: .system)
 
     private let addressCapsule = UIControl()
+    private let siteSettingsButton = UIButton(type: .system)
     private let securityIcon = UIImageView()
     private let domainLabel = UILabel()
     private let translateButton = UIButton(type: .system)
@@ -203,9 +206,23 @@ final class BottomBarView: UIView {
         addressCapsule.addTarget(self, action: #selector(addressTapped), for: .touchUpInside)
         barRow.addSubview(addressCapsule)
 
+        siteSettingsButton.translatesAutoresizingMaskIntoConstraints = false
+        siteSettingsButton.tintColor = .secondaryLabel
+        siteSettingsButton.setImage(
+            UIImage(
+                systemName: "slider.horizontal.3",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)
+            ),
+            for: .normal
+        )
+        siteSettingsButton.isHidden = true
+        siteSettingsButton.addTarget(self, action: #selector(siteSettingsTapped), for: .touchUpInside)
+        addressCapsule.addSubview(siteSettingsButton)
+
         securityIcon.translatesAutoresizingMaskIntoConstraints = false
         securityIcon.contentMode = .scaleAspectFit
         securityIcon.tintColor = .secondaryLabel
+        securityIcon.isUserInteractionEnabled = false
         securityIcon.setContentHuggingPriority(.required, for: .horizontal)
         addressCapsule.addSubview(securityIcon)
 
@@ -308,12 +325,17 @@ final class BottomBarView: UIView {
             addressCapsule.centerYAnchor.constraint(equalTo: barRow.centerYAnchor),
             addressCapsule.heightAnchor.constraint(equalToConstant: 38),
 
-            securityIcon.leadingAnchor.constraint(equalTo: addressCapsule.leadingAnchor, constant: 11),
+            siteSettingsButton.leadingAnchor.constraint(equalTo: addressCapsule.leadingAnchor, constant: 2),
+            siteSettingsButton.centerYAnchor.constraint(equalTo: addressCapsule.centerYAnchor),
+            siteSettingsButton.widthAnchor.constraint(equalToConstant: 34),
+            siteSettingsButton.heightAnchor.constraint(equalToConstant: 36),
+
+            securityIcon.centerXAnchor.constraint(equalTo: siteSettingsButton.centerXAnchor),
             securityIcon.centerYAnchor.constraint(equalTo: addressCapsule.centerYAnchor),
             securityIcon.widthAnchor.constraint(equalToConstant: 13),
             securityIcon.heightAnchor.constraint(equalToConstant: 13),
 
-            domainLabel.leadingAnchor.constraint(equalTo: securityIcon.trailingAnchor, constant: 5),
+            domainLabel.leadingAnchor.constraint(equalTo: siteSettingsButton.trailingAnchor, constant: 1),
             domainLabel.trailingAnchor.constraint(equalTo: capsuleTrailingStack.leadingAnchor, constant: -3),
             domainLabel.centerYAnchor.constraint(equalTo: addressCapsule.centerYAnchor),
 
@@ -458,7 +480,8 @@ final class BottomBarView: UIView {
         isPageTranslated: Bool = false,
         translateMode: TranslateDisplayMode = .bilingual,
         translateProvider: TranslateProvider = .freeAggregator,
-        isLockdownActive: Bool = true
+        isLockdownActive: Bool = true,
+        hasCustomSitePolicy: Bool = false
     ) {
         backButton.isEnabled = canGoBack
         backButton.alpha = canGoBack ? 1.0 : 0.34
@@ -472,8 +495,16 @@ final class BottomBarView: UIView {
         )
 
         let isStart = urlString.isEmpty
+        let lowerURL = urlString.lowercased()
+        let isHTTPPage = !isStart && (lowerURL.hasPrefix("https://") || lowerURL.hasPrefix("http://"))
         translateButton.isHidden = isStart
         reloadStopButton.isHidden = isStart
+        siteSettingsButton.isHidden = !isHTTPPage
+        securityIcon.isHidden = isHTTPPage
+        if isHTTPPage {
+            siteSettingsButton.tintColor = hasCustomSitePolicy ? .systemBlue : .secondaryLabel
+        }
+
         let domain = isStart ? "搜索或输入网址" : JBURLHelper.displayDomain(urlString)
         domainLabel.text = domain
         domainLabel.textColor = isStart ? .secondaryLabel : .label
@@ -491,7 +522,7 @@ final class BottomBarView: UIView {
             securityIcon.tintColor = .secondaryLabel
             miniSecurityIcon.image = UIImage(systemName: "magnifyingglass", withConfiguration: miniIconCfg)
             miniSecurityIcon.tintColor = .secondaryLabel
-        } else if urlString.lowercased().hasPrefix("https://") {
+        } else if lowerURL.hasPrefix("https://") {
             let sym = isLockdownActive ? "lock.shield.fill" : "lock.fill"
             let fg = JBGlassPalette.foreground(for: isLockdownActive ? .cobalt : .emerald)
             securityIcon.image = UIImage(systemName: sym, withConfiguration: iconCfg)
@@ -570,6 +601,12 @@ final class BottomBarView: UIView {
             lp.minimumPressDuration = 0.35
             moreButton.addGestureRecognizer(lp)
         }
+        let hasSiteLP = siteSettingsButton.gestureRecognizers?.contains(where: { $0 is UILongPressGestureRecognizer }) ?? false
+        if !hasSiteLP {
+            let lp = UILongPressGestureRecognizer(target: self, action: #selector(handleSiteSettingsLongPress(_:)))
+            lp.minimumPressDuration = 0.35
+            siteSettingsButton.addGestureRecognizer(lp)
+        }
     }
 
     func contextMenuTarget(for interaction: UIContextMenuInteraction) -> BottomBarMenuTarget? {
@@ -589,9 +626,20 @@ final class BottomBarView: UIView {
         onLongPressMore?()
     }
 
+    @objc private func handleSiteSettingsLongPress(_ lp: UILongPressGestureRecognizer) {
+        guard lp.state == .began else { return }
+        siteSettingsButton.cancelTracking(with: nil)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        onLongPressSiteSettings?()
+    }
+
     @objc private func backTapped() { onTapBack?() }
     @objc private func forwardTapped() { onTapForward?() }
     @objc private func addressTapped() { onTapAddress?() }
+    @objc private func siteSettingsTapped() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        onTapSiteSettings?()
+    }
     @objc private func translateTapped() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         onTapTranslate?()

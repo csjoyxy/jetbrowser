@@ -697,8 +697,9 @@ final class JBGlassSheetController: UIViewController {
     private let primaryChipsProvider: (() -> [JBGlassChipItem])?
     private let primarySectionsProvider: (() -> [[JBGlassRowItem]])?
     private let secondaryPage: JBGlassSecondaryPage?
+    private let showsBackOnSecondary: Bool
 
-    private var isShowingSecondary = false
+    private var isShowingSecondary: Bool
 
     private let dimView = UIView()
     private let shadowWrap = UIView()
@@ -720,7 +721,8 @@ final class JBGlassSheetController: UIViewController {
         sections: [[JBGlassRowItem]],
         primaryChipsProvider: (() -> [JBGlassChipItem])? = nil,
         primarySectionsProvider: (() -> [[JBGlassRowItem]])? = nil,
-        secondaryPage: JBGlassSecondaryPage? = nil
+        secondaryPage: JBGlassSecondaryPage? = nil,
+        startAtSecondary: Bool = false
     ) {
         self.headerIcon = icon
         self.sheetTitle = title
@@ -732,6 +734,9 @@ final class JBGlassSheetController: UIViewController {
         self.primaryChipsProvider = primaryChipsProvider
         self.primarySectionsProvider = primarySectionsProvider
         self.secondaryPage = secondaryPage
+        let openSecondary = startAtSecondary && (secondaryPage != nil)
+        self.isShowingSecondary = openSecondary
+        self.showsBackOnSecondary = !openSecondary
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .overFullScreen
         modalTransitionStyle = .crossDissolve
@@ -1020,21 +1025,6 @@ final class JBGlassSheetController: UIViewController {
         textStack.addArrangedSubview(titleLbl)
 
         if isShowingSecondary, let sec = secondaryPage {
-            let backBtn = UIButton(type: .system)
-            backBtn.translatesAutoresizingMaskIntoConstraints = false
-            backBtn.backgroundColor = UIColor.tertiarySystemFill.withAlphaComponent(0.9)
-            backBtn.layer.cornerRadius = 14
-            backBtn.setImage(
-                UIImage(systemName: "chevron.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .bold)),
-                for: .normal
-            )
-            backBtn.setTitle(" 返回", for: .normal)
-            backBtn.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
-            backBtn.tintColor = .label
-            backBtn.contentEdgeInsets = UIEdgeInsets(top: 0, left: 10, bottom: 0, right: 12)
-            backBtn.addTarget(self, action: #selector(backToPrimaryTapped), for: .touchUpInside)
-            container.addSubview(backBtn)
-
             titleLbl.text = sec.title
             if !sec.subtitle.isEmpty {
                 let subLbl = UILabel()
@@ -1045,17 +1035,53 @@ final class JBGlassSheetController: UIViewController {
                 textStack.addArrangedSubview(subLbl)
             }
 
-            NSLayoutConstraint.activate([
-                backBtn.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                backBtn.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-                backBtn.heightAnchor.constraint(equalToConstant: 28),
+            let leadingAnchorView: UIView
+            if showsBackOnSecondary {
+                let backBtn = UIButton(type: .system)
+                backBtn.translatesAutoresizingMaskIntoConstraints = false
+                backBtn.backgroundColor = UIColor.tertiarySystemFill.withAlphaComponent(0.9)
+                backBtn.layer.cornerRadius = 14
+                backBtn.setImage(
+                    UIImage(systemName: "chevron.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .bold)),
+                    for: .normal
+                )
+                backBtn.setTitle(" 返回", for: .normal)
+                backBtn.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+                backBtn.tintColor = .label
+                backBtn.contentEdgeInsets = UIEdgeInsets(top: 0, left: 10, bottom: 0, right: 12)
+                backBtn.addTarget(self, action: #selector(backToPrimaryTapped), for: .touchUpInside)
+                container.addSubview(backBtn)
+                NSLayoutConstraint.activate([
+                    backBtn.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                    backBtn.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+                    backBtn.heightAnchor.constraint(equalToConstant: 28)
+                ])
+                leadingAnchorView = backBtn
+            } else {
+                let avatar = JBSquircleAvatarView(frame: .zero)
+                switch headerIcon {
+                case .siteTitle(let t, let seed):
+                    avatar.configureWithTitle(t, seedKey: seed, fontSize: 17)
+                case .symbol(let name, let top, let bottom):
+                    avatar.configureWithSymbol(name, topColor: top, bottomColor: bottom, pointSize: 17)
+                }
+                container.addSubview(avatar)
+                NSLayoutConstraint.activate([
+                    avatar.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                    avatar.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+                    avatar.widthAnchor.constraint(equalToConstant: 38),
+                    avatar.heightAnchor.constraint(equalToConstant: 38)
+                ])
+                leadingAnchorView = avatar
+            }
 
+            NSLayoutConstraint.activate([
                 closeBtn.trailingAnchor.constraint(equalTo: container.trailingAnchor),
                 closeBtn.centerYAnchor.constraint(equalTo: container.centerYAnchor),
                 closeBtn.widthAnchor.constraint(equalToConstant: 28),
                 closeBtn.heightAnchor.constraint(equalToConstant: 28),
 
-                textStack.leadingAnchor.constraint(equalTo: backBtn.trailingAnchor, constant: 10),
+                textStack.leadingAnchor.constraint(equalTo: leadingAnchorView.trailingAnchor, constant: 10),
                 textStack.trailingAnchor.constraint(lessThanOrEqualTo: closeBtn.leadingAnchor, constant: -8),
                 textStack.topAnchor.constraint(equalTo: container.topAnchor, constant: 1),
                 textStack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -1),

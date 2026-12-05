@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 
 extension BrowserViewController {
     func presentMoreControlSheet() {
+        dismissFloatingZoomPill(animated: false)
         let wv = currentWebView
         let liveURLStr = (currentTab?.isStartPage == true)
             ? ""
@@ -125,7 +126,26 @@ extension BrowserViewController {
             let siteAutoTrans = config.siteOverrides[host]?.autoTranslate ?? false
             let flippedTransMode: TranslateDisplayMode = (curTranslateMode == .bilingual) ? .targetOnly : .bilingual
 
-            var pageRows: [JBGlassRowItem] = [
+            let pageScheme = pageURL.scheme?.lowercased() ?? ""
+            let isHTTPZoomTarget = (pageScheme == "http" || pageScheme == "https") && !host.isEmpty
+            let curZoomPercent = isHTTPZoomTarget ? sitePageZoomPercent(for: pageURL) : 100
+
+            var pageRows: [JBGlassRowItem] = []
+            if isHTTPZoomTarget {
+                pageRows.append(
+                    JBGlassRowItem(
+                        symbol: "textformat.size",
+                        tint: .systemBlue,
+                        title: "页面缩放",
+                        trailingText: "\(curZoomPercent)%",
+                        isSelected: curZoomPercent != 100,
+                        showsChevron: curZoomPercent == 100
+                    ) { [weak self] in
+                        self?.presentFloatingZoomPill()
+                    }
+                )
+            }
+            pageRows.append(contentsOf: [
                 JBGlassRowItem(
                     symbol: "arrow.clockwise",
                     tint: .systemBlue,
@@ -202,7 +222,7 @@ extension BrowserViewController {
                 ) { [weak self] in
                     self?.forceDehydrateCurrentTab()
                 }
-            ]
+            ])
 
             if config.addressBarPosition == .bottom {
                 pageRows.append(
@@ -300,27 +320,12 @@ extension BrowserViewController {
         ]
         sections.append(hubRows)
 
-        let livePageURL = hasLivePage ? URL(string: liveURLStr) : nil
-        let liveScheme = livePageURL?.scheme?.lowercased() ?? ""
-        let isHTTPPage = hasLivePage && (liveScheme == "http" || liveScheme == "https") && !host.isEmpty
-        let pageZoomItem: JBGlassPageZoomItem? = hasLivePage ? JBGlassPageZoomItem(
-            initialPercent: isHTTPPage ? sitePageZoomPercent(for: livePageURL) : 100,
-            isEnabled: isHTTPPage,
-            onStep: { [weak self] delta in
-                self?.stepCurrentSitePageZoom(delta: delta) ?? 100
-            },
-            onReset: { [weak self] in
-                self?.resetCurrentSitePageZoom() ?? 100
-            }
-        ) : nil
-
         let sheet = JBGlassSheetController(
             icon: headerIcon,
             title: displayTitle,
             subtitle: subtitle,
             chips: chips,
             tiles: tiles,
-            pageZoomItem: pageZoomItem,
             sections: sections
         )
         present(sheet, animated: false)
@@ -507,8 +512,8 @@ extension BrowserViewController {
     func applyPageZoom(to webView: WKWebView, url: URL?) {
         let percent = sitePageZoomPercent(for: url)
         let target = CGFloat(percent) / 100.0
-        if abs(webView.pageZoom - target) > 0.001 {
-            webView.pageZoom = target
+        if abs(JBWebViewGetViewScale(webView) - target) > 0.001 {
+            JBWebViewSetViewScale(webView, target)
         }
     }
 
@@ -555,5 +560,206 @@ extension BrowserViewController {
     @discardableResult
     func resetCurrentSitePageZoom() -> Int {
         return updateCurrentSitePageZoom(to: 100)
+    }
+}
+
+extension BrowserViewController: UIContextMenuInteractionDelegate {
+    func contextMenuInteraction(
+        _ interaction: UIContextMenuInteraction,
+        configurationForMenuAtLocation location: CGPoint
+    ) -> UIContextMenuConfiguration? {
+        guard let target = addressBar.contextMenuTarget(for: interaction) else {
+            return nil
+        }
+
+        let liveURLStr = (currentTab?.isStartPage == true)
+            ? ""
+            : (currentWebView?.url?.absoluteString ?? currentTab?.urlString ?? "")
+        let host = JBURLHelper.hostKey(liveURLStr)
+
+        switch target {
+        case .translate:
+            guard !liveURLStr.isEmpty else { return nil }
+            let wv = currentWebView
+            let isTranslated = PageTranslationEngine.shared.isTranslated(webView: wv)
+            let activeMode = PageTranslationEngine.shared.activeMode(for: wv, fallback: config.effectiveTranslateDisplayMode)
+            let siteAutoTrans = (!host.isEmpty && (config.siteOverrides[host]?.autoTranslate ?? false))
+            let actions: [UIAction] = [
+                UIAction(
+                    title: "仅显示译文",
+                    image: UIImage(systemName: "doc.plaintext"),
+                    state: (isTranslated && activeMode == .targetOnly) ? .on : .off
+                ) { [weak self] _ in
+                    self?.switchPageTranslationModeOnCurrentTab(to: .targetOnly)
+                },
+                UIAction(
+                    title: "双语对照",
+                    image: UIImage(systemName: "text.bubble"),
+                    state: (isTranslated && activeMode == .bilingual) ? .on : .off
+                ) { [weak self] _ in
+                    self?.switchPageTranslationModeOnCurrentTab(to: .bilingual)
+                },
+                UIAction(
+                    title: "恢复原文",
+                    image: UIImage(systemName: "arrow.uturn.backward"),
+                    attributes: isTranslated ? .destructive : .disabled
+                ) { [weak self] _ in
+                    self?.restorePageTranslationOnCurrentTab()
+                },
+                UIAction(
+                    title: "此域名自动翻译",
+                    image: UIImage(systemName: "globe"),
+                    attributes: host.isEmpty ? .disabled : [],
+                    state: siteAutoTrans ? .on : .off
+                ) { [weak self] _ in
+                    self?.setSiteAutoTranslate(host: host, enabled: !siteAutoTrans)
+                }
+            ]
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+                UIMenu(title: "网页翻译", children: actions)
+            }
+
+        case .reloadStop:
+            guard !liveURLStr.isEmpty else { return nil }
+            let curUA = WebCompatEngine.effectiveUAMode(
+                forURL: liveURLStr,
+                defaultMode: config.defaultUAMode,
+                siteOverrides: config.siteOverrides
+            )
+            let toggleTarget: UAMode = (curUA == .desktopMac) ? .safari18Mobile : .desktopMac
+            let actions: [UIAction] = [
+                UIAction(
+                    title: "切换桌面/移动版",
+                    image: UIImage(systemName: curUA == .desktopMac ? "iphone" : "desktopcomputer"),
+                    attributes: host.isEmpty ? .disabled : []
+                ) { [weak self] _ in
+                    self?.setSiteUAMode(host: host, mode: toggleTarget)
+                },
+                UIAction(
+                    title: "忽略缓存强制刷新",
+                    image: UIImage(systemName: "arrow.clockwise.circle")
+                ) { [weak self] _ in
+                    self?.errorOverlay.isHidden = true
+                    self?.currentWebView?.reloadFromOrigin()
+                },
+                UIAction(
+                    title: "立即脱水释放内存",
+                    image: UIImage(systemName: "moon.zzz.fill")
+                ) { [weak self] _ in
+                    self?.forceDehydrateCurrentTab()
+                }
+            ]
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+                UIMenu(title: "", children: actions)
+            }
+
+        case .address:
+            var actions: [UIAction] = []
+            if !liveURLStr.isEmpty {
+                actions.append(
+                    UIAction(
+                        title: "拷贝链接",
+                        image: UIImage(systemName: "doc.on.doc")
+                    ) { [weak self] _ in
+                        UIPasteboard.general.string = liveURLStr
+                        if let self = self {
+                            JBToastBanner.show(in: self.view, message: "链接已复制到剪贴板", symbol: "doc.on.doc.fill", tint: .systemTeal)
+                        }
+                    }
+                )
+            }
+            if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !clip.isEmpty {
+                actions.append(
+                    UIAction(
+                        title: "粘贴并前往",
+                        image: UIImage(systemName: "doc.on.clipboard")
+                    ) { [weak self] _ in
+                        self?.navigateCurrentTab(userInput: clip)
+                    }
+                )
+            }
+            if config.addressBarPosition == .bottom && currentTab?.isStartPage == false && !isAddressBarMinimized {
+                actions.append(
+                    UIAction(
+                        title: "收缩为极窄底栏",
+                        image: UIImage(systemName: "chevron.down.circle")
+                    ) { [weak self] _ in
+                        self?.setAddressBarMinimized(true, animated: true)
+                    }
+                )
+            }
+            guard !actions.isEmpty else { return nil }
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+                UIMenu(title: "", children: actions)
+            }
+
+        case .tabs:
+            let actions: [UIAction] = [
+                UIAction(
+                    title: "新建标签页",
+                    image: UIImage(systemName: "plus")
+                ) { [weak self] _ in
+                    guard let self = self else { return }
+                    self.createNewTab(in: self.config.activeSpace, urlString: "", selectImmediately: true)
+                },
+                UIAction(
+                    title: "新建无痕标签页",
+                    image: UIImage(systemName: "eye.slash")
+                ) { [weak self] _ in
+                    self?.switchSpace(to: .incognito)
+                    self?.createNewTab(in: .incognito, urlString: "", selectImmediately: true)
+                },
+                UIAction(
+                    title: "关闭当前标签页",
+                    image: UIImage(systemName: "xmark"),
+                    attributes: .destructive
+                ) { [weak self] _ in
+                    guard let self = self, let cur = self.currentTab else { return }
+                    self.closeTab(id: cur.id)
+                }
+            ]
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+                UIMenu(title: "", children: actions)
+            }
+
+        case .back:
+            guard let wv = currentWebView else { return nil }
+            let backItems = Array(wv.backForwardList.backList.reversed().prefix(8))
+            guard !backItems.isEmpty else { return nil }
+            let actions = backItems.map { item -> UIAction in
+                let rawTitle = (item.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = rawTitle.isEmpty ? JBURLHelper.displayDomain(item.url.absoluteString) : rawTitle
+                let display = label.isEmpty ? item.url.absoluteString : label
+                return UIAction(
+                    title: display,
+                    image: UIImage(systemName: "clock")
+                ) { [weak wv] _ in
+                    wv?.go(to: item)
+                }
+            }
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+                UIMenu(title: "历史后退", children: actions)
+            }
+
+        case .forward:
+            guard let wv = currentWebView else { return nil }
+            let forwardItems = Array(wv.backForwardList.forwardList.prefix(8))
+            guard !forwardItems.isEmpty else { return nil }
+            let actions = forwardItems.map { item -> UIAction in
+                let rawTitle = (item.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = rawTitle.isEmpty ? JBURLHelper.displayDomain(item.url.absoluteString) : rawTitle
+                let display = label.isEmpty ? item.url.absoluteString : label
+                return UIAction(
+                    title: display,
+                    image: UIImage(systemName: "arrow.forward")
+                ) { [weak wv] _ in
+                    wv?.go(to: item)
+                }
+            }
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+                UIMenu(title: "历史前进", children: actions)
+            }
+        }
     }
 }

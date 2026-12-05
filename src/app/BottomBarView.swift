@@ -2,6 +2,15 @@ import UIKit
 
 // MARK: - Safari-Interactive Specular Frosted Glass Dock Bar (Expandable & Ultra-Slim Mini Domain Strip)
 
+enum BottomBarMenuTarget {
+    case back
+    case forward
+    case address
+    case translate
+    case reloadStop
+    case tabs
+}
+
 final class BottomBarView: UIView {
     var onTapBack: (() -> Void)?
     var onTapForward: (() -> Void)?
@@ -17,6 +26,7 @@ final class BottomBarView: UIView {
     var onQuickDehydrateCurrentTab: (() -> Void)?
     var onQuickCloseCurrentTab: (() -> Void)?
     var onTapMore: (() -> Void)?
+    var onLongPressMore: (() -> Void)?
     var onRequestMinimize: (() -> Void)?
     var onRequestExpand: (() -> Void)?
     /// direction: -1 = swipe right (previous tab), +1 = swipe left (next tab or create new at rightmost)
@@ -241,21 +251,6 @@ final class BottomBarView: UIView {
 
         tabCountButton.translatesAutoresizingMaskIntoConstraints = false
         tabCountButton.addTarget(self, action: #selector(tabsTapped), for: .touchUpInside)
-        tabCountButton.showsMenuAsPrimaryAction = false
-        tabCountButton.menu = UIMenu(title: "标签快捷操作", children: [
-            UIAction(title: "新建标签页", image: UIImage(systemName: "plus")) { [weak self] _ in
-                self?.onQuickNewTab?()
-            },
-            UIAction(title: "新建无痕标签", image: UIImage(systemName: "eye.slash")) { [weak self] _ in
-                self?.onQuickNewIncognitoTab?()
-            },
-            UIAction(title: "立即脱水当前页（释放内存）", image: UIImage(systemName: "moon.zzz.fill")) { [weak self] _ in
-                self?.onQuickDehydrateCurrentTab?()
-            },
-            UIAction(title: "关闭当前标签", image: UIImage(systemName: "xmark"), attributes: .destructive) { [weak self] _ in
-                self?.onQuickCloseCurrentTab?()
-            }
-        ])
 
         let badgeBox = UIView()
         badgeBox.translatesAutoresizingMaskIntoConstraints = false
@@ -450,41 +445,6 @@ final class BottomBarView: UIView {
         let cfg = UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
         translateButton.setImage(UIImage(systemName: sym, withConfiguration: cfg), for: .normal)
         translateButton.tintColor = isTranslated ? .systemBlue : .secondaryLabel
-
-        var actions: [UIMenuElement] = [
-            UIAction(
-                title: "双语对照翻译",
-                image: UIImage(systemName: "text.bubble"),
-                state: (isTranslated && mode == .bilingual) ? .on : .off
-            ) { [weak self] _ in
-                self?.onSelectTranslateMode?(.bilingual)
-            },
-            UIAction(
-                title: "仅显示译文",
-                image: UIImage(systemName: "doc.plaintext"),
-                state: (isTranslated && mode == .targetOnly) ? .on : .off
-            ) { [weak self] _ in
-                self?.onSelectTranslateMode?(.targetOnly)
-            },
-            UIAction(
-                title: "切换通道：当前为\(provider.shortTitle)",
-                image: UIImage(systemName: "bolt.horizontal.circle")
-            ) { [weak self] _ in
-                self?.onToggleTranslateProvider?()
-            }
-        ]
-        if isTranslated {
-            actions.append(
-                UIAction(
-                    title: "还原网页原文",
-                    image: UIImage(systemName: "arrow.uturn.backward"),
-                    attributes: .destructive
-                ) { [weak self] _ in
-                    self?.onRestoreOriginal?()
-                }
-            )
-        }
-        translateButton.menu = UIMenu(title: "网页翻译（点按快捷开关）", children: actions)
     }
 
     func updateState(
@@ -596,6 +556,37 @@ final class BottomBarView: UIView {
     @objc private func miniStripTapped() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         onRequestExpand?()
+    }
+
+    func attachContextMenus(delegate: UIContextMenuInteractionDelegate) {
+        let targets: [UIView] = [backButton, forwardButton, addressCapsule, translateButton, reloadStopButton, tabCountButton]
+        for target in targets {
+            target.interactions.filter { $0 is UIContextMenuInteraction }.forEach { target.removeInteraction($0) }
+            target.addInteraction(UIContextMenuInteraction(delegate: delegate))
+        }
+        let hasMoreLP = moreButton.gestureRecognizers?.contains(where: { $0 is UILongPressGestureRecognizer }) ?? false
+        if !hasMoreLP {
+            let lp = UILongPressGestureRecognizer(target: self, action: #selector(handleMoreLongPress(_:)))
+            lp.minimumPressDuration = 0.35
+            moreButton.addGestureRecognizer(lp)
+        }
+    }
+
+    func contextMenuTarget(for interaction: UIContextMenuInteraction) -> BottomBarMenuTarget? {
+        guard let v = interaction.view else { return nil }
+        if v === backButton { return .back }
+        if v === forwardButton { return .forward }
+        if v === addressCapsule { return .address }
+        if v === translateButton { return .translate }
+        if v === reloadStopButton { return .reloadStop }
+        if v === tabCountButton { return .tabs }
+        return nil
+    }
+
+    @objc private func handleMoreLongPress(_ lp: UILongPressGestureRecognizer) {
+        guard lp.state == .began else { return }
+        moreButton.cancelTracking(with: nil)
+        onLongPressMore?()
     }
 
     @objc private func backTapped() { onTapBack?() }

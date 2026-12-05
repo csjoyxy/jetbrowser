@@ -1370,6 +1370,43 @@ void JBBridgeApplyWebpageLockdownPreference(WKWebpagePreferences *prefs, BOOL lo
     }
 }
 
+void JBWebViewSetViewScale(WKWebView *webView, CGFloat scale) {
+    if (!webView) return;
+    if (@available(iOS 14.0, *)) {
+        if (fabs(webView.pageZoom - 1.0) > 0.001) {
+            webView.pageZoom = 1.0;
+        }
+    }
+    SEL setSel = NSSelectorFromString(@"_setViewScale:");
+    if ([webView respondsToSelector:setSel]) {
+        @try {
+            ((void (*)(id, SEL, CGFloat))objc_msgSend)(webView, setSel, scale);
+            return;
+        } @catch (__unused NSException *ex) {}
+    }
+    if (@available(iOS 14.0, *)) {
+        webView.pageZoom = scale;
+    }
+}
+
+CGFloat JBWebViewGetViewScale(WKWebView *webView) {
+    if (!webView) return 1.0;
+    SEL getSel = NSSelectorFromString(@"_viewScale");
+    if ([webView respondsToSelector:getSel]) {
+        @try {
+            CGFloat val = ((CGFloat (*)(id, SEL))objc_msgSend)(webView, getSel);
+            if (val > 0.01) {
+                return val;
+            }
+        } @catch (__unused NSException *ex) {}
+    }
+    if (@available(iOS 14.0, *)) {
+        CGFloat z = webView.pageZoom;
+        return (z > 0.01) ? z : 1.0;
+    }
+    return 1.0;
+}
+
 // MARK: - TLS Certificate Info & Self-Signed Trust Helper
 
 NSDictionary<NSString *, NSString *> *JBBridgeExtractLeafCertInfo(SecTrustRef trust) {

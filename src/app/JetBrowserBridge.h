@@ -48,6 +48,8 @@ FOUNDATION_EXPORT void JBBridgeConfigureBFCachePreferences(WKPreferences * _Null
 FOUNDATION_EXPORT NSInteger JBBridgeUnlockExperimentalWebKitFeatures(WKPreferences * _Nullable prefs);
 FOUNDATION_EXPORT NSArray<NSString *> *JBBridgeLastUnlockedExperimentalFeatureKeys(void);
 FOUNDATION_EXPORT void JBBridgeConfigureWebViewModernExtras(WKWebView * _Nullable webView);
+FOUNDATION_EXPORT void JBWebViewSetViewScale(WKWebView * _Nullable webView, CGFloat scale);
+FOUNDATION_EXPORT CGFloat JBWebViewGetViewScale(WKWebView * _Nullable webView);
 
 FOUNDATION_EXPORT NSString *JBBridgeResolveDataContainerPath(void);
 FOUNDATION_EXPORT BOOL JBBridgeIsLockdownBypassIgnored(void);

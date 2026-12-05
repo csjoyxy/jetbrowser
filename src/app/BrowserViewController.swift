@@ -168,6 +168,201 @@ private final class DehydratedStandbyView: UIView {
     }
 }
 
+private final class FloatingPageZoomPillOverlay: UIView {
+    var onStep: ((Int) -> Int)?
+    var onReset: (() -> Int)?
+    var onDismiss: (() -> Void)?
+
+    private var currentPercent: Int = 100
+    private let dismissBackdrop = UIControl()
+    private let shadowWrap = UIView()
+    private let pillBlur = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+    private let smallButton = UIButton(type: .system)
+    private let resetButton = UIButton(type: .system)
+    private let largeButton = UIButton(type: .system)
+    private let div1 = UIView()
+    private let div2 = UIView()
+    private var pillBottomConstraint: NSLayoutConstraint?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        translatesAutoresizingMaskIntoConstraints = false
+        isHidden = true
+
+        dismissBackdrop.translatesAutoresizingMaskIntoConstraints = false
+        dismissBackdrop.backgroundColor = .clear
+        dismissBackdrop.addTarget(self, action: #selector(handleBackdropTap), for: .touchUpInside)
+        addSubview(dismissBackdrop)
+
+        shadowWrap.translatesAutoresizingMaskIntoConstraints = false
+        shadowWrap.backgroundColor = .clear
+        shadowWrap.layer.shadowColor = UIColor.black.cgColor
+        shadowWrap.layer.shadowOpacity = 0.16
+        shadowWrap.layer.shadowRadius = 14
+        shadowWrap.layer.shadowOffset = CGSize(width: 0, height: 5)
+        addSubview(shadowWrap)
+
+        pillBlur.translatesAutoresizingMaskIntoConstraints = false
+        pillBlur.layer.cornerRadius = 14
+        pillBlur.layer.cornerCurve = .continuous
+        pillBlur.clipsToBounds = true
+        shadowWrap.addSubview(pillBlur)
+
+        smallButton.translatesAutoresizingMaskIntoConstraints = false
+        smallButton.setTitle("小", for: .normal)
+        smallButton.titleLabel?.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        smallButton.setTitleColor(.label, for: .normal)
+        smallButton.setTitleColor(UIColor.label.withAlphaComponent(0.32), for: .disabled)
+        smallButton.addTarget(self, action: #selector(handleSmallerTap), for: .touchUpInside)
+
+        resetButton.translatesAutoresizingMaskIntoConstraints = false
+        resetButton.titleLabel?.font = .monospacedDigitSystemFont(ofSize: 13.5, weight: .semibold)
+        resetButton.setTitleColor(.label, for: .normal)
+        resetButton.addTarget(self, action: #selector(handleResetTap), for: .touchUpInside)
+
+        largeButton.translatesAutoresizingMaskIntoConstraints = false
+        largeButton.setTitle("大", for: .normal)
+        largeButton.titleLabel?.font = .systemFont(ofSize: 16.5, weight: .semibold)
+        largeButton.setTitleColor(.label, for: .normal)
+        largeButton.setTitleColor(UIColor.label.withAlphaComponent(0.32), for: .disabled)
+        largeButton.addTarget(self, action: #selector(handleLargerTap), for: .touchUpInside)
+
+        for div in [div1, div2] {
+            div.translatesAutoresizingMaskIntoConstraints = false
+            div.isUserInteractionEnabled = false
+        }
+
+        let stack = UIStackView(arrangedSubviews: [smallButton, div1, resetButton, div2, largeButton])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.axis = .horizontal
+        stack.alignment = .fill
+        stack.spacing = 0
+        pillBlur.contentView.addSubview(stack)
+
+        let px = 1.0 / UIScreen.main.scale
+        NSLayoutConstraint.activate([
+            dismissBackdrop.topAnchor.constraint(equalTo: topAnchor),
+            dismissBackdrop.leadingAnchor.constraint(equalTo: leadingAnchor),
+            dismissBackdrop.trailingAnchor.constraint(equalTo: trailingAnchor),
+            dismissBackdrop.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            shadowWrap.centerXAnchor.constraint(equalTo: centerXAnchor),
+            shadowWrap.widthAnchor.constraint(equalToConstant: 224),
+            shadowWrap.heightAnchor.constraint(equalToConstant: 44),
+
+            pillBlur.topAnchor.constraint(equalTo: shadowWrap.topAnchor),
+            pillBlur.leadingAnchor.constraint(equalTo: shadowWrap.leadingAnchor),
+            pillBlur.trailingAnchor.constraint(equalTo: shadowWrap.trailingAnchor),
+            pillBlur.bottomAnchor.constraint(equalTo: shadowWrap.bottomAnchor),
+
+            stack.topAnchor.constraint(equalTo: pillBlur.contentView.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: pillBlur.contentView.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: pillBlur.contentView.trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: pillBlur.contentView.bottomAnchor),
+
+            div1.widthAnchor.constraint(equalToConstant: px),
+            div2.widthAnchor.constraint(equalToConstant: px),
+            resetButton.widthAnchor.constraint(equalTo: smallButton.widthAnchor),
+            largeButton.widthAnchor.constraint(equalTo: smallButton.widthAnchor)
+        ])
+
+        refreshAppearance()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        refreshAppearance()
+    }
+
+    func updateBottomConstraint(to anchor: NSLayoutYAxisAnchor, constant: CGFloat) {
+        pillBottomConstraint?.isActive = false
+        let c = shadowWrap.bottomAnchor.constraint(equalTo: anchor, constant: constant)
+        c.isActive = true
+        pillBottomConstraint = c
+    }
+
+    func present(percent: Int) {
+        currentPercent = percent
+        refreshAppearance()
+        isHidden = false
+        alpha = 0
+        shadowWrap.transform = CGAffineTransform(translationX: 0, y: 10).scaledBy(x: 0.94, y: 0.94)
+        UIView.animate(
+            withDuration: 0.22,
+            delay: 0,
+            usingSpringWithDamping: 0.85,
+            initialSpringVelocity: 0.5,
+            options: [.allowUserInteraction, .curveEaseOut]
+        ) {
+            self.alpha = 1
+            self.shadowWrap.transform = .identity
+        }
+    }
+
+    func dismiss(animated: Bool) {
+        guard !isHidden else { return }
+        if !animated {
+            isHidden = true
+            alpha = 0
+            shadowWrap.transform = .identity
+            return
+        }
+        UIView.animate(withDuration: 0.14, options: [.curveEaseIn]) {
+            self.alpha = 0
+            self.shadowWrap.transform = CGAffineTransform(translationX: 0, y: 8).scaledBy(x: 0.96, y: 0.96)
+        } completion: { _ in
+            self.isHidden = true
+            self.shadowWrap.transform = .identity
+        }
+    }
+
+    private func refreshAppearance() {
+        let isDark = (traitCollection.userInterfaceStyle == .dark)
+        let px = 1.0 / UIScreen.main.scale
+        pillBlur.layer.borderWidth = px
+        pillBlur.layer.borderColor = JBGlassPalette.specularBorderColor(isDark: isDark)
+        let divColor = UIColor.separator.withAlphaComponent(isDark ? 0.35 : 0.42)
+        div1.backgroundColor = divColor
+        div2.backgroundColor = divColor
+
+        let isCustom = (currentPercent != 100)
+        resetButton.setTitle("\(currentPercent)%", for: .normal)
+        resetButton.titleLabel?.font = .monospacedDigitSystemFont(ofSize: 13.5, weight: isCustom ? .bold : .semibold)
+        resetButton.setTitleColor(isCustom ? .systemBlue : .label, for: .normal)
+        resetButton.backgroundColor = isCustom ? UIColor.systemBlue.withAlphaComponent(isDark ? 0.20 : 0.12) : .clear
+
+        smallButton.isEnabled = currentPercent > 50
+        largeButton.isEnabled = currentPercent < 150
+    }
+
+    @objc private func handleSmallerTap() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        currentPercent = onStep?(-1) ?? currentPercent
+        refreshAppearance()
+    }
+
+    @objc private func handleResetTap() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        currentPercent = onReset?() ?? 100
+        refreshAppearance()
+    }
+
+    @objc private func handleLargerTap() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        currentPercent = onStep?(1) ?? currentPercent
+        refreshAppearance()
+    }
+
+    @objc private func handleBackdropTap() {
+        dismiss(animated: true)
+        onDismiss?()
+    }
+}
+
 // MARK: - BrowserViewController
 
 final class BrowserViewController: UIViewController,
@@ -210,9 +405,10 @@ final class BrowserViewController: UIViewController,
     private var webScrollPanObserver: UIPanGestureRecognizer!
     let startPageView = StartPageView(frame: .zero)
     let errorOverlay = ErrorOverlayView(frame: .zero)
-    private let addressBar = BottomBarView(frame: .zero)
+    let addressBar = BottomBarView(frame: .zero)
     let findBar = FindInPageBarView(frame: .zero)
     let omnibarOverlay = AddressOmnibarOverlay(frame: .zero)
+    private let floatingZoomOverlay = FloatingPageZoomPillOverlay(frame: .zero)
 
     private var dynamicLayoutConstraints: [NSLayoutConstraint] = []
     private var queuedExternalURLs: [URL] = []
@@ -284,6 +480,7 @@ final class BrowserViewController: UIViewController,
         view.addSubview(errorOverlay)
         view.addSubview(findBar)
         view.addSubview(addressBar)
+        view.addSubview(floatingZoomOverlay)
         view.addSubview(omnibarOverlay)
 
         NSLayoutConstraint.activate([
@@ -308,6 +505,11 @@ final class BrowserViewController: UIViewController,
 
             findBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
             findBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+
+            floatingZoomOverlay.topAnchor.constraint(equalTo: view.topAnchor),
+            floatingZoomOverlay.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            floatingZoomOverlay.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            floatingZoomOverlay.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
             omnibarOverlay.topAnchor.constraint(equalTo: view.topAnchor),
             omnibarOverlay.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -404,6 +606,7 @@ final class BrowserViewController: UIViewController,
             next.append(startPageView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor))
             next.append(startPageView.bottomAnchor.constraint(equalTo: addressBar.topAnchor))
             next.append(findBar.bottomAnchor.constraint(equalTo: addressBar.topAnchor, constant: -8))
+            floatingZoomOverlay.updateBottomConstraint(to: addressBar.topAnchor, constant: -10)
         } else {
             next.append(addressBar.topAnchor.constraint(equalTo: view.topAnchor))
             next.append(webContainerView.topAnchor.constraint(equalTo: addressBar.bottomAnchor))
@@ -411,6 +614,7 @@ final class BrowserViewController: UIViewController,
             next.append(startPageView.topAnchor.constraint(equalTo: addressBar.bottomAnchor))
             next.append(startPageView.bottomAnchor.constraint(equalTo: view.bottomAnchor))
             next.append(findBar.topAnchor.constraint(equalTo: addressBar.bottomAnchor, constant: 8))
+            floatingZoomOverlay.updateBottomConstraint(to: view.safeAreaLayoutGuide.bottomAnchor, constant: -12)
         }
 
         dynamicLayoutConstraints = next
@@ -626,6 +830,16 @@ final class BrowserViewController: UIViewController,
         addressBar.onTapMore = { [weak self] in
             self?.presentMoreControlSheet()
         }
+        addressBar.onLongPressMore = { [weak self] in
+            self?.presentFloatingZoomPill()
+        }
+        addressBar.attachContextMenus(delegate: self)
+        floatingZoomOverlay.onStep = { [weak self] delta in
+            self?.stepCurrentSitePageZoom(delta: delta) ?? 100
+        }
+        floatingZoomOverlay.onReset = { [weak self] in
+            self?.resetCurrentSitePageZoom() ?? 100
+        }
         addressBar.onRequestMinimize = { [weak self] in
             self?.setAddressBarMinimized(true, animated: true)
         }
@@ -743,7 +957,7 @@ final class BrowserViewController: UIViewController,
         }
     }
 
-    private func switchSpace(to space: BrowserSpace) {
+    func switchSpace(to space: BrowserSpace) {
         captureCurrentTabScrollRatio()
         config.activeSpace = space
         ensureValidSelection(in: space)
@@ -1028,6 +1242,7 @@ final class BrowserViewController: UIViewController,
     // MARK: - Rendering Active Tab & Navigation
 
     func renderActiveTab(keepHibernatedStandby: Bool = false) {
+        dismissFloatingZoomPill(animated: false)
         ensureValidSelection(in: config.activeSpace)
         guard let idx = currentTabIndex else { return }
         config.tabs[idx].lastActiveAt = Date().timeIntervalSince1970
@@ -1129,7 +1344,7 @@ final class BrowserViewController: UIViewController,
         }
     }
 
-    private func navigateCurrentTab(userInput: String) {
+    func navigateCurrentTab(userInput: String) {
         guard let url = JBURLHelper.resolveUserInput(
             userInput,
             engine: config.searchEngine,
@@ -1347,7 +1562,30 @@ final class BrowserViewController: UIViewController,
 
     // MARK: - Modals, Control Menu, External Browsers & Userscript Install
 
+    func presentFloatingZoomPill() {
+        let fallbackURL = (currentTab?.isStartPage == false) ? URL(string: currentTab?.urlString ?? "") : nil
+        let targetURL = currentWebView?.url ?? fallbackURL
+        guard let url = targetURL,
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https") else {
+            return
+        }
+        let host = JBURLHelper.hostKey(url.absoluteString)
+        guard !host.isEmpty else { return }
+
+        if config.addressBarPosition == .bottom && isAddressBarMinimized {
+            setAddressBarMinimized(false, animated: true)
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        floatingZoomOverlay.present(percent: sitePageZoomPercent(for: url))
+    }
+
+    func dismissFloatingZoomPill(animated: Bool = true) {
+        floatingZoomOverlay.dismiss(animated: animated)
+    }
+
     private func presentAddressOmnibar() {
+        dismissFloatingZoomPill(animated: false)
         let curURL = (currentTab?.isStartPage == true)
             ? ""
             : (currentWebView?.url?.absoluteString ?? currentTab?.urlString ?? "")
@@ -1355,6 +1593,7 @@ final class BrowserViewController: UIViewController,
     }
 
     private func presentTabSwitcher() {
+        dismissFloatingZoomPill(animated: false)
         captureCurrentTabScrollRatio()
         if let cur = currentTab,
            !cur.isStartPage,

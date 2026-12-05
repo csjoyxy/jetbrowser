@@ -1630,7 +1630,8 @@ final class BrowserViewController: UIViewController,
             var rc: Int32 = -1
             _ = JBBridgeRunJetBrowserCtl(args, &rc)
         }
-        JBLog("MEMORY", "System didReceiveMemoryWarning -> dehydrated \(count) background tabs + deep trim")
+        let activeHost = JBURLHelper.hostKey(currentTab?.urlString)
+        JBLog("MEMORY", "System didReceiveMemoryWarning -> dehydrated \(count) background tabs + deep trim (active=\(activeHost) liveWV=\(webViews.count))")
     }
 
     @objc private func handleDidEnterBackground() {
@@ -3088,7 +3089,9 @@ setTimeout(function() {
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
         let nsErr = error as NSError
-        if !(nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled) {
+        let isIgnoredNoise = (nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled)
+            || (nsErr.domain == "WebKitErrorDomain" && nsErr.code == 102)
+        if !isIgnoredNoise {
             JBLogVerbose("NAV-FAIL", "stage=provisional url=\(JBLogger.maskURL(webView.url)) code=\(nsErr.code) domain=\(nsErr.domain) err=\(error.localizedDescription)")
         }
         handleWebLoadError(webView: webView, error: nsErr)
@@ -3096,7 +3099,9 @@ setTimeout(function() {
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
         let nsErr = error as NSError
-        if !(nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled) {
+        let isIgnoredNoise = (nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled)
+            || (nsErr.domain == "WebKitErrorDomain" && nsErr.code == 102)
+        if !isIgnoredNoise {
             JBLogVerbose("NAV-FAIL", "stage=commit url=\(JBLogger.maskURL(webView.url)) code=\(nsErr.code) domain=\(nsErr.domain) err=\(error.localizedDescription)")
         }
         handleWebLoadError(webView: webView, error: nsErr)

@@ -261,6 +261,7 @@ final class BrowserViewController: UIViewController,
     private var isAddressBarMinimized: Bool = false
     private var panAnchorY: CGFloat = 0
     private var bgEpochCounter: UInt = 1
+    private var lastDidFinishJetsamApplyAt: TimeInterval = 0
     private var idleDehydrateTimer: Timer?
 
     // UI Hierarchy (JetWeb-aligned non-overlapping viewport + Safari-interactive specular dock)
@@ -1594,8 +1595,12 @@ final class BrowserViewController: UIViewController,
         return specs
     }
 
+    private func hasLiveBackgroundLockedTabs() -> Bool {
+        return config.tabs.contains { $0.keepAliveLocked && webViews[$0.id] != nil }
+    }
+
     private func applyForegroundJetsamProtectionSoon() {
-        guard config.jetsamBgGuardEnabled else { return }
+        guard config.jetsamBgGuardEnabled || hasLiveBackgroundLockedTabs() else { return }
         let specs = collectActivePIDSpecs()
         let band = config.targetJetsamBand
         let maxMB = config.maxWebContentMB
@@ -1926,7 +1931,7 @@ final class BrowserViewController: UIViewController,
             self.config.tabs[idx].keepAliveLocked.toggle()
             let locked = self.config.tabs[idx].keepAliveLocked
             self.config.save()
-            if locked && self.config.jetsamBgGuardEnabled {
+            if locked {
                 self.applyForegroundJetsamProtectionSoon()
             }
             JBToastBanner.show(
@@ -3126,9 +3131,11 @@ final class BrowserViewController: UIViewController,
         if store.isPersistent && netPID > 0 {
             warmedStoreNetPIDs[ObjectIdentifier(store)] = netPID
         }
+        var finishedTabKeepAliveLocked = false
         if let (tid, _) = webViews.first(where: { $0.value === webView }),
            let idx = config.tabs.firstIndex(where: { $0.id == tid }) {
             let tab = config.tabs[idx]
+            finishedTabKeepAliveLocked = tab.keepAliveLocked
             crashedReloadOnceSet.remove(tid)
             HistoryStore.shared.recordVisit(
                 title: tab.title,
@@ -3155,7 +3162,14 @@ setTimeout(function() {
             self?.refreshAddressBarState()
         }
         if webView === currentWebView {
+            lastDidFinishJetsamApplyAt = Date().timeIntervalSince1970
             applyForegroundJetsamProtectionSoon()
+        } else if finishedTabKeepAliveLocked || hasLiveBackgroundLockedTabs() {
+            let now = Date().timeIntervalSince1970
+            if (now - lastDidFinishJetsamApplyAt) >= 5.0 {
+                lastDidFinishJetsamApplyAt = now
+                applyForegroundJetsamProtectionSoon()
+            }
         }
     }
 

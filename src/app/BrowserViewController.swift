@@ -1607,6 +1607,27 @@ final class BrowserViewController: UIViewController,
         }
     }
 
+    private func releaseJetsamFloorAsync() {
+        var pids: [pid_t] = [getpid()]
+        var seen: Set<pid_t> = [getpid()]
+        for wv in webViews.values {
+            for p in [
+                JBBridgeWebViewContentPID(wv),
+                JBBridgeWebViewNetworkingPID(wv),
+                JBBridgeWebViewGPUPID(wv)
+            ] where p > 0 && seen.insert(p).inserted {
+                pids.append(p)
+            }
+        }
+        let pidArgs = pids.map { "\($0)" }
+        DispatchQueue.global(qos: .utility).async {
+            var args = ["--release"]
+            args.append(contentsOf: pidArgs)
+            var rc: Int32 = -1
+            _ = JBBridgeRunJetBrowserCtl(args, &rc)
+        }
+    }
+
     private func writeBgEpoch(_ val: UInt) {
         let text = "\(val)\n"
         try? text.write(toFile: JBStoragePaths.bgEpochPath, atomically: true, encoding: .utf8)
@@ -1678,7 +1699,10 @@ final class BrowserViewController: UIViewController,
         }
         JBBridgeReleaseMallocPressure()
 
-        guard config.jetsamBgGuardEnabled else { return }
+        guard config.jetsamBgGuardEnabled else {
+            releaseJetsamFloorAsync()
+            return
+        }
         bgEpochCounter &+= 1
         writeBgEpoch(bgEpochCounter)
         let specs = collectActivePIDSpecs()
@@ -2646,7 +2670,11 @@ final class BrowserViewController: UIViewController,
             let barChanged = (self.config.addressBarPosition != updated.addressBarPosition)
             let lockdownPolicyChanged = (self.config.lockdownGlobalPolicy != updated.lockdownGlobalPolicy)
             let transModeChanged = (self.config.effectiveTranslateDisplayMode != updated.effectiveTranslateDisplayMode)
+            let bgGuardDisabledNow = (self.config.jetsamBgGuardEnabled && !updated.jetsamBgGuardEnabled)
             self.config = updated
+            if bgGuardDisabledNow {
+                self.releaseJetsamFloorAsync()
+            }
             JBLogger.shared.setLevel(updated.effectiveLogLevel)
             self.applyAppearanceStyle()
             self.syncGlobalLockdownPolicy()

@@ -477,7 +477,7 @@ static void apply_protection_batch(int default_band, int max_mb, int pid_argc, c
         ensure_memlimits(pid, kind, max_mb, over_mem, is_fg);
 
         if (is_fg) {
-            set_elevated_inactive_floor(pid, 1);
+            set_elevated_inactive_floor(pid, 0);
             if (!quiet) printf("FG pid=%d cur=%d fp=%llu\n", pid_i, (int)cur, (unsigned long long)fp);
             if (summary_out) {
                 snprintf(item, sizeof(item), "%d:FG(%d,%lluM)", pid_i, (int)cur, (unsigned long long)fp);
@@ -503,7 +503,7 @@ static void apply_protection_batch(int default_band, int max_mb, int pid_argc, c
             continue;
         }
 
-        if (set_priority_band(pid, target_band, 1) == 0) {
+        if (set_priority_band(pid, target_band, 0) == 0) {
             int32_t after = target_band;
             (void)read_priority(pid, &after);
             if (!quiet) {
@@ -1218,8 +1218,8 @@ int main(int argc, char *argv[]) {
         pid_t host_pid = (pid_t)host_pid_i;
         const char *log_path = argv[7];
 
-        // Keep this tiny ~400KB guard alive across the 55s transition waves
-        (void)set_priority_band(getpid(), band, 1);
+        // Keep this tiny ~400KB guard alive across the 55s transition waves without setting sticky 40 floor
+        (void)set_priority_band(getpid(), band, 0);
 
 #ifdef JB_TEST_BUILD
         const int wave_delays[] = { 0, 1, 1 };
@@ -1255,10 +1255,49 @@ int main(int argc, char *argv[]) {
         return 0;
     }
 
+    if (argc >= 3 && strcmp(argv[1], "--release") == 0) {
+        for (int i = 2; i < argc; i++) {
+            pid_t pid = 0;
+            int unused_band = 0;
+            if (parse_pid_spec(argv[i], 0, &pid, &unused_band) != 0) continue;
+
+            char path[PROC_PIDPATHINFO_MAXSIZE] = {0};
+            if (proc_pidpath((int)pid, path, sizeof(path)) <= 0) {
+                printf("GONE pid=%d\n", (int)pid);
+                continue;
+            }
+            if (classify_allowed_path(path) == JB_TARGET_INVALID) {
+                printf("SKIP_PATH pid=%d\n", (int)pid);
+                continue;
+            }
+
+            set_elevated_inactive_floor(pid, 0);
+
+            int32_t cur = -1;
+            if (read_priority(pid, &cur) != 0) {
+                printf("RELEASED_FLOOR_ONLY pid=%d errno=%d\n", (int)pid, errno);
+                continue;
+            }
+            if (cur >= JB_BAND_FOREGROUND) {
+                printf("RELEASED_FLOOR_FG pid=%d cur=%d\n", (int)pid, (int)cur);
+                continue;
+            }
+
+            (void)set_priority_band(pid, 0, 0);
+            int32_t after = -1;
+            if (read_priority(pid, &after) == 0) {
+                printf("RELEASED pid=%d before=%d after=%d\n", (int)pid, (int)cur, (int)after);
+            } else {
+                printf("RELEASED pid=%d before=%d\n", (int)pid, (int)cur);
+            }
+        }
+        return 0;
+    }
+
     fprintf(stderr,
             "Usage: jetbrowserctl --probe | --copy-safari-db <dest_dir> | "
             "--query <pids...> | --trim <gentle|deep> [pids...] | "
-            "--apply <band> <max_mb> <pids...> | "
+            "--apply <band> <max_mb> <pids...> | --release <pids...> | "
             "--bg-guard <band> <max_mb> <epoch_file> <epoch> <host_pid> <log_file|-> <pids...>\n");
     return 1;
 }

@@ -107,7 +107,49 @@ extension BrowserViewController:
             let line = (dict["line"] as? NSNumber)?.intValue ?? 0
             let col = (dict["col"] as? NSNumber)?.intValue ?? 0
             let msg = (dict["msg"] as? String) ?? ""
+            let now = Date().timeIntervalSince1970
+
+            if var prev = lastWebErrorRecord {
+                let sameError = (prev.host == host && prev.kind == kind && prev.msg == msg)
+                if sameError && (now - prev.timestamp) <= 10.0 {
+                    prev.suppressedCount += 1
+                    lastWebErrorRecord = prev
+                    return
+                }
+                if sameError {
+                    let suffix = prev.suppressedCount > 0 ? " suppressed=\(prev.suppressedCount)" : ""
+                    JBLogVerbose("WEB-ERR", "host=\(host) kind=\(kind) src=\(src):\(line):\(col) msg=\(msg)\(suffix)")
+                    lastWebErrorRecord = WebErrorDedupRecord(
+                        host: host,
+                        kind: kind,
+                        src: src,
+                        line: line,
+                        col: col,
+                        msg: msg,
+                        timestamp: now,
+                        suppressedCount: 0
+                    )
+                    return
+                }
+                if prev.suppressedCount > 0 {
+                    JBLogVerbose(
+                        "WEB-ERR",
+                        "host=\(prev.host) kind=\(prev.kind) src=\(prev.src):\(prev.line):\(prev.col) msg=\(prev.msg) suppressed=\(prev.suppressedCount)"
+                    )
+                }
+            }
+
             JBLogVerbose("WEB-ERR", "host=\(host) kind=\(kind) src=\(src):\(line):\(col) msg=\(msg)")
+            lastWebErrorRecord = WebErrorDedupRecord(
+                host: host,
+                kind: kind,
+                src: src,
+                line: line,
+                col: col,
+                msg: msg,
+                timestamp: now,
+                suppressedCount: 0
+            )
             return
         }
 
@@ -432,13 +474,51 @@ setTimeout(function() {
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard let (tid, _) = webViews.first(where: { $0.value === webView }) else { return }
-        if tid != currentTab?.id {
+        let appState = UIApplication.shared.applicationState
+        let isForegroundActive = (appState == .active)
+        let stateLabel: String
+        switch appState {
+        case .active: stateLabel = "active"
+        case .inactive: stateLabel = "inactive"
+        case .background: stateLabel = "background"
+        @unknown default: stateLabel = "background"
+        }
+
+        let isActiveTab = (tid == currentTab?.id)
+        let tabURL = config.tabs.first(where: { $0.id == tid })?.urlString
+        let host = JBURLHelper.hostKey(webView.url?.absoluteString ?? tabURL)
+        let logHost = host.isEmpty ? "-" : host
+
+        if !isActiveTab {
             _ = dehydrateTab(id: tid, reason: "xnu_webcontent_terminated")
+            JBLog(
+                "WEBKIT",
+                "WebContent terminated host=\(logHost) appState=\(stateLabel) activeTab=false -> bg_tab_dehydrate"
+            )
             return
         }
+
+        if !isForegroundActive {
+            bgTerminatedActiveTabId = tid
+            _ = dehydrateTab(id: tid, reason: "bg_active_terminated", allowActive: true)
+            JBLog(
+                "WEBKIT",
+                "WebContent terminated host=\(logHost) appState=\(stateLabel) activeTab=true -> deferred_dehydrate"
+            )
+            return
+        }
+
         if crashedReloadOnceSet.insert(tid).inserted {
-            JBLog("WEBKIT", "Foreground WebContent terminated -> seamless auto-reload once")
+            JBLog(
+                "WEBKIT",
+                "WebContent terminated host=\(logHost) appState=\(stateLabel) activeTab=true -> auto_reload"
+            )
             webView.reload()
+        } else {
+            JBLog(
+                "WEBKIT",
+                "WebContent terminated host=\(logHost) appState=\(stateLabel) activeTab=true -> skip_repeat"
+            )
         }
     }
 

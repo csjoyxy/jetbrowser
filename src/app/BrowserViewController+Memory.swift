@@ -165,7 +165,11 @@ extension BrowserViewController {
               let wv = webViews[id] else {
             return false
         }
-        if wv.window != nil && wv.bounds.width > 20 && wv.bounds.height > 20 {
+        if wv.window != nil
+            && wv.bounds.width > 20
+            && wv.bounds.height > 20
+            && UIApplication.shared.applicationState == .active
+            && !reason.contains("terminated") {
             let renderer = UIGraphicsImageRenderer(bounds: wv.bounds)
             let snap = renderer.image { _ in
                 wv.drawHierarchy(in: wv.bounds, afterScreenUpdates: false)
@@ -381,6 +385,12 @@ extension BrowserViewController {
             name: UIApplication.willEnterForegroundNotification,
             object: nil
         )
+        nc.addObserver(
+            self,
+            selector: #selector(handleDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
     }
 
     @objc private func handleMemoryWarning() {
@@ -407,7 +417,13 @@ extension BrowserViewController {
             _ = JBBridgeRunJetBrowserCtl(args, &rc)
         }
         let activeHost = JBURLHelper.hostKey(currentTab?.urlString)
-        JBLog("MEMORY", "System didReceiveMemoryWarning -> dehydrated \(count) background tabs + deep trim (active=\(activeHost) liveWV=\(webViews.count))")
+        let logActiveHost = activeHost.isEmpty ? "-" : activeHost
+        let appMBVal = JBBridgeCurrentProcessFootprintMB()
+        let appMBText = appMBVal >= 0 ? "\(appMBVal)" : "n/a"
+        let activeWebPID: pid_t = currentWebView.map { JBBridgeWebViewContentPID($0) } ?? 0
+        let activeWebMBVal = activeWebPID > 0 ? JBBridgeProcessFootprintMB(activeWebPID) : -1
+        let activeWebMBText = activeWebPID <= 0 ? "0" : (activeWebMBVal >= 0 ? "\(activeWebMBVal)" : "n/a")
+        JBLog("MEMORY", "System didReceiveMemoryWarning -> dehydrated \(count) background tabs + deep trim (active=\(logActiveHost) appMB=\(appMBText) activeWebMB=\(activeWebMBText) liveWV=\(webViews.count))")
     }
 
     @objc private func handleDidEnterBackground() {
@@ -451,10 +467,38 @@ extension BrowserViewController {
         writeBgEpoch(bgEpochCounter)
         syncGlobalLockdownPolicy()
         startForegroundIdleTimer()
+        restoreBgTerminatedActiveTabIfNeeded()
         if currentTab?.isStartPage == true {
             startPageView.refreshClipboardHint()
             startPageView.refreshDefaultBrowserBanner()
         }
         applyForegroundJetsamProtectionSoon()
+    }
+
+    @objc private func handleDidBecomeActive() {
+        restoreBgTerminatedActiveTabIfNeeded()
+    }
+
+    private func restoreBgTerminatedActiveTabIfNeeded() {
+        guard let tab = currentTab,
+              !tab.isStartPage,
+              webViews[tab.id] == nil else {
+            if let curId = currentTab?.id, bgTerminatedActiveTabId == curId {
+                bgTerminatedActiveTabId = nil
+            }
+            return
+        }
+        let hitBgTerminated = (bgTerminatedActiveTabId == tab.id)
+        let hasValidURL = !tab.urlString.isEmpty && URL(string: tab.urlString) != nil
+        guard hitBgTerminated || hasValidURL else {
+            return
+        }
+        bgTerminatedActiveTabId = nil
+        crashedReloadOnceSet.remove(tab.id)
+        let host = JBURLHelper.hostKey(tab.urlString)
+        let logHost = host.isEmpty ? "-" : host
+        JBLog("FG", "Restoring active tab host=\(logHost) reason=bg_terminated")
+        renderActiveTab(keepHibernatedStandby: false)
+        refreshAddressBarState()
     }
 }

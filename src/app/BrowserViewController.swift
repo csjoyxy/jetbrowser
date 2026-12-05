@@ -383,7 +383,20 @@ final class BrowserViewController: UIViewController,
     var popupOpenerTabIds: [String: String] = [:]
     var downloadDestinations: [ObjectIdentifier: URL] = [:]
     var pendingScrollRestoreRatio: [String: Double] = [:]
+    struct WebErrorDedupRecord {
+        let host: String
+        let kind: String
+        let src: String
+        let line: Int
+        let col: Int
+        let msg: String
+        var timestamp: TimeInterval
+        var suppressedCount: Int = 0
+    }
+
     var crashedReloadOnceSet: Set<String> = []
+    var bgTerminatedActiveTabId: String? = nil
+    var lastWebErrorRecord: WebErrorDedupRecord? = nil
     var warmedStoreNetPIDs: [ObjectIdentifier: pid_t] = [:]
     private var tabLoadGeneration: [String: UInt64] = [:]
 

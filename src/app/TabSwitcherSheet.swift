@@ -1272,7 +1272,19 @@ final class TabSwitcherSheet: UIViewController,
                 self.reloadSpaceTabs()
                 self.zoomTargetTabId = self.selectedTabIdProvider?(self.activeSpace)
             })
-            return UIMenu(title: tab.title, children: actions)
+            return UIMenu(title: Self.compactMenuTitle(for: tab), children: actions)
         }
+    }
+
+    private static func compactMenuTitle(for tab: TabItem) -> String {
+        let collapsed = tab.title
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackDomain = JBURLHelper.displayDomain(tab.urlString)
+        let raw = collapsed.isEmpty ? (fallbackDomain.isEmpty ? "标签页" : fallbackDomain) : collapsed
+        if raw.count > 24 {
+            return String(raw.prefix(24)) + "…"
+        }
+        return raw
     }
 }

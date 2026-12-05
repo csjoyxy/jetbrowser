@@ -42,6 +42,8 @@ FOUNDATION_EXPORT NSInteger JBBridgeForceCloseAndReapWebView(WKWebView * _Nullab
                                                              BOOL flushSharedPool);
 FOUNDATION_EXPORT void JBBridgeReleaseMallocPressure(void);
 FOUNDATION_EXPORT void JBBridgeReleaseHostMemory(void);
+FOUNDATION_EXPORT NSInteger JBBridgeCurrentProcessFootprintMB(void);
+FOUNDATION_EXPORT NSInteger JBBridgeProcessFootprintMB(pid_t pid);
 
 FOUNDATION_EXPORT void JBBridgeAttachSharedBFCacheProcessPool(WKWebViewConfiguration * _Nullable config);
 FOUNDATION_EXPORT void JBBridgeConfigureBFCachePreferences(WKPreferences * _Nullable prefs);

@@ -72,6 +72,158 @@ private final class WebViewportContainerView: UIView {
     }
 }
 
+private final class DehydratedStandbyView: UIView {
+    var onWake: (() -> Void)?
+
+    private let backdropImageView = UIImageView()
+    private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+    private let cardView = UIView()
+    private let iconView = UIImageView()
+    private let titleLabel = UILabel()
+    private let domainLabel = UILabel()
+    private let badgeView = UIView()
+    private let badgeLabel = UILabel()
+    private let wakeButton = UIButton(type: .system)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        translatesAutoresizingMaskIntoConstraints = false
+        clipsToBounds = true
+        backgroundColor = .systemBackground
+
+        backdropImageView.translatesAutoresizingMaskIntoConstraints = false
+        backdropImageView.contentMode = .scaleAspectFill
+        backdropImageView.alpha = 0.36
+        addSubview(backdropImageView)
+
+        blurView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(blurView)
+
+        cardView.translatesAutoresizingMaskIntoConstraints = false
+        cardView.backgroundColor = UIColor.secondarySystemBackground.withAlphaComponent(0.92)
+        cardView.layer.cornerRadius = 22
+        cardView.layer.cornerCurve = .continuous
+        cardView.layer.borderWidth = 0.6
+        cardView.layer.borderColor = UIColor.separator.withAlphaComponent(0.35).cgColor
+        cardView.layer.shadowColor = UIColor.black.cgColor
+        cardView.layer.shadowOpacity = 0.14
+        cardView.layer.shadowRadius = 20
+        cardView.layer.shadowOffset = CGSize(width: 0, height: 8)
+        addSubview(cardView)
+
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.contentMode = .scaleAspectFit
+        iconView.tintColor = .systemOrange
+        iconView.image = UIImage(
+            systemName: "moon.zzz.fill",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 34, weight: .semibold)
+        )
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = .systemFont(ofSize: 17, weight: .bold)
+        titleLabel.textColor = .label
+        titleLabel.textAlignment = .center
+        titleLabel.numberOfLines = 2
+
+        domainLabel.translatesAutoresizingMaskIntoConstraints = false
+        domainLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        domainLabel.textColor = .secondaryLabel
+        domainLabel.textAlignment = .center
+        domainLabel.lineBreakMode = .byTruncatingMiddle
+
+        badgeView.translatesAutoresizingMaskIntoConstraints = false
+        badgeView.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.14)
+        badgeView.layer.cornerRadius = 11
+        badgeView.layer.cornerCurve = .continuous
+
+        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        badgeLabel.text = "已强制脱水释放内存 · 当前网页占用 0 MB"
+        badgeLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        badgeLabel.textColor = .systemOrange
+        badgeLabel.textAlignment = .center
+        badgeView.addSubview(badgeLabel)
+
+        wakeButton.translatesAutoresizingMaskIntoConstraints = false
+        wakeButton.setTitle("轻点立即恢复页面", for: .normal)
+        wakeButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+        wakeButton.setTitleColor(.white, for: .normal)
+        wakeButton.backgroundColor = .systemBlue
+        wakeButton.layer.cornerRadius = 14
+        wakeButton.layer.cornerCurve = .continuous
+        wakeButton.contentEdgeInsets = UIEdgeInsets(top: 11, left: 22, bottom: 11, right: 22)
+        wakeButton.addTarget(self, action: #selector(handleWakeTap), for: .touchUpInside)
+
+        for v in [iconView, titleLabel, domainLabel, badgeView, wakeButton] {
+            cardView.addSubview(v)
+        }
+
+        NSLayoutConstraint.activate([
+            backdropImageView.topAnchor.constraint(equalTo: topAnchor),
+            backdropImageView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            backdropImageView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            backdropImageView.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            blurView.topAnchor.constraint(equalTo: topAnchor),
+            blurView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            blurView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            blurView.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            cardView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            cardView.centerYAnchor.constraint(equalTo: centerYAnchor, constant: -16),
+            cardView.widthAnchor.constraint(lessThanOrEqualToConstant: 320),
+            cardView.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 28),
+            cardView.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -28),
+
+            iconView.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 24),
+            iconView.centerXAnchor.constraint(equalTo: cardView.centerXAnchor),
+            iconView.heightAnchor.constraint(equalToConstant: 40),
+
+            titleLabel.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: 12),
+            titleLabel.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 20),
+            titleLabel.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -20),
+
+            domainLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 5),
+            domainLabel.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 20),
+            domainLabel.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -20),
+
+            badgeView.topAnchor.constraint(equalTo: domainLabel.bottomAnchor, constant: 14),
+            badgeView.centerXAnchor.constraint(equalTo: cardView.centerXAnchor),
+            badgeView.leadingAnchor.constraint(greaterThanOrEqualTo: cardView.leadingAnchor, constant: 16),
+            badgeView.trailingAnchor.constraint(lessThanOrEqualTo: cardView.trailingAnchor, constant: -16),
+
+            badgeLabel.topAnchor.constraint(equalTo: badgeView.topAnchor, constant: 6),
+            badgeLabel.bottomAnchor.constraint(equalTo: badgeView.bottomAnchor, constant: -6),
+            badgeLabel.leadingAnchor.constraint(equalTo: badgeView.leadingAnchor, constant: 12),
+            badgeLabel.trailingAnchor.constraint(equalTo: badgeView.trailingAnchor, constant: -12),
+
+            wakeButton.topAnchor.constraint(equalTo: badgeView.bottomAnchor, constant: 18),
+            wakeButton.centerXAnchor.constraint(equalTo: cardView.centerXAnchor),
+            wakeButton.bottomAnchor.constraint(equalTo: cardView.bottomAnchor, constant: -22)
+        ])
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleWakeTap))
+        addGestureRecognizer(tap)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(title: String, domain: String, snapshot: UIImage?) {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        titleLabel.text = cleanTitle.isEmpty ? (domain.isEmpty ? "已挂起标签页" : domain) : cleanTitle
+        domainLabel.text = domain
+        domainLabel.isHidden = domain.isEmpty
+        backdropImageView.image = snapshot
+        backdropImageView.isHidden = (snapshot == nil)
+    }
+
+    @objc private func handleWakeTap() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        onWake?()
+    }
+}
+
 // MARK: - BrowserViewController
 
 final class BrowserViewController: UIViewController,
@@ -97,6 +249,8 @@ final class BrowserViewController: UIViewController,
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
     private var pendingScrollRestoreRatio: [String: Double] = [:]
     private var crashedReloadOnceSet: Set<String> = []
+    private var warmedStoreNetPIDs: [ObjectIdentifier: pid_t] = [:]
+    private var tabLoadGeneration: [String: UInt64] = [:]
 
     private var unlockedWebKitFeaturesCount: Int = 0
     private var systemLockdownEnabled: Bool = false
@@ -107,10 +261,12 @@ final class BrowserViewController: UIViewController,
     private var isAddressBarMinimized: Bool = false
     private var panAnchorY: CGFloat = 0
     private var bgEpochCounter: UInt = 1
+    private var lastDidFinishJetsamApplyAt: TimeInterval = 0
     private var idleDehydrateTimer: Timer?
 
     // UI Hierarchy (JetWeb-aligned non-overlapping viewport + Safari-interactive specular dock)
     private let webContainerView = WebViewportContainerView()
+    private let dehydratedStandbyView = DehydratedStandbyView(frame: .zero)
     private var webScrollPanObserver: UIPanGestureRecognizer!
     private let startPageView = StartPageView(frame: .zero)
     private let errorOverlay = ErrorOverlayView(frame: .zero)
@@ -124,6 +280,7 @@ final class BrowserViewController: UIViewController,
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
+        JBLogger.shared.setLevel(config.effectiveLogLevel)
 
         syncGlobalLockdownPolicy()
         JBBridgeRegisterLockdownConfigChangedHandler { [weak self] in
@@ -181,6 +338,8 @@ final class BrowserViewController: UIViewController,
         webContainerView.addGestureRecognizer(panObs)
         webScrollPanObserver = panObs
 
+        dehydratedStandbyView.isHidden = true
+        view.addSubview(dehydratedStandbyView)
         view.addSubview(startPageView)
         view.addSubview(errorOverlay)
         view.addSubview(findBar)
@@ -190,6 +349,11 @@ final class BrowserViewController: UIViewController,
         NSLayoutConstraint.activate([
             webContainerView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             webContainerView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            dehydratedStandbyView.topAnchor.constraint(equalTo: webContainerView.topAnchor),
+            dehydratedStandbyView.leadingAnchor.constraint(equalTo: webContainerView.leadingAnchor),
+            dehydratedStandbyView.trailingAnchor.constraint(equalTo: webContainerView.trailingAnchor),
+            dehydratedStandbyView.bottomAnchor.constraint(equalTo: webContainerView.bottomAnchor),
 
             startPageView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             startPageView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -357,7 +521,14 @@ final class BrowserViewController: UIViewController,
         let mode = JBLockdownPolicy.bridgeOverrideMode(for: config.lockdownGlobalPolicy)
         let exempt = JBBridgeSyncProcessLockdownState(mode)
         let syncedDomains = JBBridgeLoadLockdownWhitelistedDomains()
-        lockdownWhitelistedDomains = Set(syncedDomains.map { $0.lowercased() })
+        var merged = Set(syncedDomains.map { $0.lowercased() }.filter { !$0.isEmpty })
+        for dom in config.effectiveCustomWhitelist {
+            let norm = JBLockdownPolicy.normalizeDomainEntry(dom)
+            if !norm.isEmpty {
+                merged.insert(norm)
+            }
+        }
+        lockdownWhitelistedDomains = merged
         JBLog(
             "LOCKDOWN",
             "Global policy=\(config.lockdownGlobalPolicy) sys=\(systemLockdownEnabled) appBypass=\(lockdownAppBypassIgnored) syncedSites=\(lockdownWhitelistedDomains.count) processExempt=\(exempt)"
@@ -381,14 +552,75 @@ final class BrowserViewController: UIViewController,
         case JBLockdownPolicy.exempt:
             return false
         default:
-            // Auto linkage with system Lockdown Mode + lockdown-whitelist-ios (App cpmconfig_ignore + Safari PerSitePreferences.db)
-            guard systemLockdownEnabled else { return false }
-            if lockdownAppBypassIgnored { return false }
+            // Default all sites to Lockdown Mode ON unless explicitly whitelisted (PerSitePreferences.db or JetBrowser custom whitelist)
             if JBLockdownPolicy.isHostWhitelisted(host, in: lockdownWhitelistedDomains) {
                 return false
             }
             return true
         }
+    }
+
+    private func toggleDomainLockdownWhitelist(host: String, currentlyLocked: Bool) {
+        let clean = JBLockdownPolicy.normalizeDomainEntry(host)
+        let rawHost = JBURLHelper.hostKey(host)
+        let target = clean.isEmpty ? rawHost : clean
+        guard !target.isEmpty else { return }
+
+        let willWhitelist = currentlyLocked
+        let dbOK = JBBridgeSetDomainLockdownWhitelisted(target, willWhitelist)
+        if !willWhitelist && !rawHost.isEmpty && rawHost != target {
+            _ = JBBridgeSetDomainLockdownWhitelisted(rawHost, false)
+        }
+
+        var custom = Set(config.effectiveCustomWhitelist.map { JBLockdownPolicy.normalizeDomainEntry($0) }.filter { !$0.isEmpty })
+        if willWhitelist {
+            custom.insert(target)
+        } else {
+            custom.remove(target)
+            if !rawHost.isEmpty { custom.remove(rawHost) }
+        }
+        config.customLockdownWhitelist = Array(custom).sorted()
+
+        for key in Set([target, rawHost].filter { !$0.isEmpty }) {
+            var ov = config.siteOverrides[key] ?? SitePolicyOverride()
+            if willWhitelist {
+                if ov.lockdownMode == JBLockdownPolicy.enforce {
+                    ov.lockdownMode = JBLockdownPolicy.inherit
+                }
+            } else if ov.lockdownMode == JBLockdownPolicy.exempt {
+                ov.lockdownMode = JBLockdownPolicy.inherit
+            }
+            config.siteOverrides[key] = ov.isDefault ? nil : ov
+        }
+        config.save()
+        syncGlobalLockdownPolicy()
+
+        if !willWhitelist {
+            let checkHost = rawHost.isEmpty ? target : rawHost
+            if JBLockdownPolicy.isHostWhitelisted(checkHost, in: lockdownWhitelistedDomains) || config.lockdownGlobalPolicy == JBLockdownPolicy.exempt {
+                var ov = config.siteOverrides[checkHost] ?? SitePolicyOverride()
+                ov.lockdownMode = JBLockdownPolicy.enforce
+                config.siteOverrides[checkHost] = ov.isDefault ? nil : ov
+                config.save()
+            }
+        }
+
+        if let cur = currentTab, let wv = webViews[cur.id] {
+            let nowLocked = shouldEnforceLockdown(forURL: cur.urlString)
+            JBBridgeApplyWebpageLockdownPreference(wv.configuration.defaultWebpagePreferences, nowLocked)
+            wv.reload()
+        }
+        refreshAddressBarState()
+
+        let msg = willWhitelist
+            ? (dbOK ? "已将 \(target) 加入例外白名单并同步安全模式库（JIT 满血放行）" : "已将 \(target) 加入本地例外白名单（JIT 满血放行）")
+            : "已将 \(target) 移出白名单（恢复默认锁定模式防护）"
+        JBToastBanner.show(
+            in: view,
+            message: msg,
+            symbol: willWhitelist ? "bolt.shield.fill" : "lock.shield.fill",
+            tint: willWhitelist ? .systemGreen : .systemOrange
+        )
     }
 
     // MARK: - Wiring UI Callbacks
@@ -514,6 +746,18 @@ final class BrowserViewController: UIViewController,
         addressBar.onTapAddress = { [weak self] in
             self?.presentAddressOmnibar()
         }
+        addressBar.onTapTranslate = { [weak self] in
+            self?.togglePageTranslationOnCurrentTab()
+        }
+        addressBar.onSelectTranslateMode = { [weak self] mode in
+            self?.switchPageTranslationModeOnCurrentTab(to: mode)
+        }
+        addressBar.onRestoreOriginal = { [weak self] in
+            self?.restorePageTranslationOnCurrentTab()
+        }
+        addressBar.onToggleTranslateProvider = { [weak self] in
+            self?.toggleTranslateProviderQuick()
+        }
         addressBar.onTapReloadOrStop = { [weak self] in
             guard let self = self, let wv = self.currentWebView else { return }
             self.errorOverlay.isHidden = true
@@ -535,9 +779,17 @@ final class BrowserViewController: UIViewController,
             self?.switchSpace(to: .incognito)
             self?.createNewTab(in: .incognito, urlString: "", selectImmediately: true)
         }
+        addressBar.onQuickDehydrateCurrentTab = { [weak self] in
+            self?.forceDehydrateCurrentTab()
+        }
         addressBar.onQuickCloseCurrentTab = { [weak self] in
             guard let self = self, let cur = self.currentTab else { return }
             self.closeTab(id: cur.id)
+        }
+        dehydratedStandbyView.onWake = { [weak self] in
+            guard let self = self, let idx = self.currentTabIndex else { return }
+            self.config.tabs[idx].isHibernated = false
+            self.renderActiveTab()
         }
         addressBar.onTapMore = { [weak self] in
             self?.presentMoreControlSheet()
@@ -695,7 +947,8 @@ final class BrowserViewController: UIViewController,
         let removed = config.tabs.remove(at: idx)
         let openerId = popupOpenerTabIds.removeValue(forKey: id)
         popupOpenerTabIds = popupOpenerTabIds.filter { $0.value != id }
-        destroyWebView(forTabId: id)
+        TabSnapshotStore.shared.remove(forTabId: id)
+        destroyWebView(forTabId: id, reapProcess: true, flushPool: false)
 
         let remaining = tabs(in: removed.space)
         if remaining.isEmpty {
@@ -775,15 +1028,19 @@ final class BrowserViewController: UIViewController,
         ])
     }
 
+    private static var didLogUnlockedWebKitFeatures = false
+
     private func buildWebView(for tab: TabItem, inheritedConfiguration: WKWebViewConfiguration? = nil) -> WKWebView {
         let wkConfig = inheritedConfiguration ?? WKWebViewConfiguration()
         if inheritedConfiguration == nil {
             wkConfig.websiteDataStore = dataStore(for: tab.space)
+            JBBridgeAttachSharedBFCacheProcessPool(wkConfig)
         }
         wkConfig.allowsInlineMediaPlayback = true
         wkConfig.mediaTypesRequiringUserActionForPlayback = [.audio]
         wkConfig.preferences.javaScriptCanOpenWindowsAutomatically = true
         wkConfig.defaultWebpagePreferences.allowsContentJavaScript = true
+        JBBridgeConfigureBFCachePreferences(wkConfig.preferences)
 
         let enforceLockdown = shouldEnforceLockdown(forURL: tab.urlString)
         JBBridgeApplyWebpageLockdownPreference(wkConfig.defaultWebpagePreferences, enforceLockdown)
@@ -793,6 +1050,11 @@ final class BrowserViewController: UIViewController,
             if count > unlockedWebKitFeaturesCount {
                 unlockedWebKitFeaturesCount = count
             }
+            if !BrowserViewController.didLogUnlockedWebKitFeatures {
+                BrowserViewController.didLogUnlockedWebKitFeatures = true
+                let keys = JBBridgeLastUnlockedExperimentalFeatureKeys().joined(separator: ", ")
+                JBLog("WEBKIT", "Unlocked \(count) features: [\(keys)]")
+            }
         }
 
         let ucc = WKUserContentController()
@@ -800,12 +1062,17 @@ final class BrowserViewController: UIViewController,
         ucc.add(proxy, name: UserscriptManager.messageHandlerName)
         ucc.add(proxy, name: WebCompatEngine.interactionMessageHandlerName)
         ucc.add(proxy, name: WebCompatEngine.cssFetchMessageHandlerName)
+        ucc.add(proxy, name: WebCompatEngine.diagnosticMessageHandlerName)
+        ucc.add(proxy, name: PageTranslationEngine.messageHandlerName)
         injectConfiguredScriptsAndRules(into: ucc, forURL: tab.urlString)
         wkConfig.userContentController = ucc
 
         // Pure native WKWebView without overriding scrollView.delegate or scrollView.contentInset
         // (eliminates inner SPA scroll hijacking on WebApps like Hermes!)
-        let wv = WKWebView(frame: webContainerView.bounds, configuration: wkConfig)
+        let initFrame = (webContainerView.bounds.width > 10 && webContainerView.bounds.height > 10)
+            ? webContainerView.bounds
+            : UIScreen.main.bounds
+        let wv = WKWebView(frame: initFrame, configuration: wkConfig)
         wv.translatesAutoresizingMaskIntoConstraints = false
         wv.allowsBackForwardNavigationGestures = true
         wv.navigationDelegate = self
@@ -842,6 +1109,10 @@ final class BrowserViewController: UIViewController,
         ucc.removeAllUserScripts()
         ucc.removeAllContentRuleLists()
 
+        if config.effectiveLogLevel == .verbose {
+            ucc.addUserScript(WebCompatEngine.makeDiagnosticUserScript())
+        }
+
         let host = JBURLHelper.hostKey(urlString)
         let compatDisabledForSite = (!host.isEmpty && (config.siteOverrides[host]?.webCompatDisabled == true))
         if config.webCompatEnabled && !compatDisabledForSite {
@@ -876,24 +1147,54 @@ final class BrowserViewController: UIViewController,
         }
     }
 
-    private func destroyWebView(forTabId id: String) {
+    @discardableResult
+    private func destroyWebView(forTabId id: String, reapProcess: Bool = true, flushPool: Bool = false) -> Int {
         kvoTokens.removeValue(forKey: id)?.forEach { $0.invalidate() }
-        guard let wv = webViews.removeValue(forKey: id) else { return }
+        tabLoadGeneration[id] = (tabLoadGeneration[id] ?? 0) &+ 1
+        guard let wv = webViews.removeValue(forKey: id) else { return 0 }
+        PageTranslationEngine.shared.removeWebView(wv)
+
+        let store = wv.configuration.websiteDataStore
+        if store.isPersistent {
+            JBBridgeFlushWebsiteDataStoreCookies(store)
+        }
+
+        var protectedSet: Set<pid_t> = [getpid()]
+        for otherWV in webViews.values {
+            for p in [
+                JBBridgeWebViewContentPID(otherWV),
+                JBBridgeWebViewNetworkingPID(otherWV),
+                JBBridgeWebViewGPUPID(otherWV)
+            ] where p > 0 {
+                protectedSet.insert(p)
+            }
+        }
+        let protectedPIDs = protectedSet.map { NSNumber(value: $0) }
+
         wv.stopLoading()
         wv.navigationDelegate = nil
         wv.uiDelegate = nil
         wv.configuration.userContentController.removeScriptMessageHandler(forName: UserscriptManager.messageHandlerName)
         wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.interactionMessageHandlerName)
         wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.cssFetchMessageHandlerName)
+        wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.diagnosticMessageHandlerName)
+        wv.configuration.userContentController.removeScriptMessageHandler(forName: PageTranslationEngine.messageHandlerName)
         wv.configuration.userContentController.removeAllUserScripts()
         wv.configuration.userContentController.removeAllContentRuleLists()
-        JBBridgeTrimWebViewMemory(wv, true, true)
         wv.removeFromSuperview()
+
+        let shouldFlushPool = flushPool || webViews.isEmpty
+        if reapProcess {
+            return Int(JBBridgeForceCloseAndReapWebView(wv, protectedPIDs, shouldFlushPool))
+        } else {
+            JBBridgeTrimWebViewMemory(wv, true, true)
+            return 0
+        }
     }
 
     // MARK: - Rendering Active Tab & Navigation
 
-    private func renderActiveTab() {
+    private func renderActiveTab(keepHibernatedStandby: Bool = false) {
         ensureValidSelection(in: config.activeSpace)
         guard let idx = currentTabIndex else { return }
         config.tabs[idx].lastActiveAt = Date().timeIntervalSince1970
@@ -908,6 +1209,7 @@ final class BrowserViewController: UIViewController,
         }
 
         if tab.isStartPage && webViews[tab.id] == nil {
+            dehydratedStandbyView.isHidden = true
             startPageView.isHidden = false
             setAddressBarMinimized(false, animated: false)
             startPageView.updateSpace(config.activeSpace)
@@ -917,20 +1219,28 @@ final class BrowserViewController: UIViewController,
         }
 
         startPageView.isHidden = true
-        let wv: WKWebView
         if let existing = webViews[tab.id] {
-            wv = existing
-            attachWebViewIfNeeded(wv)
+            dehydratedStandbyView.isHidden = true
+            attachWebViewIfNeeded(existing)
+        } else if keepHibernatedStandby && tab.isHibernated {
+            let snap = TabSnapshotStore.shared.image(forTabId: tab.id, isIncognito: tab.space.isIncognito)
+            let dom = JBURLHelper.displayDomain(tab.urlString)
+            dehydratedStandbyView.configure(title: tab.title, domain: dom, snapshot: snap)
+            dehydratedStandbyView.isHidden = false
+            setAddressBarMinimized(false, animated: false)
+            refreshAddressBarState()
+            return
         } else {
             // Wake from dehydrated/hibernated state seamlessly!
+            dehydratedStandbyView.isHidden = true
             config.tabs[idx].isHibernated = false
             if tab.scrollYRatio > 0.01 {
                 pendingScrollRestoreRatio[tab.id] = tab.scrollYRatio
             }
-            wv = buildWebView(for: config.tabs[idx])
+            let wv = buildWebView(for: config.tabs[idx])
             attachWebViewIfNeeded(wv)
             if let url = URL(string: tab.urlString) {
-                wv.load(URLRequest(url: url))
+                performCookieSafeLoad(url, forTabId: tab.id, on: wv)
             }
             config.save()
         }
@@ -938,6 +1248,50 @@ final class BrowserViewController: UIViewController,
         setAddressBarMinimized(false, animated: false)
         refreshAddressBarState()
         applyForegroundJetsamProtectionSoon()
+    }
+
+    private func performCookieSafeLoad(_ url: URL, forTabId tid: String, on wv: WKWebView) {
+        let gen = (tabLoadGeneration[tid] ?? 0) &+ 1
+        tabLoadGeneration[tid] = gen
+
+        var req = URLRequest(url: url)
+        req.httpShouldHandleCookies = true
+        req.mainDocumentURL = url
+        req.cachePolicy = .useProtocolCachePolicy
+
+        let store = wv.configuration.websiteDataStore
+        let storeKey = ObjectIdentifier(store)
+        let netPID = JBBridgeWebViewNetworkingPID(wv)
+
+        if !store.isPersistent || (netPID > 0 && warmedStoreNetPIDs[storeKey] == netPID) {
+            wv.load(req)
+            return
+        }
+
+        // Cold WebKit.Networking process barrier: synchronize persistent Cookies.binarycookies via IPC before first GET
+        var executed = false
+        let fireLoad: () -> Void = { [weak self, weak wv] in
+            guard let self = self, let wv = wv, !executed else { return }
+            executed = true
+            guard self.tabLoadGeneration[tid] == gen,
+                  self.webViews[tid] === wv else {
+                return
+            }
+            let liveNet = JBBridgeWebViewNetworkingPID(wv)
+            if liveNet > 0 {
+                self.warmedStoreNetPIDs[storeKey] = liveNet
+            }
+            wv.load(req)
+        }
+
+        store.httpCookieStore.getAllCookies { _ in
+            DispatchQueue.main.async {
+                fireLoad()
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            fireLoad()
+        }
     }
 
     private func navigateCurrentTab(userInput: String) {
@@ -959,6 +1313,7 @@ final class BrowserViewController: UIViewController,
         ensureValidSelection(in: config.activeSpace)
         guard let idx = currentTabIndex else { return }
         errorOverlay.isHidden = true
+        dehydratedStandbyView.isHidden = true
         config.tabs[idx].urlString = url.absoluteString
         config.tabs[idx].isHibernated = false
         config.tabs[idx].scrollYRatio = 0
@@ -972,6 +1327,8 @@ final class BrowserViewController: UIViewController,
         let tab = config.tabs[idx]
         let wv = webViews[tab.id] ?? buildWebView(for: tab)
         attachWebViewIfNeeded(wv)
+        let enforceLockdown = shouldEnforceLockdown(forURL: url.absoluteString)
+        JBBridgeApplyWebpageLockdownPreference(wv.configuration.defaultWebpagePreferences, enforceLockdown)
         let uaMode = WebCompatEngine.effectiveUAMode(
             forURL: url.absoluteString,
             defaultMode: config.defaultUAMode,
@@ -979,7 +1336,7 @@ final class BrowserViewController: UIViewController,
         )
         wv.customUserAgent = WebCompatEngine.customUserAgentString(for: uaMode)
         injectConfiguredScriptsAndRules(into: wv.configuration.userContentController, forURL: url.absoluteString)
-        wv.load(URLRequest(url: url))
+        performCookieSafeLoad(url, forTabId: tab.id, on: wv)
 
         setAddressBarMinimized(false, animated: true)
         refreshAddressBarState()
@@ -1018,6 +1375,9 @@ final class BrowserViewController: UIViewController,
         }
         let wv = webViews[tab.id]
         let urlStr = tab.isStartPage ? "" : (wv?.url?.absoluteString ?? tab.urlString)
+        let isTranslated = PageTranslationEngine.shared.isTranslated(webView: wv)
+        let activeMode = PageTranslationEngine.shared.activeMode(for: wv, fallback: config.effectiveTranslateDisplayMode)
+        let isLockdownActive = tab.isStartPage ? false : shouldEnforceLockdown(forURL: urlStr)
         addressBar.updateState(
             urlString: urlStr,
             space: config.activeSpace,
@@ -1025,11 +1385,36 @@ final class BrowserViewController: UIViewController,
             canGoForward: wv?.canGoForward ?? false,
             isLoading: wv?.isLoading ?? false,
             progress: wv?.estimatedProgress ?? 0,
-            tabCount: spaceTabs.count
+            tabCount: spaceTabs.count,
+            isPageTranslated: isTranslated,
+            translateMode: activeMode,
+            translateProvider: config.effectiveTranslateProvider,
+            isLockdownActive: isLockdownActive
         )
     }
 
     // MARK: - Module 6: Lossless Tab Dehydration, Memory Warning LRU & 0%-Power Jetsam Guard
+
+    private func captureSnapshotForTab(id: String, completion: (() -> Void)? = nil) {
+        guard let wv = webViews[id],
+              let tab = config.tabs.first(where: { $0.id == id }),
+              !tab.isStartPage,
+              wv.bounds.width > 20,
+              wv.bounds.height > 20 else {
+            completion?()
+            return
+        }
+        let snapCfg = WKSnapshotConfiguration()
+        snapCfg.afterScreenUpdates = false
+        snapCfg.snapshotWidth = NSNumber(value: Int(min(480, max(260, wv.bounds.width))))
+        let isIncog = tab.space.isIncognito
+        wv.takeSnapshot(with: snapCfg) { image, _ in
+            if let img = image {
+                TabSnapshotStore.shared.store(image: img, forTabId: id, isIncognito: isIncog)
+            }
+            completion?()
+        }
+    }
 
     private func captureScrollRatio(for wv: WKWebView) -> Double {
         let sv = wv.scrollView
@@ -1045,14 +1430,24 @@ final class BrowserViewController: UIViewController,
     }
 
     @discardableResult
-    private func dehydrateTab(id: String, reason: String) -> Bool {
-        if reason != "manual" && popupOpenerTabIds.values.contains(id) {
+    private func dehydrateTab(id: String, reason: String, allowActive: Bool = false) -> Bool {
+        if !allowActive && id == currentTab?.id {
+            return false
+        }
+        if !allowActive && reason != "manual" && popupOpenerTabIds.values.contains(id) {
             return false
         }
         guard let idx = config.tabs.firstIndex(where: { $0.id == id }),
               !config.tabs[idx].isStartPage,
               let wv = webViews[id] else {
             return false
+        }
+        if wv.window != nil && wv.bounds.width > 20 && wv.bounds.height > 20 {
+            let renderer = UIGraphicsImageRenderer(bounds: wv.bounds)
+            let snap = renderer.image { _ in
+                wv.drawHierarchy(in: wv.bounds, afterScreenUpdates: false)
+            }
+            TabSnapshotStore.shared.store(image: snap, forTabId: id, isIncognito: config.tabs[idx].space.isIncognito)
         }
         let liveURL = JBURLHelper.sanitizePersistedURL(wv.url?.absoluteString)
         if !liveURL.isEmpty {
@@ -1063,24 +1458,85 @@ final class BrowserViewController: UIViewController,
         }
         config.tabs[idx].scrollYRatio = captureScrollRatio(for: wv)
         config.tabs[idx].isHibernated = true
-        destroyWebView(forTabId: id)
+        let reaped = destroyWebView(forTabId: id, reapProcess: true, flushPool: false)
         config.save()
-        JBLog("MEMORY", "Dehydrated tab '\(config.tabs[idx].title)' reason=\(reason) yRatio=\(String(format: "%.2f", config.tabs[idx].scrollYRatio))")
+        if id == currentTab?.id {
+            renderActiveTab(keepHibernatedStandby: true)
+        }
+        JBLog(
+            "MEMORY",
+            "Dehydrated tab '\(config.tabs[idx].title)' reason=\(reason) reaped=\(reaped) yRatio=\(String(format: "%.2f", config.tabs[idx].scrollYRatio))"
+        )
         return true
+    }
+
+    private func forceDehydrateCurrentTab() {
+        guard let cur = currentTab else { return }
+        if cur.isStartPage {
+            JBToastBanner.show(in: view, message: "当前为起始页，本就处于 0 MB 零内存状态", symbol: "moon.zzz")
+            return
+        }
+        if webViews[cur.id] == nil && cur.isHibernated {
+            JBToastBanner.show(in: view, message: "当前标签页已处于脱水待机（0 MB）", symbol: "moon.zzz.fill", tint: .systemOrange)
+            return
+        }
+        let title = cur.title.isEmpty ? JBURLHelper.displayDomain(cur.urlString) : cur.title
+        let ok = dehydrateTab(id: cur.id, reason: "manual_force_active", allowActive: true)
+        JBBridgeReleaseHostMemory()
+        if ok {
+            JBToastBanner.show(
+                in: view,
+                message: "已强制脱水「\(title)」并回收 WebContent（0 MB 待机）",
+                symbol: "moon.zzz.fill",
+                tint: .systemOrange
+            )
+        }
     }
 
     @discardableResult
     private func dehydrateAllBackgroundTabs(includePinned: Bool) -> Int {
         let activeId = currentTab?.id
         var count = 0
+        var hasKeptLocked = false
         for tab in config.tabs {
             if tab.id == activeId { continue }
             if tab.isPinned && !includePinned { continue }
-            if dehydrateTab(id: tab.id, reason: "manual_or_batch") {
+            if tab.keepAliveLocked {
+                if webViews[tab.id] != nil { hasKeptLocked = true }
+                continue
+            }
+            if dehydrateTab(id: tab.id, reason: "manual_or_batch", allowActive: false) {
                 count += 1
             }
         }
         JBBridgeReleaseHostMemory()
+        if hasKeptLocked {
+            JBBridgeReleaseMallocPressure()
+        }
+        return count
+    }
+
+    @discardableResult
+    private func dehydrateAllTabsIncludingActive() -> Int {
+        var count = 0
+        var hasKeptLocked = false
+        let snapshotTabs = config.tabs
+        for tab in snapshotTabs {
+            if tab.keepAliveLocked {
+                if webViews[tab.id] != nil { hasKeptLocked = true }
+                continue
+            }
+            if dehydrateTab(id: tab.id, reason: "manual_force_all", allowActive: true) {
+                count += 1
+            }
+        }
+        JBBridgeReleaseHostMemory()
+        if hasKeptLocked {
+            JBBridgeReleaseMallocPressure()
+        }
+        TabSnapshotStore.shared.purgeMemoryCache()
+        renderActiveTab(keepHibernatedStandby: true)
+        refreshAddressBarState()
         return count
     }
 
@@ -1102,7 +1558,7 @@ final class BrowserViewController: UIViewController,
         var dehydratedAny = false
 
         for tab in config.tabs {
-            if tab.id == activeId || tab.isPinned || tab.isStartPage { continue }
+            if tab.id == activeId || tab.isPinned || tab.keepAliveLocked || tab.isStartPage { continue }
             if webViews[tab.id] != nil && (now - tab.lastActiveAt) >= threshold {
                 if dehydrateTab(id: tab.id, reason: "idle_\(mins)m") {
                     dehydratedAny = true
@@ -1126,17 +1582,52 @@ final class BrowserViewController: UIViewController,
                 specs.append("\(p):\(config.targetJetsamBand)")
             }
         }
+        for tab in config.tabs where tab.keepAliveLocked {
+            guard let wv = webViews[tab.id] else { continue }
+            for p in [
+                JBBridgeWebViewContentPID(wv),
+                JBBridgeWebViewNetworkingPID(wv),
+                JBBridgeWebViewGPUPID(wv)
+            ] where p > 0 && seen.insert(p).inserted {
+                specs.append("\(p):\(config.targetJetsamBand)")
+            }
+        }
         return specs
     }
 
+    private func hasLiveBackgroundLockedTabs() -> Bool {
+        return config.tabs.contains { $0.keepAliveLocked && webViews[$0.id] != nil }
+    }
+
     private func applyForegroundJetsamProtectionSoon() {
-        guard config.jetsamBgGuardEnabled else { return }
+        guard config.jetsamBgGuardEnabled || hasLiveBackgroundLockedTabs() else { return }
         let specs = collectActivePIDSpecs()
         let band = config.targetJetsamBand
         let maxMB = config.maxWebContentMB
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.6) {
             var args = ["--apply", "\(band)", "\(maxMB)"]
             args.append(contentsOf: specs)
+            var rc: Int32 = -1
+            _ = JBBridgeRunJetBrowserCtl(args, &rc)
+        }
+    }
+
+    private func releaseJetsamFloorAsync() {
+        var pids: [pid_t] = [getpid()]
+        var seen: Set<pid_t> = [getpid()]
+        for wv in webViews.values {
+            for p in [
+                JBBridgeWebViewContentPID(wv),
+                JBBridgeWebViewNetworkingPID(wv),
+                JBBridgeWebViewGPUPID(wv)
+            ] where p > 0 && seen.insert(p).inserted {
+                pids.append(p)
+            }
+        }
+        let pidArgs = pids.map { "\($0)" }
+        DispatchQueue.global(qos: .utility).async {
+            var args = ["--release"]
+            args.append(contentsOf: pidArgs)
             var rc: Int32 = -1
             _ = JBBridgeRunJetBrowserCtl(args, &rc)
         }
@@ -1171,9 +1662,9 @@ final class BrowserViewController: UIViewController,
 
     @objc private func handleMemoryWarning() {
         let activeId = currentTab?.id
-        // Sort background non-pinned live tabs oldest-first (LRU eviction)
+        // Sort background non-pinned, non-locked live tabs oldest-first (LRU eviction)
         let candidates = config.tabs
-            .filter { $0.id != activeId && !$0.isPinned && webViews[$0.id] != nil }
+            .filter { $0.id != activeId && !$0.isPinned && !$0.keepAliveLocked && webViews[$0.id] != nil }
             .sorted { $0.lastActiveAt < $1.lastActiveAt }
 
         var count = 0
@@ -1182,7 +1673,9 @@ final class BrowserViewController: UIViewController,
                 count += 1
             }
         }
+        TabSnapshotStore.shared.purgeMemoryCache()
         JBBridgeReleaseHostMemory()
+        JBBridgeReleaseMallocPressure()
         let specs = collectActivePIDSpecs()
         DispatchQueue.global(qos: .utility).async {
             var args = ["--trim", "deep"]
@@ -1190,7 +1683,8 @@ final class BrowserViewController: UIViewController,
             var rc: Int32 = -1
             _ = JBBridgeRunJetBrowserCtl(args, &rc)
         }
-        JBLog("MEMORY", "System didReceiveMemoryWarning -> dehydrated \(count) background tabs + deep trim")
+        let activeHost = JBURLHelper.hostKey(currentTab?.urlString)
+        JBLog("MEMORY", "System didReceiveMemoryWarning -> dehydrated \(count) background tabs + deep trim (active=\(activeHost) liveWV=\(webViews.count))")
     }
 
     @objc private func handleDidEnterBackground() {
@@ -1198,6 +1692,9 @@ final class BrowserViewController: UIViewController,
         idleDehydrateTimer = nil
 
         captureCurrentTabScrollRatio()
+        if let activeId = currentTab?.id {
+            captureSnapshotForTab(id: activeId)
+        }
         config.save()
 
         // Detach off-screen webViews from window layer tree
@@ -1205,9 +1702,12 @@ final class BrowserViewController: UIViewController,
         for (tid, wv) in webViews where tid != activeId {
             wv.removeFromSuperview()
         }
-        JBBridgeReleaseHostMemory()
+        JBBridgeReleaseMallocPressure()
 
-        guard config.jetsamBgGuardEnabled else { return }
+        guard config.jetsamBgGuardEnabled else {
+            releaseJetsamFloorAsync()
+            return
+        }
         bgEpochCounter &+= 1
         writeBgEpoch(bgEpochCounter)
         let specs = collectActivePIDSpecs()
@@ -1362,6 +1862,18 @@ final class BrowserViewController: UIViewController,
 
     private func presentTabSwitcher() {
         captureCurrentTabScrollRatio()
+        if let cur = currentTab,
+           !cur.isStartPage,
+           let wv = webViews[cur.id],
+           wv.window != nil,
+           wv.bounds.width > 20,
+           wv.bounds.height > 20 {
+            let renderer = UIGraphicsImageRenderer(bounds: wv.bounds)
+            let snap = renderer.image { _ in
+                wv.drawHierarchy(in: wv.bounds, afterScreenUpdates: false)
+            }
+            TabSnapshotStore.shared.store(image: snap, forTabId: cur.id, isIncognito: cur.space.isIncognito)
+        }
         config.save()
 
         let sheet = TabSwitcherSheet(initialSpace: config.activeSpace)
@@ -1373,6 +1885,25 @@ final class BrowserViewController: UIViewController,
         }
         sheet.isTabLiveProvider = { [weak self] tid in
             self?.webViews[tid] != nil
+        }
+        sheet.snapshotProvider = { tab in
+            guard !tab.isStartPage else { return nil }
+            return TabSnapshotStore.shared.image(forTabId: tab.id, isIncognito: tab.space.isIncognito)
+        }
+        sheet.sourceViewportProvider = { [weak self] in
+            guard let self = self, let win = self.view.window else { return (.zero, nil) }
+            let frameInWin = self.webContainerView.convert(self.webContainerView.bounds, to: win)
+            let targetView: UIView
+            if let wv = self.currentWebView, wv.superview === self.webContainerView {
+                targetView = wv
+            } else if !self.dehydratedStandbyView.isHidden {
+                targetView = self.dehydratedStandbyView
+            } else if !self.startPageView.isHidden {
+                targetView = self.startPageView
+            } else {
+                targetView = self.webContainerView
+            }
+            return (frameInWin, targetView.snapshotView(afterScreenUpdates: false))
         }
         sheet.onSwitchSpace = { [weak self] space in
             self?.switchSpace(to: space)
@@ -1393,23 +1924,51 @@ final class BrowserViewController: UIViewController,
             self.config.tabs[idx].isPinned.toggle()
             self.config.save()
         }
-        sheet.onDehydrateTab = { [weak self] id in
-            guard let self = self else { return }
-            if id == self.currentTab?.id {
-                JBToastBanner.show(in: self.view, message: "当前前台标签无需脱水，切走后可脱水", symbol: "info.circle")
-                return
+        sheet.onToggleBackgroundLockTab = { [weak self, weak sheet] id in
+            guard let self = self,
+                  let idx = self.config.tabs.firstIndex(where: { $0.id == id }),
+                  !self.config.tabs[idx].isStartPage else { return }
+            self.config.tabs[idx].keepAliveLocked.toggle()
+            let locked = self.config.tabs[idx].keepAliveLocked
+            self.config.save()
+            if locked {
+                self.applyForegroundJetsamProtectionSoon()
             }
-            _ = self.dehydrateTab(id: id, reason: "tab_sheet")
+            JBToastBanner.show(
+                in: sheet?.view ?? self.view,
+                message: locked ? "已后台锁定（防杀保活）" : "已取消后台锁定",
+                symbol: locked ? "lock.fill" : "lock.open",
+                tint: locked ? .systemTeal : .secondaryLabel
+            )
         }
-        sheet.onDehydrateAllBackground = { [weak self] in
+        sheet.onDehydrateTab = { [weak self, weak sheet] id in
             guard let self = self else { return }
-            let cnt = self.dehydrateAllBackgroundTabs(includePinned: false)
-            JBToastBanner.show(in: self.view, message: "已无损脱水 \(cnt) 个后台标签", symbol: "moon.zzz.fill")
+            let ok = self.dehydrateTab(id: id, reason: "tab_sheet", allowActive: true)
+            if ok {
+                JBBridgeReleaseHostMemory()
+                JBToastBanner.show(
+                    in: sheet?.view ?? self.view,
+                    message: "已强制脱水释放该标签内存（0 MB 待机）",
+                    symbol: "moon.zzz.fill",
+                    tint: .systemOrange
+                )
+            }
+        }
+        sheet.onDehydrateAllTabs = { [weak self, weak sheet] in
+            guard let self = self else { return }
+            let cnt = self.dehydrateAllTabsIncludingActive()
+            JBToastBanner.show(
+                in: sheet?.view ?? self.view,
+                message: "已全量强制脱水 \(cnt) 个标签（含当前页，WebContent 归零）",
+                symbol: "moon.zzz.fill",
+                tint: .systemOrange
+            )
         }
         sheet.onCloseAllUnpinnedInSpace = { [weak self] space in
             guard let self = self else { return }
             let victims = self.config.tabs.filter { $0.space == space && !$0.isPinned }
             for v in victims {
+                TabSnapshotStore.shared.remove(forTabId: v.id)
                 self.destroyWebView(forTabId: v.id)
             }
             self.config.tabs.removeAll { $0.space == space && !$0.isPinned }
@@ -1427,10 +1986,6 @@ final class BrowserViewController: UIViewController,
             self?.createNewTab(in: targetSpace, urlString: tab.urlString, selectImmediately: true)
         }
 
-        if let pc = sheet.sheetPresentationController {
-            pc.detents = [.large()]
-            pc.prefersGrabberVisible = true
-        }
         present(sheet, animated: true)
     }
 
@@ -1439,6 +1994,7 @@ final class BrowserViewController: UIViewController,
         for t in incTabs {
             destroyWebView(forTabId: t.id)
         }
+        TabSnapshotStore.shared.clearIncognito()
         config.tabs.removeAll { $0.space == .incognito }
         config.selectedTabIdsBySpace.removeValue(forKey: BrowserSpace.incognito.rawValue)
         let oldStore = incognitoDataStore
@@ -1473,12 +2029,7 @@ final class BrowserViewController: UIViewController,
             )
             : .siteTitle(displayTitle, seedKey: host)
 
-        let curSiteLockdown = config.siteOverrides[host]?.lockdownMode ?? JBLockdownPolicy.inherit
-        let effectiveEnforceLockdown: Bool = {
-            if curSiteLockdown == JBLockdownPolicy.enforce { return true }
-            if curSiteLockdown == JBLockdownPolicy.exempt { return false }
-            return config.lockdownGlobalPolicy == JBLockdownPolicy.enforce
-        }()
+        let effectiveEnforceLockdown = shouldEnforceLockdown(forURL: liveURLStr)
 
         let chips: [JBGlassChipItem] = [
             JBGlassChipItem(
@@ -1493,7 +2044,7 @@ final class BrowserViewController: UIViewController,
             ),
             JBGlassChipItem(
                 symbol: effectiveEnforceLockdown ? "lock.shield.fill" : "bolt.shield.fill",
-                text: effectiveEnforceLockdown ? "锁定沙盒" : "JIT 满血",
+                text: effectiveEnforceLockdown ? "锁定沙盒" : "白名单满血",
                 tint: effectiveEnforceLockdown ? .systemOrange : .systemGreen
             )
         ]
@@ -1506,6 +2057,11 @@ final class BrowserViewController: UIViewController,
             siteOverrides: config.siteOverrides
         )
         let toggleUATarget: UAMode = (curUA == .desktopMac) ? .safari18Mobile : .desktopMac
+        let isPageTranslated = hasLivePage && PageTranslationEngine.shared.isTranslated(webView: wv)
+        let curTranslateMode = PageTranslationEngine.shared.activeMode(
+            for: wv,
+            fallback: config.effectiveTranslateDisplayMode
+        )
 
         let tiles: [JBGlassTileItem] = [
             JBGlassTileItem(
@@ -1530,6 +2086,16 @@ final class BrowserViewController: UIViewController,
                 }
             },
             JBGlassTileItem(
+                symbol: isPageTranslated ? "character.bubble.fill" : "character.bubble",
+                title: isPageTranslated ? "还原原文" : "网页翻译",
+                subtitle: isPageTranslated ? "当前\(curTranslateMode.shortTitle)" : curTranslateMode.shortTitle,
+                tint: .systemBlue,
+                isActive: isPageTranslated,
+                isEnabled: hasLivePage
+            ) { [weak self] in
+                self?.togglePageTranslationOnCurrentTab()
+            },
+            JBGlassTileItem(
                 symbol: curUA == .desktopMac ? "desktopcomputer" : "iphone",
                 title: curUA == .desktopMac ? "桌面模式" : "移动模式",
                 subtitle: curUA == .desktopMac ? "切回移动" : "切换桌面",
@@ -1543,22 +2109,11 @@ final class BrowserViewController: UIViewController,
                 symbol: "doc.text.magnifyingglass",
                 title: "页内查找",
                 subtitle: "高亮定位",
-                tint: .systemBlue,
+                tint: .systemTeal,
                 isActive: !findBar.isHidden,
                 isEnabled: hasLivePage
             ) { [weak self] in
                 self?.findBar.activate()
-            },
-            JBGlassTileItem(
-                symbol: isAddressBarMinimized ? "rectangle.bottomthird.inset.filled" : "chevron.down.circle.fill",
-                title: isAddressBarMinimized ? "展开底栏" : "收缩底栏",
-                subtitle: isAddressBarMinimized ? "完整工具栏" : "极窄域名条",
-                tint: .systemTeal,
-                isActive: isAddressBarMinimized,
-                isEnabled: hasLivePage && config.addressBarPosition == .bottom
-            ) { [weak self] in
-                guard let self = self else { return }
-                self.setAddressBarMinimized(!self.isAddressBarMinimized, animated: true)
             }
         ]
 
@@ -1570,9 +2125,9 @@ final class BrowserViewController: UIViewController,
                 globalEnabled: config.domPurifierEnabled,
                 siteOverrides: config.siteOverrides
             )
-            let siteForcedLockdown = (curSiteLockdown == JBLockdownPolicy.enforce)
-            let nextSiteLockdown = siteForcedLockdown ? JBLockdownPolicy.inherit : JBLockdownPolicy.enforce
             let siteAllowsPopups = config.siteOverrides[host]?.allowPopups ?? false
+            let siteAutoTrans = config.siteOverrides[host]?.autoTranslate ?? false
+            let flippedTransMode: TranslateDisplayMode = (curTranslateMode == .bilingual) ? .targetOnly : .bilingual
 
             var pageRows: [JBGlassRowItem] = [
                 JBGlassRowItem(
@@ -1582,6 +2137,23 @@ final class BrowserViewController: UIViewController,
                     trailingText: host
                 ) { [weak self] in
                     self?.currentWebView?.reload()
+                },
+                JBGlassRowItem(
+                    symbol: "text.bubble.fill",
+                    tint: .systemBlue,
+                    title: "切换翻译显示样式",
+                    trailingText: "\(curTranslateMode.shortTitle) → \(flippedTransMode.shortTitle)"
+                ) { [weak self] in
+                    self?.switchPageTranslationModeOnCurrentTab(to: flippedTransMode)
+                },
+                JBGlassRowItem(
+                    symbol: "globe",
+                    tint: .systemTeal,
+                    title: "此域名自动翻译外文",
+                    trailingText: siteAutoTrans ? "自动翻译" : "手动触发",
+                    isSelected: siteAutoTrans
+                ) { [weak self] in
+                    self?.setSiteAutoTranslate(host: host, enabled: !siteAutoTrans)
                 },
                 JBGlassRowItem(
                     symbol: "square.and.arrow.up",
@@ -1618,15 +2190,36 @@ final class BrowserViewController: UIViewController,
                     self?.toggleSitePurifier(host: host)
                 },
                 JBGlassRowItem(
-                    symbol: "lock.shield.fill",
-                    tint: .systemOrange,
-                    title: "单站点锁定沙盒隔离",
-                    trailingText: siteForcedLockdown ? "强制隔离" : "满血豁免",
-                    isSelected: siteForcedLockdown
+                    symbol: effectiveEnforceLockdown ? "lock.shield.fill" : "bolt.shield.fill",
+                    tint: effectiveEnforceLockdown ? .systemOrange : .systemGreen,
+                    title: effectiveEnforceLockdown ? "加入锁定模式例外白名单" : "移出例外白名单（恢复锁定）",
+                    trailingText: effectiveEnforceLockdown ? "当前锁定沙盒" : "当前白名单满血",
+                    isSelected: !effectiveEnforceLockdown
                 ) { [weak self] in
-                    self?.setSiteLockdown(host: host, policy: nextSiteLockdown)
+                    self?.toggleDomainLockdownWhitelist(host: host, currentlyLocked: effectiveEnforceLockdown)
+                },
+                JBGlassRowItem(
+                    symbol: "moon.zzz.fill",
+                    tint: .systemOrange,
+                    title: "立即强制脱水当前页（0 MB 挂起）",
+                    trailingText: "释放 WebContent"
+                ) { [weak self] in
+                    self?.forceDehydrateCurrentTab()
                 }
             ]
+
+            if config.addressBarPosition == .bottom {
+                pageRows.append(
+                    JBGlassRowItem(
+                        symbol: isAddressBarMinimized ? "rectangle.bottomthird.inset.filled" : "chevron.down.circle.fill",
+                        tint: .systemTeal,
+                        title: isAddressBarMinimized ? "展开底部完整地址栏" : "收缩底栏为极窄域名条"
+                    ) { [weak self] in
+                        guard let self = self else { return }
+                        self.setAddressBarMinimized(!self.isAddressBarMinimized, animated: true)
+                    }
+                )
+            }
 
             if curUA != .nativeIOS16 {
                 pageRows.append(
@@ -1637,6 +2230,18 @@ final class BrowserViewController: UIViewController,
                         trailingText: curUA.shortLabel
                     ) { [weak self] in
                         self?.setSiteUAMode(host: host, mode: .nativeIOS16)
+                    }
+                )
+            } else {
+                let restoreMode: UAMode = (config.defaultUAMode == .nativeIOS16) ? .safari18Mobile : config.defaultUAMode
+                pageRows.append(
+                    JBGlassRowItem(
+                        symbol: "iphone.radiowaves.left.and.right",
+                        tint: .systemIndigo,
+                        title: "此域名恢复伪装 UA",
+                        trailingText: "→ \(restoreMode.shortLabel)"
+                    ) { [weak self] in
+                        self?.setSiteUAMode(host: host, mode: restoreMode)
                     }
                 )
             }
@@ -1708,6 +2313,109 @@ final class BrowserViewController: UIViewController,
             sections: sections
         )
         present(sheet, animated: false)
+    }
+
+    private func togglePageTranslationOnCurrentTab() {
+        guard currentTab?.isStartPage == false, let wv = currentWebView else { return }
+        PageTranslationEngine.shared.toggleTranslation(on: wv, config: config) { [weak self] active, msg in
+            guard let self = self else { return }
+            self.refreshAddressBarState()
+            if let msg = msg, !msg.isEmpty {
+                JBToastBanner.show(
+                    in: self.view,
+                    message: msg,
+                    symbol: active ? "character.bubble.fill" : "arrow.uturn.backward.circle.fill",
+                    tint: active ? .systemBlue : .secondaryLabel
+                )
+            }
+        }
+    }
+
+    private func switchPageTranslationModeOnCurrentTab(to mode: TranslateDisplayMode) {
+        config.effectiveTranslateDisplayMode = mode
+        config.save()
+        guard currentTab?.isStartPage == false, let wv = currentWebView else {
+            refreshAddressBarState()
+            return
+        }
+        PageTranslationEngine.shared.switchDisplayMode(on: wv, to: mode, config: config) { [weak self] active, msg in
+            guard let self = self else { return }
+            self.refreshAddressBarState()
+            if let msg = msg, !msg.isEmpty {
+                JBToastBanner.show(
+                    in: self.view,
+                    message: msg,
+                    symbol: active ? "character.bubble.fill" : "exclamationmark.triangle.fill",
+                    tint: active ? .systemBlue : .systemOrange
+                )
+            }
+        }
+    }
+
+    private func restorePageTranslationOnCurrentTab() {
+        guard let wv = currentWebView else { return }
+        PageTranslationEngine.shared.restoreOriginal(on: wv) { [weak self] in
+            guard let self = self else { return }
+            self.refreshAddressBarState()
+            JBToastBanner.show(in: self.view, message: "已还原网页原文", symbol: "arrow.uturn.backward.circle.fill")
+        }
+    }
+
+    private func toggleTranslateProviderQuick() {
+        let next: TranslateProvider = (config.effectiveTranslateProvider == .freeAggregator)
+            ? .openAICompatible
+            : .freeAggregator
+        if next == .openAICompatible && config.effectiveOpenAIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            JBToastBanner.show(
+                in: view,
+                message: "请先在「设置 → 网页翻译引擎」填写 OpenAI API Key",
+                symbol: "key.fill",
+                tint: .systemOrange
+            )
+            presentGlobalSettings()
+            return
+        }
+        config.effectiveTranslateProvider = next
+        config.save()
+        refreshAddressBarState()
+        if let wv = currentWebView, PageTranslationEngine.shared.isTranslated(webView: wv) {
+            let curMode = PageTranslationEngine.shared.activeMode(for: wv, fallback: config.effectiveTranslateDisplayMode)
+            PageTranslationEngine.shared.restoreOriginal(on: wv) { [weak self, weak wv] in
+                guard let self = self, let wv = wv else { return }
+                PageTranslationEngine.shared.activateTranslation(on: wv, mode: curMode, config: self.config) { [weak self] _, _ in
+                    self?.refreshAddressBarState()
+                }
+            }
+        }
+        JBToastBanner.show(
+            in: view,
+            message: "已切换为「\(next.shortTitle)」",
+            symbol: "bolt.horizontal.circle.fill",
+            tint: .systemBlue
+        )
+    }
+
+    private func setSiteAutoTranslate(host: String, enabled: Bool) {
+        guard !host.isEmpty else { return }
+        var ov = config.siteOverrides[host] ?? SitePolicyOverride()
+        ov.autoTranslate = enabled ? true : nil
+        config.siteOverrides[host] = ov.isDefault ? nil : ov
+        config.save()
+        if enabled, let wv = currentWebView, !PageTranslationEngine.shared.isTranslated(webView: wv) {
+            PageTranslationEngine.shared.activateTranslation(
+                on: wv,
+                mode: config.effectiveTranslateDisplayMode,
+                config: config
+            ) { [weak self] _, _ in
+                self?.refreshAddressBarState()
+            }
+        }
+        JBToastBanner.show(
+            in: view,
+            message: enabled ? "已开启 \(host) 自动外文翻译" : "\(host) 已恢复手动触发翻译",
+            symbol: "globe",
+            tint: enabled ? .systemTeal : .systemBlue
+        )
     }
 
     private func setSiteUAMode(host: String, mode: UAMode) {
@@ -1966,7 +2674,13 @@ final class BrowserViewController: UIViewController,
             guard let self = self else { return }
             let barChanged = (self.config.addressBarPosition != updated.addressBarPosition)
             let lockdownPolicyChanged = (self.config.lockdownGlobalPolicy != updated.lockdownGlobalPolicy)
+            let transModeChanged = (self.config.effectiveTranslateDisplayMode != updated.effectiveTranslateDisplayMode)
+            let bgGuardDisabledNow = (self.config.jetsamBgGuardEnabled && !updated.jetsamBgGuardEnabled)
             self.config = updated
+            if bgGuardDisabledNow {
+                self.releaseJetsamFloorAsync()
+            }
+            JBLogger.shared.setLevel(updated.effectiveLogLevel)
             self.applyAppearanceStyle()
             self.syncGlobalLockdownPolicy()
             if !updated.isAutoHideBarEnabled || updated.addressBarPosition != .bottom {
@@ -1977,7 +2691,19 @@ final class BrowserViewController: UIViewController,
             }
             self.refreshRuleListsOnLiveWebViews()
             if lockdownPolicyChanged, let wv = self.currentWebView {
+                let locked = self.shouldEnforceLockdown(forURL: wv.url?.absoluteString ?? self.currentTab?.urlString)
+                JBBridgeApplyWebpageLockdownPreference(wv.configuration.defaultWebpagePreferences, locked)
                 wv.reload()
+            } else if transModeChanged,
+                      let wv = self.currentWebView,
+                      PageTranslationEngine.shared.isTranslated(webView: wv) {
+                PageTranslationEngine.shared.switchDisplayMode(
+                    on: wv,
+                    to: updated.effectiveTranslateDisplayMode,
+                    config: updated
+                ) { [weak self] _, _ in
+                    self?.refreshAddressBarState()
+                }
             }
             self.refreshAddressBarState()
         }
@@ -1985,14 +2711,20 @@ final class BrowserViewController: UIViewController,
             guard let self = self else { return }
             self.syncGlobalLockdownPolicy()
             if let wv = self.currentWebView {
+                let locked = self.shouldEnforceLockdown(forURL: wv.url?.absoluteString ?? self.currentTab?.urlString)
+                JBBridgeApplyWebpageLockdownPreference(wv.configuration.defaultWebpagePreferences, locked)
                 wv.reload()
             }
+            self.refreshAddressBarState()
         }
         model.onDefaultBrowserChanged = { [weak self] in
             self?.startPageView.refreshDefaultBrowserBanner()
         }
         model.onDehydrateAllBackground = { [weak self] in
             self?.dehydrateAllBackgroundTabs(includePinned: false) ?? 0
+        }
+        model.onDehydrateAllIncludingActive = { [weak self] in
+            self?.dehydrateAllTabsIncludingActive() ?? 0
         }
         model.onRunKernelMemoryTrim = { [weak self] done in
             guard let self = self else { return }
@@ -2153,6 +2885,38 @@ final class BrowserViewController: UIViewController,
             return
         }
 
+        if message.name == WebCompatEngine.diagnosticMessageHandlerName {
+            guard let dict = message.body as? [String: Any] else { return }
+            let host = JBURLHelper.hostKey(message.webView?.url?.absoluteString)
+            let kind = (dict["kind"] as? String) ?? "error"
+            let src = (dict["src"] as? String) ?? ""
+            let line = (dict["line"] as? NSNumber)?.intValue ?? 0
+            let col = (dict["col"] as? NSNumber)?.intValue ?? 0
+            let msg = (dict["msg"] as? String) ?? ""
+            JBLogVerbose("WEB-ERR", "host=\(host) kind=\(kind) src=\(src):\(line):\(col) msg=\(msg)")
+            return
+        }
+
+        if message.name == PageTranslationEngine.messageHandlerName {
+            PageTranslationEngine.shared.handleScriptMessage(
+                message,
+                config: config,
+                onStateChanged: { [weak self] in
+                    self?.refreshAddressBarState()
+                },
+                onErrorToast: { [weak self] errMsg in
+                    guard let self = self else { return }
+                    JBToastBanner.show(
+                        in: self.view,
+                        message: errMsg,
+                        symbol: "exclamationmark.triangle.fill",
+                        tint: .systemOrange
+                    )
+                }
+            )
+            return
+        }
+
         guard message.name == UserscriptManager.messageHandlerName else { return }
         UserscriptManager.shared.handleScriptMessage(message) { [weak self] url, inBackground in
             guard let self = self else { return }
@@ -2267,6 +3031,13 @@ final class BrowserViewController: UIViewController,
 
             let enforceLockdown = shouldEnforceLockdown(forURL: url.absoluteString)
             JBBridgeApplyWebpageLockdownPreference(preferences, enforceLockdown)
+
+            if (navigationAction.targetFrame?.isMainFrame ?? true) && (scheme == "http" || scheme == "https") {
+                JBLogVerbose(
+                    "NAV",
+                    "url=\(JBLogger.maskURL(url)) ua=\(uaMode.rawValue) lockdown=\(enforceLockdown) compat=\(config.webCompatEnabled) exp=\(config.unlockExperimentalWebKit)"
+                )
+            }
         }
 
         decisionHandler(.allow, preferences)
@@ -2346,6 +3117,7 @@ final class BrowserViewController: UIViewController,
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         UserscriptManager.shared.resetMenuCommands(for: webView)
+        PageTranslationEngine.shared.resetState(for: webView)
         if webView === currentWebView {
             errorOverlay.isHidden = true
             refreshAddressBarState()
@@ -2354,9 +3126,16 @@ final class BrowserViewController: UIViewController,
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         syncTabMetadata(from: webView)
+        let store = webView.configuration.websiteDataStore
+        let netPID = JBBridgeWebViewNetworkingPID(webView)
+        if store.isPersistent && netPID > 0 {
+            warmedStoreNetPIDs[ObjectIdentifier(store)] = netPID
+        }
+        var finishedTabKeepAliveLocked = false
         if let (tid, _) = webViews.first(where: { $0.value === webView }),
            let idx = config.tabs.firstIndex(where: { $0.id == tid }) {
             let tab = config.tabs[idx]
+            finishedTabKeepAliveLocked = tab.keepAliveLocked
             crashedReloadOnceSet.remove(tid)
             HistoryStore.shared.recordVisit(
                 title: tab.title,
@@ -2375,18 +3154,43 @@ setTimeout(function() {
 """
                 webView.evaluateJavaScript(js, in: nil, in: .page, completionHandler: nil)
             }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.captureSnapshotForTab(id: tid)
+            }
+        }
+        PageTranslationEngine.shared.probeAndAutoTranslateIfNeeded(on: webView, config: config) { [weak self] in
+            self?.refreshAddressBarState()
         }
         if webView === currentWebView {
+            lastDidFinishJetsamApplyAt = Date().timeIntervalSince1970
             applyForegroundJetsamProtectionSoon()
+        } else if finishedTabKeepAliveLocked || hasLiveBackgroundLockedTabs() {
+            let now = Date().timeIntervalSince1970
+            if (now - lastDidFinishJetsamApplyAt) >= 5.0 {
+                lastDidFinishJetsamApplyAt = now
+                applyForegroundJetsamProtectionSoon()
+            }
         }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
-        handleWebLoadError(webView: webView, error: error as NSError)
+        let nsErr = error as NSError
+        let isIgnoredNoise = (nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled)
+            || (nsErr.domain == "WebKitErrorDomain" && nsErr.code == 102)
+        if !isIgnoredNoise {
+            JBLogVerbose("NAV-FAIL", "stage=provisional url=\(JBLogger.maskURL(webView.url)) code=\(nsErr.code) domain=\(nsErr.domain) err=\(error.localizedDescription)")
+        }
+        handleWebLoadError(webView: webView, error: nsErr)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
-        handleWebLoadError(webView: webView, error: error as NSError)
+        let nsErr = error as NSError
+        let isIgnoredNoise = (nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled)
+            || (nsErr.domain == "WebKitErrorDomain" && nsErr.code == 102)
+        if !isIgnoredNoise {
+            JBLogVerbose("NAV-FAIL", "stage=commit url=\(JBLogger.maskURL(webView.url)) code=\(nsErr.code) domain=\(nsErr.domain) err=\(error.localizedDescription)")
+        }
+        handleWebLoadError(webView: webView, error: nsErr)
     }
 
     private func handleWebLoadError(webView: WKWebView, error: NSError) {

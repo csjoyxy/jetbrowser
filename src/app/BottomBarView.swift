@@ -6,10 +6,15 @@ final class BottomBarView: UIView {
     var onTapBack: (() -> Void)?
     var onTapForward: (() -> Void)?
     var onTapAddress: (() -> Void)?
+    var onTapTranslate: (() -> Void)?
+    var onSelectTranslateMode: ((TranslateDisplayMode) -> Void)?
+    var onRestoreOriginal: (() -> Void)?
+    var onToggleTranslateProvider: (() -> Void)?
     var onTapReloadOrStop: (() -> Void)?
     var onTapTabs: (() -> Void)?
     var onQuickNewTab: (() -> Void)?
     var onQuickNewIncognitoTab: (() -> Void)?
+    var onQuickDehydrateCurrentTab: (() -> Void)?
     var onQuickCloseCurrentTab: (() -> Void)?
     var onTapMore: (() -> Void)?
     var onRequestMinimize: (() -> Void)?
@@ -32,7 +37,9 @@ final class BottomBarView: UIView {
     private let addressCapsule = UIControl()
     private let securityIcon = UIImageView()
     private let domainLabel = UILabel()
+    private let translateButton = UIButton(type: .system)
     private let reloadStopButton = UIButton(type: .system)
+    private let capsuleTrailingStack = UIStackView()
     private let progressView = UIProgressView(progressViewStyle: .bar)
 
     private let toolsCapsule = UIView()
@@ -200,10 +207,22 @@ final class BottomBarView: UIView {
         domainLabel.isUserInteractionEnabled = false
         addressCapsule.addSubview(domainLabel)
 
+        translateButton.translatesAutoresizingMaskIntoConstraints = false
+        translateButton.tintColor = .secondaryLabel
+        translateButton.showsMenuAsPrimaryAction = false
+        translateButton.addTarget(self, action: #selector(translateTapped), for: .touchUpInside)
+
         reloadStopButton.translatesAutoresizingMaskIntoConstraints = false
         reloadStopButton.tintColor = .secondaryLabel
         reloadStopButton.addTarget(self, action: #selector(reloadStopTapped), for: .touchUpInside)
-        addressCapsule.addSubview(reloadStopButton)
+
+        capsuleTrailingStack.translatesAutoresizingMaskIntoConstraints = false
+        capsuleTrailingStack.axis = .horizontal
+        capsuleTrailingStack.alignment = .center
+        capsuleTrailingStack.spacing = 1
+        capsuleTrailingStack.addArrangedSubview(translateButton)
+        capsuleTrailingStack.addArrangedSubview(reloadStopButton)
+        addressCapsule.addSubview(capsuleTrailingStack)
 
         progressView.translatesAutoresizingMaskIntoConstraints = false
         progressView.trackTintColor = .clear
@@ -229,6 +248,9 @@ final class BottomBarView: UIView {
             },
             UIAction(title: "新建无痕标签", image: UIImage(systemName: "eye.slash")) { [weak self] _ in
                 self?.onQuickNewIncognitoTab?()
+            },
+            UIAction(title: "立即脱水当前页（释放内存）", image: UIImage(systemName: "moon.zzz.fill")) { [weak self] _ in
+                self?.onQuickDehydrateCurrentTab?()
             },
             UIAction(title: "关闭当前标签", image: UIImage(systemName: "xmark"), attributes: .destructive) { [weak self] _ in
                 self?.onQuickCloseCurrentTab?()
@@ -297,13 +319,15 @@ final class BottomBarView: UIView {
             securityIcon.heightAnchor.constraint(equalToConstant: 13),
 
             domainLabel.leadingAnchor.constraint(equalTo: securityIcon.trailingAnchor, constant: 5),
-            domainLabel.trailingAnchor.constraint(equalTo: reloadStopButton.leadingAnchor, constant: -4),
+            domainLabel.trailingAnchor.constraint(equalTo: capsuleTrailingStack.leadingAnchor, constant: -3),
             domainLabel.centerYAnchor.constraint(equalTo: addressCapsule.centerYAnchor),
 
-            reloadStopButton.trailingAnchor.constraint(equalTo: addressCapsule.trailingAnchor, constant: -6),
-            reloadStopButton.centerYAnchor.constraint(equalTo: addressCapsule.centerYAnchor),
-            reloadStopButton.widthAnchor.constraint(equalToConstant: 26),
-            reloadStopButton.heightAnchor.constraint(equalToConstant: 26),
+            capsuleTrailingStack.trailingAnchor.constraint(equalTo: addressCapsule.trailingAnchor, constant: -5),
+            capsuleTrailingStack.centerYAnchor.constraint(equalTo: addressCapsule.centerYAnchor),
+            translateButton.widthAnchor.constraint(equalToConstant: 25),
+            translateButton.heightAnchor.constraint(equalToConstant: 28),
+            reloadStopButton.widthAnchor.constraint(equalToConstant: 25),
+            reloadStopButton.heightAnchor.constraint(equalToConstant: 28),
 
             progressView.leadingAnchor.constraint(equalTo: addressCapsule.leadingAnchor),
             progressView.trailingAnchor.constraint(equalTo: addressCapsule.trailingAnchor),
@@ -312,6 +336,7 @@ final class BottomBarView: UIView {
         ])
 
         updateReloadIcon(loading: false)
+        updateTranslateAppearance(isTranslated: false, mode: .bilingual, provider: .freeAggregator)
     }
 
     override func safeAreaInsetsDidChange() {
@@ -416,6 +441,52 @@ final class BottomBarView: UIView {
         reloadStopButton.setImage(UIImage(systemName: sym, withConfiguration: cfg), for: .normal)
     }
 
+    private func updateTranslateAppearance(
+        isTranslated: Bool,
+        mode: TranslateDisplayMode,
+        provider: TranslateProvider
+    ) {
+        let sym = isTranslated ? "character.bubble.fill" : "character.bubble"
+        let cfg = UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        translateButton.setImage(UIImage(systemName: sym, withConfiguration: cfg), for: .normal)
+        translateButton.tintColor = isTranslated ? .systemBlue : .secondaryLabel
+
+        var actions: [UIMenuElement] = [
+            UIAction(
+                title: "双语对照翻译",
+                image: UIImage(systemName: "text.bubble"),
+                state: (isTranslated && mode == .bilingual) ? .on : .off
+            ) { [weak self] _ in
+                self?.onSelectTranslateMode?(.bilingual)
+            },
+            UIAction(
+                title: "仅显示译文",
+                image: UIImage(systemName: "doc.plaintext"),
+                state: (isTranslated && mode == .targetOnly) ? .on : .off
+            ) { [weak self] _ in
+                self?.onSelectTranslateMode?(.targetOnly)
+            },
+            UIAction(
+                title: "切换通道：当前为\(provider.shortTitle)",
+                image: UIImage(systemName: "bolt.horizontal.circle")
+            ) { [weak self] _ in
+                self?.onToggleTranslateProvider?()
+            }
+        ]
+        if isTranslated {
+            actions.append(
+                UIAction(
+                    title: "还原网页原文",
+                    image: UIImage(systemName: "arrow.uturn.backward"),
+                    attributes: .destructive
+                ) { [weak self] _ in
+                    self?.onRestoreOriginal?()
+                }
+            )
+        }
+        translateButton.menu = UIMenu(title: "网页翻译（点按快捷开关）", children: actions)
+    }
+
     func updateState(
         urlString: String,
         space: BrowserSpace,
@@ -423,15 +494,25 @@ final class BottomBarView: UIView {
         canGoForward: Bool,
         isLoading: Bool,
         progress: Double,
-        tabCount: Int
+        tabCount: Int,
+        isPageTranslated: Bool = false,
+        translateMode: TranslateDisplayMode = .bilingual,
+        translateProvider: TranslateProvider = .freeAggregator,
+        isLockdownActive: Bool = true
     ) {
         backButton.isEnabled = canGoBack
         backButton.alpha = canGoBack ? 1.0 : 0.34
         forwardButton.isEnabled = canGoForward
         forwardButton.alpha = canGoForward ? 1.0 : 0.34
         updateReloadIcon(loading: isLoading)
+        updateTranslateAppearance(
+            isTranslated: isPageTranslated,
+            mode: translateMode,
+            provider: translateProvider
+        )
 
         let isStart = urlString.isEmpty
+        translateButton.isHidden = isStart
         reloadStopButton.isHidden = isStart
         let domain = isStart ? "搜索或输入网址" : JBURLHelper.displayDomain(urlString)
         domainLabel.text = domain
@@ -451,10 +532,11 @@ final class BottomBarView: UIView {
             miniSecurityIcon.image = UIImage(systemName: "magnifyingglass", withConfiguration: miniIconCfg)
             miniSecurityIcon.tintColor = .secondaryLabel
         } else if urlString.lowercased().hasPrefix("https://") {
-            let fg = JBGlassPalette.foreground(for: .emerald)
-            securityIcon.image = UIImage(systemName: "lock.fill", withConfiguration: iconCfg)
+            let sym = isLockdownActive ? "lock.shield.fill" : "lock.fill"
+            let fg = JBGlassPalette.foreground(for: isLockdownActive ? .cobalt : .emerald)
+            securityIcon.image = UIImage(systemName: sym, withConfiguration: iconCfg)
             securityIcon.tintColor = fg
-            miniSecurityIcon.image = UIImage(systemName: "lock.fill", withConfiguration: miniIconCfg)
+            miniSecurityIcon.image = UIImage(systemName: sym, withConfiguration: miniIconCfg)
             miniSecurityIcon.tintColor = .secondaryLabel
         } else {
             securityIcon.image = UIImage(systemName: "exclamationmark.triangle.fill", withConfiguration: iconCfg)
@@ -519,6 +601,10 @@ final class BottomBarView: UIView {
     @objc private func backTapped() { onTapBack?() }
     @objc private func forwardTapped() { onTapForward?() }
     @objc private func addressTapped() { onTapAddress?() }
+    @objc private func translateTapped() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        onTapTranslate?()
+    }
     @objc private func reloadStopTapped() { onTapReloadOrStop?() }
     @objc private func tabsTapped() { onTapTabs?() }
     @objc private func moreTapped() { onTapMore?() }

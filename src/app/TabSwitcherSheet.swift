@@ -174,23 +174,41 @@ private final class TabDockActionPill: UIControl {
     }
 }
 
-// MARK: - Specular Glass Tab Card Cell
+// MARK: - Safari-Style Portrait Webpage Preview Tab Card Cell
 
 final class TabCardCell: UICollectionViewCell {
     static let reuseID = "TabCardCell"
 
     var onTapClose: (() -> Void)?
+    var onTapQuickDehydrate: (() -> Void)?
 
     private let shadowContainer = UIView()
     private let cardView = UIView()
-    private let avatar = JBSquircleAvatarView(frame: .zero)
+
+    // Top Safari Title Strip
+    private let topStrip = UIView()
+    private let miniAvatar = JBSquircleAvatarView(frame: .zero)
     private let titleLabel = UILabel()
-    private let domainLabel = UILabel()
-    private let pinBadge = UIView()
-    private let pinIcon = UIImageView()
-    private let statusPill = UIView()
-    private let statusLabel = UILabel()
+    private let lockBadge = UIImageView()
+    private let pinBadge = UIImageView()
     private let closeButton = UIButton(type: .system)
+    private var titleTrailingToRightAction: NSLayoutConstraint!
+    private var titleTrailingToLockBadge: NSLayoutConstraint!
+
+    // Webpage Preview Viewport (Top-Aligned Retina Thumbnail or Clean Fallback Poster)
+    let previewViewport = UIView()
+    private let previewImageView = UIImageView()
+    private var previewHeightConstraint: NSLayoutConstraint?
+
+    private let placeholderStack = UIStackView()
+    private let placeholderAvatar = JBSquircleAvatarView(frame: .zero)
+    private let placeholderDomainLabel = UILabel()
+
+    // Floating Frosted Memory Status Badge + 1-Tap Quick Dehydrate Button
+    private let statusBlur = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
+    private let statusDot = UIView()
+    private let statusLabel = UILabel()
+    private let quickDehydrateButton = UIButton(type: .system)
 
     private var lastIsSelected = false
     private var lastIsIncognito = false
@@ -208,72 +226,141 @@ final class TabCardCell: UICollectionViewCell {
         shadowContainer.translatesAutoresizingMaskIntoConstraints = false
         shadowContainer.backgroundColor = .clear
         shadowContainer.layer.shadowColor = UIColor.black.cgColor
-        shadowContainer.layer.shadowRadius = 10
+        shadowContainer.layer.shadowRadius = 11
         shadowContainer.layer.shadowOffset = CGSize(width: 0, height: 4)
         contentView.addSubview(shadowContainer)
 
         cardView.translatesAutoresizingMaskIntoConstraints = false
         cardView.backgroundColor = UIColor { tc in
             tc.userInterfaceStyle == .dark
-                ? UIColor(red: 0.10, green: 0.12, blue: 0.17, alpha: 0.94)
-                : UIColor(white: 1.0, alpha: 0.96)
+                ? UIColor(red: 0.11, green: 0.13, blue: 0.18, alpha: 0.96)
+                : UIColor(white: 1.0, alpha: 0.98)
         }
-        cardView.layer.cornerRadius = 20
+        cardView.layer.cornerRadius = 18
         cardView.layer.cornerCurve = .continuous
         cardView.clipsToBounds = true
         shadowContainer.addSubview(cardView)
 
-        cardView.addSubview(avatar)
+        topStrip.translatesAutoresizingMaskIntoConstraints = false
+        topStrip.backgroundColor = UIColor { tc in
+            tc.userInterfaceStyle == .dark
+                ? UIColor(red: 0.13, green: 0.15, blue: 0.21, alpha: 1.0)
+                : UIColor(red: 0.965, green: 0.972, blue: 0.988, alpha: 1.0)
+        }
+        cardView.addSubview(topStrip)
+
+        topStrip.addSubview(miniAvatar)
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        titleLabel.textColor = .label
+        titleLabel.lineBreakMode = .byTruncatingTail
+        topStrip.addSubview(titleLabel)
+
+        lockBadge.translatesAutoresizingMaskIntoConstraints = false
+        lockBadge.image = UIImage(
+            systemName: "lock.fill",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .bold)
+        )
+        lockBadge.tintColor = .systemTeal
+        lockBadge.contentMode = .scaleAspectFit
+        lockBadge.isHidden = true
+        topStrip.addSubview(lockBadge)
 
         pinBadge.translatesAutoresizingMaskIntoConstraints = false
-        pinBadge.backgroundColor = JBGlassPalette.pillBackground(for: .amber)
-        pinBadge.layer.cornerRadius = 12
-        pinBadge.layer.cornerCurve = .continuous
-        pinBadge.layer.borderWidth = 1.0 / UIScreen.main.scale
-        pinBadge.layer.borderColor = JBGlassPalette.chipBorder(for: .amber).cgColor
-        pinBadge.isHidden = true
-        cardView.addSubview(pinBadge)
-
-        pinIcon.translatesAutoresizingMaskIntoConstraints = false
-        pinIcon.image = UIImage(
+        pinBadge.image = UIImage(
             systemName: "pin.fill",
             withConfiguration: UIImage.SymbolConfiguration(pointSize: 10.5, weight: .bold)
         )
-        pinIcon.tintColor = JBGlassPalette.foreground(for: .amber)
-        pinBadge.addSubview(pinIcon)
+        pinBadge.tintColor = .systemOrange
+        pinBadge.contentMode = .scaleAspectFit
+        pinBadge.isHidden = true
+        topStrip.addSubview(pinBadge)
 
         closeButton.translatesAutoresizingMaskIntoConstraints = false
-        closeButton.backgroundColor = UIColor.tertiarySystemFill.withAlphaComponent(0.85)
-        closeButton.layer.cornerRadius = 12
+        closeButton.backgroundColor = UIColor.tertiarySystemFill.withAlphaComponent(0.9)
+        closeButton.layer.cornerRadius = 10.5
         closeButton.setImage(
-            UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .bold)),
+            UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 9.5, weight: .bold)),
             for: .normal
         )
         closeButton.tintColor = .secondaryLabel
         closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
-        cardView.addSubview(closeButton)
+        topStrip.addSubview(closeButton)
 
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.font = .systemFont(ofSize: 14, weight: .bold)
-        titleLabel.textColor = .label
-        titleLabel.numberOfLines = 2
-        cardView.addSubview(titleLabel)
+        previewViewport.translatesAutoresizingMaskIntoConstraints = false
+        previewViewport.clipsToBounds = true
+        previewViewport.backgroundColor = UIColor { tc in
+            tc.userInterfaceStyle == .dark
+                ? UIColor(red: 0.08, green: 0.095, blue: 0.135, alpha: 1.0)
+                : UIColor(red: 0.935, green: 0.948, blue: 0.975, alpha: 1.0)
+        }
+        cardView.addSubview(previewViewport)
 
-        domainLabel.translatesAutoresizingMaskIntoConstraints = false
-        domainLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
-        domainLabel.textColor = .secondaryLabel
-        domainLabel.lineBreakMode = .byTruncatingTail
-        cardView.addSubview(domainLabel)
+        previewImageView.translatesAutoresizingMaskIntoConstraints = false
+        previewImageView.contentMode = .scaleAspectFill
+        previewImageView.clipsToBounds = true
+        previewViewport.addSubview(previewImageView)
 
-        statusPill.translatesAutoresizingMaskIntoConstraints = false
-        statusPill.layer.cornerRadius = 7.5
-        statusPill.layer.cornerCurve = .continuous
-        statusPill.layer.borderWidth = 1.0 / UIScreen.main.scale
-        cardView.addSubview(statusPill)
+        placeholderAvatar.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            placeholderAvatar.widthAnchor.constraint(equalToConstant: 42),
+            placeholderAvatar.heightAnchor.constraint(equalToConstant: 42)
+        ])
+
+        placeholderDomainLabel.translatesAutoresizingMaskIntoConstraints = false
+        placeholderDomainLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        placeholderDomainLabel.textColor = .secondaryLabel
+        placeholderDomainLabel.textAlignment = .center
+        placeholderDomainLabel.numberOfLines = 2
+
+        placeholderStack.translatesAutoresizingMaskIntoConstraints = false
+        placeholderStack.axis = .vertical
+        placeholderStack.alignment = .center
+        placeholderStack.spacing = 8
+        placeholderStack.isUserInteractionEnabled = false
+        placeholderStack.addArrangedSubview(placeholderAvatar)
+        placeholderStack.addArrangedSubview(placeholderDomainLabel)
+        previewViewport.addSubview(placeholderStack)
+
+        statusBlur.translatesAutoresizingMaskIntoConstraints = false
+        statusBlur.layer.cornerRadius = 9
+        statusBlur.layer.cornerCurve = .continuous
+        statusBlur.clipsToBounds = true
+        statusBlur.isUserInteractionEnabled = false
+        previewViewport.addSubview(statusBlur)
+
+        statusDot.translatesAutoresizingMaskIntoConstraints = false
+        statusDot.layer.cornerRadius = 3
+        statusBlur.contentView.addSubview(statusDot)
 
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
-        statusLabel.font = .systemFont(ofSize: 10.5, weight: .semibold)
-        statusPill.addSubview(statusLabel)
+        statusLabel.font = .systemFont(ofSize: 10, weight: .semibold)
+        statusLabel.textColor = .label
+        statusBlur.contentView.addSubview(statusLabel)
+
+        quickDehydrateButton.translatesAutoresizingMaskIntoConstraints = false
+        quickDehydrateButton.backgroundColor = UIColor.systemIndigo.withAlphaComponent(0.86)
+        quickDehydrateButton.layer.cornerRadius = 11
+        quickDehydrateButton.layer.cornerCurve = .continuous
+        quickDehydrateButton.setImage(
+            UIImage(systemName: "moon.zzz.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .bold)),
+            for: .normal
+        )
+        quickDehydrateButton.tintColor = .white
+        quickDehydrateButton.addTarget(self, action: #selector(quickDehydrateTapped), for: .touchUpInside)
+        previewViewport.addSubview(quickDehydrateButton)
+
+        let sep = UIView()
+        sep.translatesAutoresizingMaskIntoConstraints = false
+        sep.backgroundColor = UIColor.separator.withAlphaComponent(0.28)
+        cardView.addSubview(sep)
+        let hairline = 1.0 / UIScreen.main.scale
+
+        let initialImgH = previewImageView.heightAnchor.constraint(equalTo: previewViewport.heightAnchor)
+        previewHeightConstraint = initialImgH
+        titleTrailingToRightAction = titleLabel.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -4)
+        titleTrailingToLockBadge = titleLabel.trailingAnchor.constraint(equalTo: lockBadge.leadingAnchor, constant: -4)
 
         NSLayoutConstraint.activate([
             shadowContainer.topAnchor.constraint(equalTo: contentView.topAnchor),
@@ -286,39 +373,72 @@ final class TabCardCell: UICollectionViewCell {
             cardView.trailingAnchor.constraint(equalTo: shadowContainer.trailingAnchor),
             cardView.bottomAnchor.constraint(equalTo: shadowContainer.bottomAnchor),
 
-            avatar.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 12),
-            avatar.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 12),
-            avatar.widthAnchor.constraint(equalToConstant: 34),
-            avatar.heightAnchor.constraint(equalToConstant: 34),
+            topStrip.topAnchor.constraint(equalTo: cardView.topAnchor),
+            topStrip.leadingAnchor.constraint(equalTo: cardView.leadingAnchor),
+            topStrip.trailingAnchor.constraint(equalTo: cardView.trailingAnchor),
+            topStrip.heightAnchor.constraint(equalToConstant: 31),
 
-            closeButton.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 11),
-            closeButton.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -11),
-            closeButton.widthAnchor.constraint(equalToConstant: 24),
-            closeButton.heightAnchor.constraint(equalToConstant: 24),
+            miniAvatar.leadingAnchor.constraint(equalTo: topStrip.leadingAnchor, constant: 8),
+            miniAvatar.centerYAnchor.constraint(equalTo: topStrip.centerYAnchor),
+            miniAvatar.widthAnchor.constraint(equalToConstant: 18),
+            miniAvatar.heightAnchor.constraint(equalToConstant: 18),
 
-            pinBadge.centerYAnchor.constraint(equalTo: closeButton.centerYAnchor),
-            pinBadge.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -11),
-            pinBadge.widthAnchor.constraint(equalToConstant: 24),
-            pinBadge.heightAnchor.constraint(equalToConstant: 24),
+            closeButton.trailingAnchor.constraint(equalTo: topStrip.trailingAnchor, constant: -6),
+            closeButton.centerYAnchor.constraint(equalTo: topStrip.centerYAnchor),
+            closeButton.widthAnchor.constraint(equalToConstant: 21),
+            closeButton.heightAnchor.constraint(equalToConstant: 21),
 
-            pinIcon.centerXAnchor.constraint(equalTo: pinBadge.centerXAnchor),
-            pinIcon.centerYAnchor.constraint(equalTo: pinBadge.centerYAnchor),
+            pinBadge.trailingAnchor.constraint(equalTo: topStrip.trailingAnchor, constant: -8),
+            pinBadge.centerYAnchor.constraint(equalTo: topStrip.centerYAnchor),
+            pinBadge.widthAnchor.constraint(equalToConstant: 15),
+            pinBadge.heightAnchor.constraint(equalToConstant: 15),
 
-            titleLabel.topAnchor.constraint(equalTo: avatar.bottomAnchor, constant: 10),
-            titleLabel.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 12),
-            titleLabel.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -12),
+            lockBadge.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -4),
+            lockBadge.centerYAnchor.constraint(equalTo: topStrip.centerYAnchor),
+            lockBadge.widthAnchor.constraint(equalToConstant: 14),
+            lockBadge.heightAnchor.constraint(equalToConstant: 14),
 
-            domainLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 3.5),
-            domainLabel.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 12),
-            domainLabel.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -12),
+            titleLabel.leadingAnchor.constraint(equalTo: miniAvatar.trailingAnchor, constant: 5.5),
+            titleTrailingToRightAction,
+            titleLabel.centerYAnchor.constraint(equalTo: topStrip.centerYAnchor),
 
-            statusPill.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 12),
-            statusPill.bottomAnchor.constraint(equalTo: cardView.bottomAnchor, constant: -11),
+            sep.topAnchor.constraint(equalTo: topStrip.bottomAnchor),
+            sep.leadingAnchor.constraint(equalTo: cardView.leadingAnchor),
+            sep.trailingAnchor.constraint(equalTo: cardView.trailingAnchor),
+            sep.heightAnchor.constraint(equalToConstant: hairline),
 
-            statusLabel.topAnchor.constraint(equalTo: statusPill.topAnchor, constant: 3),
-            statusLabel.bottomAnchor.constraint(equalTo: statusPill.bottomAnchor, constant: -3),
-            statusLabel.leadingAnchor.constraint(equalTo: statusPill.leadingAnchor, constant: 7.5),
-            statusLabel.trailingAnchor.constraint(equalTo: statusPill.trailingAnchor, constant: -7.5)
+            previewViewport.topAnchor.constraint(equalTo: sep.bottomAnchor),
+            previewViewport.leadingAnchor.constraint(equalTo: cardView.leadingAnchor),
+            previewViewport.trailingAnchor.constraint(equalTo: cardView.trailingAnchor),
+            previewViewport.bottomAnchor.constraint(equalTo: cardView.bottomAnchor),
+
+            previewImageView.topAnchor.constraint(equalTo: previewViewport.topAnchor),
+            previewImageView.leadingAnchor.constraint(equalTo: previewViewport.leadingAnchor),
+            previewImageView.trailingAnchor.constraint(equalTo: previewViewport.trailingAnchor),
+            initialImgH,
+
+            placeholderStack.centerXAnchor.constraint(equalTo: previewViewport.centerXAnchor),
+            placeholderStack.centerYAnchor.constraint(equalTo: previewViewport.centerYAnchor, constant: -6),
+            placeholderStack.leadingAnchor.constraint(greaterThanOrEqualTo: previewViewport.leadingAnchor, constant: 10),
+            placeholderStack.trailingAnchor.constraint(lessThanOrEqualTo: previewViewport.trailingAnchor, constant: -10),
+
+            statusBlur.leadingAnchor.constraint(equalTo: previewViewport.leadingAnchor, constant: 7),
+            statusBlur.bottomAnchor.constraint(equalTo: previewViewport.bottomAnchor, constant: -7),
+            statusBlur.heightAnchor.constraint(equalToConstant: 20),
+
+            statusDot.leadingAnchor.constraint(equalTo: statusBlur.contentView.leadingAnchor, constant: 6.5),
+            statusDot.centerYAnchor.constraint(equalTo: statusBlur.contentView.centerYAnchor),
+            statusDot.widthAnchor.constraint(equalToConstant: 6),
+            statusDot.heightAnchor.constraint(equalToConstant: 6),
+
+            statusLabel.leadingAnchor.constraint(equalTo: statusDot.trailingAnchor, constant: 4.5),
+            statusLabel.trailingAnchor.constraint(equalTo: statusBlur.contentView.trailingAnchor, constant: -7),
+            statusLabel.centerYAnchor.constraint(equalTo: statusBlur.contentView.centerYAnchor),
+
+            quickDehydrateButton.trailingAnchor.constraint(equalTo: previewViewport.trailingAnchor, constant: -7),
+            quickDehydrateButton.bottomAnchor.constraint(equalTo: previewViewport.bottomAnchor, constant: -6.5),
+            quickDehydrateButton.widthAnchor.constraint(equalToConstant: 26),
+            quickDehydrateButton.heightAnchor.constraint(equalToConstant: 22)
         ])
     }
 
@@ -327,45 +447,75 @@ final class TabCardCell: UICollectionViewCell {
         if shadowContainer.bounds.width > 0 {
             shadowContainer.layer.shadowPath = UIBezierPath(
                 roundedRect: shadowContainer.bounds,
-                cornerRadius: 20
+                cornerRadius: 18
             ).cgPath
         }
     }
 
-    func configure(tab: TabItem, isSelected: Bool, isLiveLoaded: Bool) {
+    func configure(tab: TabItem, isSelected: Bool, isLiveLoaded: Bool, snapshot: UIImage?) {
         self.lastIsSelected = isSelected
         self.lastIsIncognito = tab.space.isIncognito
 
-        let domain = tab.isStartPage ? "原生起始页" : JBURLHelper.displayDomain(tab.urlString)
-        titleLabel.text = tab.title.isEmpty ? domain : tab.title
-        domainLabel.text = domain
+        let domain = tab.isStartPage ? "起始页" : JBURLHelper.displayDomain(tab.urlString)
+        let displayTitle = tab.title.isEmpty ? domain : tab.title
+        titleLabel.text = displayTitle
+        let showLock = !tab.isStartPage && tab.keepAliveLocked
+        lockBadge.isHidden = !showLock
+        titleTrailingToRightAction.isActive = !showLock
+        titleTrailingToLockBadge.isActive = showLock
         pinBadge.isHidden = !tab.isPinned
         closeButton.isHidden = tab.isPinned
 
-        let statusRole: JBGlassPalette.SemanticRole
         if tab.isStartPage {
-            avatar.configureWithSymbol(
+            miniAvatar.configureWithSymbol(
                 "sparkles",
                 topColor: UIColor(red: 0.14, green: 0.52, blue: 0.96, alpha: 1.0),
                 bottomColor: UIColor(red: 0.10, green: 0.72, blue: 0.90, alpha: 1.0),
-                pointSize: 15
+                pointSize: 10
             )
-            statusRole = .emerald
-            statusLabel.text = "0 MB 原生页"
+            placeholderAvatar.configureWithSymbol(
+                "sparkles",
+                topColor: UIColor(red: 0.14, green: 0.52, blue: 0.96, alpha: 1.0),
+                bottomColor: UIColor(red: 0.10, green: 0.72, blue: 0.90, alpha: 1.0),
+                pointSize: 18
+            )
+            placeholderDomainLabel.text = "0 MB 原生起始页"
+            statusDot.backgroundColor = .systemGreen
+            statusLabel.text = "0 MB 原生"
+            quickDehydrateButton.isHidden = true
         } else {
-            avatar.configureWithTitle(titleLabel.text ?? "W", seedKey: domain, fontSize: 15)
+            miniAvatar.configureWithTitle(displayTitle, seedKey: domain, fontSize: 10)
+            placeholderAvatar.configureWithTitle(displayTitle, seedKey: domain, fontSize: 18)
+            placeholderDomainLabel.text = domain
             if tab.isHibernated || !isLiveLoaded {
-                statusRole = .amber
+                statusDot.backgroundColor = .systemOrange
                 statusLabel.text = "已脱水 · 0 MB"
+                quickDehydrateButton.isHidden = true
             } else {
-                statusRole = tab.space.isIncognito ? .purple : .cobalt
-                statusLabel.text = "活跃驻留"
+                statusDot.backgroundColor = tab.space.isIncognito ? .systemPurple : .systemBlue
+                statusLabel.text = "活跃"
+                quickDehydrateButton.isHidden = false
             }
         }
 
-        statusPill.backgroundColor = JBGlassPalette.pillBackground(for: statusRole)
-        statusLabel.textColor = JBGlassPalette.foreground(for: statusRole)
-        statusPill.layer.borderColor = JBGlassPalette.chipBorder(for: statusRole).cgColor
+        if let snap = snapshot, !tab.isStartPage, snap.size.width > 1 {
+            previewImageView.image = snap
+            previewImageView.isHidden = false
+            placeholderStack.isHidden = true
+            previewImageView.alpha = (tab.isHibernated || !isLiveLoaded) ? 0.86 : 1.0
+
+            let ratio = max(1.0, min(2.4, snap.size.height / snap.size.width))
+            if let old = previewHeightConstraint {
+                old.isActive = false
+            }
+            let hc = previewImageView.heightAnchor.constraint(equalTo: previewViewport.widthAnchor, multiplier: ratio)
+            hc.isActive = true
+            previewHeightConstraint = hc
+        } else {
+            previewImageView.image = nil
+            previewImageView.isHidden = true
+            placeholderStack.isHidden = false
+        }
 
         updateCardBorderAndShadow()
     }
@@ -379,17 +529,17 @@ final class TabCardCell: UICollectionViewCell {
         let isDark = (traitCollection.userInterfaceStyle == .dark)
         let accent: UIColor = lastIsIncognito ? .systemPurple : .systemBlue
         if lastIsSelected {
-            cardView.layer.borderWidth = 2.0
+            cardView.layer.borderWidth = 2.4
             cardView.layer.borderColor = accent.cgColor
             shadowContainer.layer.shadowColor = accent.cgColor
-            shadowContainer.layer.shadowOpacity = isDark ? 0.28 : 0.16
+            shadowContainer.layer.shadowOpacity = isDark ? 0.34 : 0.20
         } else {
             cardView.layer.borderWidth = 1.0 / UIScreen.main.scale
             cardView.layer.borderColor = isDark
-                ? UIColor.white.withAlphaComponent(0.11).cgColor
-                : UIColor.black.withAlphaComponent(0.07).cgColor
+                ? UIColor.white.withAlphaComponent(0.12).cgColor
+                : UIColor.black.withAlphaComponent(0.08).cgColor
             shadowContainer.layer.shadowColor = UIColor.black.cgColor
-            shadowContainer.layer.shadowOpacity = isDark ? 0.24 : 0.05
+            shadowContainer.layer.shadowOpacity = isDark ? 0.26 : 0.07
         }
     }
 
@@ -397,21 +547,182 @@ final class TabCardCell: UICollectionViewCell {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         onTapClose?()
     }
+
+    @objc private func quickDehydrateTapped() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        onTapQuickDehydrate?()
+    }
 }
 
-// MARK: - Multi-Space & Incognito Two-Column Tab Switcher Sheet (JetWeb Specular Glass Edition)
+// MARK: - Safari-Style Hero Zoom-Out / Zoom-In Transition Animator
 
-final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
+private final class SafariTabZoomAnimator: NSObject, UIViewControllerAnimatedTransitioning {
+    let isPresenting: Bool
+
+    init(isPresenting: Bool) {
+        self.isPresenting = isPresenting
+        super.init()
+    }
+
+    func transitionDuration(using transitionContext: UIViewControllerContextTransitioning?) -> TimeInterval {
+        isPresenting ? 0.34 : 0.30
+    }
+
+    func animateTransition(using transitionContext: UIViewControllerContextTransitioning) {
+        let container = transitionContext.containerView
+
+        if isPresenting {
+            guard let switcher = transitionContext.viewController(forKey: .to) as? TabSwitcherSheet else {
+                transitionContext.completeTransition(false)
+                return
+            }
+            switcher.view.frame = container.bounds
+            container.addSubview(switcher.view)
+            switcher.prepareForZoomPresentation()
+
+            let targetTabId = switcher.zoomTargetTabId
+            let sourceInfo = switcher.sourceViewportProvider?()
+            let cardRect = targetTabId.flatMap { switcher.cardPreviewRectInWindow(forTabId: $0) }
+
+            guard let src = sourceInfo,
+                  let snapView = src.snapshotView,
+                  let destRect = cardRect,
+                  src.frameInWindow.width > 20,
+                  destRect.width > 20 else {
+                switcher.view.alpha = 0
+                switcher.view.transform = CGAffineTransform(scaleX: 0.96, y: 0.96)
+                UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut]) {
+                    switcher.view.alpha = 1
+                    switcher.view.transform = .identity
+                } completion: { _ in
+                    transitionContext.completeTransition(true)
+                }
+                return
+            }
+
+            if let tid = targetTabId {
+                switcher.setCellHidden(true, forTabId: tid)
+            }
+
+            let startRect = container.convert(src.frameInWindow, from: nil)
+            let endRect = container.convert(destRect, from: nil)
+
+            let heroWrap = UIView(frame: startRect)
+            heroWrap.clipsToBounds = true
+            heroWrap.layer.cornerRadius = 0
+            heroWrap.layer.cornerCurve = .continuous
+            heroWrap.layer.shadowColor = UIColor.black.cgColor
+            heroWrap.layer.shadowOpacity = 0.22
+            heroWrap.layer.shadowRadius = 16
+
+            snapView.frame = heroWrap.bounds
+            snapView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            heroWrap.addSubview(snapView)
+            container.addSubview(heroWrap)
+
+            switcher.view.alpha = 0
+
+            UIView.animate(
+                withDuration: transitionDuration(using: transitionContext),
+                delay: 0,
+                usingSpringWithDamping: 0.86,
+                initialSpringVelocity: 0.4,
+                options: [.curveEaseInOut, .allowUserInteraction]
+            ) {
+                switcher.view.alpha = 1
+                heroWrap.frame = endRect
+                heroWrap.layer.cornerRadius = 15
+            } completion: { _ in
+                if let tid = targetTabId {
+                    switcher.setCellHidden(false, forTabId: tid)
+                }
+                heroWrap.removeFromSuperview()
+                transitionContext.completeTransition(true)
+            }
+        } else {
+            guard let switcher = transitionContext.viewController(forKey: .from) as? TabSwitcherSheet else {
+                transitionContext.completeTransition(false)
+                return
+            }
+
+            let targetTabId = switcher.zoomTargetTabId
+            let cardRect = targetTabId.flatMap { switcher.cardPreviewRectInWindow(forTabId: $0) }
+            let destInfo = switcher.sourceViewportProvider?()
+
+            guard let srcCardRect = cardRect,
+                  let dest = destInfo,
+                  let snapView = dest.snapshotView,
+                  srcCardRect.width > 20,
+                  dest.frameInWindow.width > 20 else {
+                UIView.animate(withDuration: 0.20, delay: 0, options: [.curveEaseIn]) {
+                    switcher.view.alpha = 0
+                    switcher.view.transform = CGAffineTransform(scaleX: 0.96, y: 0.96)
+                } completion: { _ in
+                    switcher.view.removeFromSuperview()
+                    transitionContext.completeTransition(true)
+                }
+                return
+            }
+
+            if let tid = targetTabId {
+                switcher.setCellHidden(true, forTabId: tid)
+            }
+
+            let startRect = container.convert(srcCardRect, from: nil)
+            let endRect = container.convert(dest.frameInWindow, from: nil)
+
+            let heroWrap = UIView(frame: startRect)
+            heroWrap.clipsToBounds = true
+            heroWrap.layer.cornerRadius = 15
+            heroWrap.layer.cornerCurve = .continuous
+            heroWrap.layer.shadowColor = UIColor.black.cgColor
+            heroWrap.layer.shadowOpacity = 0.20
+            heroWrap.layer.shadowRadius = 14
+
+            snapView.frame = heroWrap.bounds
+            snapView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            heroWrap.addSubview(snapView)
+            container.addSubview(heroWrap)
+
+            UIView.animate(
+                withDuration: transitionDuration(using: transitionContext),
+                delay: 0,
+                usingSpringWithDamping: 0.88,
+                initialSpringVelocity: 0.45,
+                options: [.curveEaseInOut, .allowUserInteraction]
+            ) {
+                switcher.view.alpha = 0
+                heroWrap.frame = endRect
+                heroWrap.layer.cornerRadius = 0
+            } completion: { _ in
+                heroWrap.removeFromSuperview()
+                switcher.view.removeFromSuperview()
+                transitionContext.completeTransition(true)
+            }
+        }
+    }
+}
+
+// MARK: - Multi-Space & Incognito Safari-Style Preview Tab Switcher
+
+final class TabSwitcherSheet: UIViewController,
+    UICollectionViewDataSource,
+    UICollectionViewDelegateFlowLayout,
+    UIViewControllerTransitioningDelegate
+{
     var tabsProvider: ((BrowserSpace) -> [TabItem])?
     var selectedTabIdProvider: ((BrowserSpace) -> String?)?
     var isTabLiveProvider: ((String) -> Bool)?
+    var snapshotProvider: ((TabItem) -> UIImage?)?
+    var sourceViewportProvider: (() -> (frameInWindow: CGRect, snapshotView: UIView?))?
 
     var onSwitchSpace: ((BrowserSpace) -> Void)?
     var onSelectTab: ((TabItem) -> Void)?
     var onCloseTab: ((String) -> Void)?
     var onTogglePinTab: ((String) -> Void)?
+    var onToggleBackgroundLockTab: ((String) -> Void)?
     var onDehydrateTab: ((String) -> Void)?
-    var onDehydrateAllBackground: (() -> Void)?
+    var onDehydrateAllTabs: (() -> Void)?
     var onCloseAllUnpinnedInSpace: ((BrowserSpace) -> Void)?
     var onWipeIncognitoSpace: (() -> Void)?
     var onCreateNewTabInSpace: ((BrowserSpace) -> Void)?
@@ -419,7 +730,9 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
 
     private var activeSpace: BrowserSpace
     private var spaceItems: [TabItem] = []
+    private(set) var zoomTargetTabId: String?
 
+    private let backdropBlur = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
     private let ambientGlowLayer = CAGradientLayer()
     private let spaceAvatar = JBSquircleAvatarView(frame: .zero)
     private let countBadgeView = UIView()
@@ -438,6 +751,8 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
     init(initialSpace: BrowserSpace) {
         self.activeSpace = initialSpace
         super.init(nibName: nil, bundle: nil)
+        modalPresentationStyle = .overFullScreen
+        transitioningDelegate = self
     }
 
     required init?(coder: NSCoder) {
@@ -446,19 +761,21 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = UIColor { tc in
-            tc.userInterfaceStyle == .dark
-                ? UIColor(red: 0.055, green: 0.067, blue: 0.098, alpha: 1.0)
-                : UIColor(red: 0.949, green: 0.961, blue: 0.984, alpha: 1.0)
-        }
+        view.backgroundColor = .clear
+
+        backdropBlur.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(backdropBlur)
+        NSLayoutConstraint.activate([
+            backdropBlur.topAnchor.constraint(equalTo: view.topAnchor),
+            backdropBlur.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            backdropBlur.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            backdropBlur.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
+
         setupAmbientGlow()
         buildLayout()
         reloadSpaceTabs()
-    }
-
-    override func viewWillAppear(_ animated: Bool) {
-        super.viewWillAppear(animated)
-        sheetPresentationController?.preferredCornerRadius = 28
+        zoomTargetTabId = selectedTabIdProvider?(activeSpace)
     }
 
     override func viewDidLayoutSubviews() {
@@ -482,28 +799,77 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
         updateSpaceThemeChrome()
     }
 
+    // MARK: - Safari Zoom Helpers
+
+    func animationController(
+        forPresented presented: UIViewController,
+        presenting: UIViewController,
+        source: UIViewController
+    ) -> UIViewControllerAnimatedTransitioning? {
+        SafariTabZoomAnimator(isPresenting: true)
+    }
+
+    func animationController(forDismissed dismissed: UIViewController) -> UIViewControllerAnimatedTransitioning? {
+        SafariTabZoomAnimator(isPresenting: false)
+    }
+
+    func prepareForZoomPresentation() {
+        view.layoutIfNeeded()
+        collectionView.layoutIfNeeded()
+        if let selId = selectedTabIdProvider?(activeSpace),
+           let idx = spaceItems.firstIndex(where: { $0.id == selId }) {
+            zoomTargetTabId = selId
+            let ip = IndexPath(item: idx, section: 0)
+            if !collectionView.indexPathsForVisibleItems.contains(ip) {
+                collectionView.scrollToItem(at: ip, at: .centeredVertically, animated: false)
+                collectionView.layoutIfNeeded()
+            }
+        }
+    }
+
+    func cardPreviewRectInWindow(forTabId id: String) -> CGRect? {
+        guard let idx = spaceItems.firstIndex(where: { $0.id == id }) else { return nil }
+        let ip = IndexPath(item: idx, section: 0)
+        if let cell = collectionView.cellForItem(at: ip) as? TabCardCell {
+            return cell.previewViewport.convert(cell.previewViewport.bounds, to: nil)
+        }
+        guard let attrs = collectionView.layoutAttributesForItem(at: ip) else { return nil }
+        var cardFrame = attrs.frame
+        cardFrame.origin.y += 31
+        cardFrame.size.height = max(40, cardFrame.size.height - 31)
+        return collectionView.convert(cardFrame, to: nil)
+    }
+
+    func setCellHidden(_ hidden: Bool, forTabId id: String) {
+        guard let idx = spaceItems.firstIndex(where: { $0.id == id }),
+              let cell = collectionView.cellForItem(at: IndexPath(item: idx, section: 0)) else {
+            return
+        }
+        cell.alpha = hidden ? 0.0 : 1.0
+    }
+
     private func setupAmbientGlow() {
         ambientGlowLayer.startPoint = CGPoint(x: 0.5, y: 0.0)
         ambientGlowLayer.endPoint = CGPoint(x: 0.5, y: 1.0)
-        view.layer.insertSublayer(ambientGlowLayer, at: 0)
+        backdropBlur.contentView.layer.insertSublayer(ambientGlowLayer, at: 0)
     }
 
     private func buildLayout() {
         let headerStack = UIStackView()
         headerStack.translatesAutoresizingMaskIntoConstraints = false
         headerStack.axis = .vertical
-        headerStack.spacing = 10
+        headerStack.spacing = 9
         view.addSubview(headerStack)
 
-        // 1. Top Header Bar (Avatar + Title + Count Pill + Wipe Incognito + Circular Close)
+        // 1. Top Header Bar
         let topBar = UIView()
         topBar.translatesAutoresizingMaskIntoConstraints = false
         topBar.addSubview(spaceAvatar)
 
         let titleLabel = UILabel()
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.text = "多空间标签管理"
-        titleLabel.font = .systemFont(ofSize: 17.5, weight: .bold)
+        titleLabel.text = "标签页总览（最新置顶）"
+        titleLabel.font = .systemFont(ofSize: 17, weight: .bold)
         titleLabel.textColor = .label
         topBar.addSubview(titleLabel)
 
@@ -529,13 +895,11 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
 
         let closeBtn = UIButton(type: .system)
         closeBtn.translatesAutoresizingMaskIntoConstraints = false
-        closeBtn.backgroundColor = UIColor.tertiarySystemFill.withAlphaComponent(0.9)
+        closeBtn.backgroundColor = UIColor.tertiarySystemFill.withAlphaComponent(0.92)
         closeBtn.layer.cornerRadius = 15
-        closeBtn.setImage(
-            UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .bold)),
-            for: .normal
-        )
-        closeBtn.tintColor = .secondaryLabel
+        closeBtn.setTitle("完成", for: .normal)
+        closeBtn.titleLabel?.font = .systemFont(ofSize: 13, weight: .bold)
+        closeBtn.tintColor = .label
         closeBtn.addTarget(self, action: #selector(doneTapped), for: .touchUpInside)
         topBar.addSubview(closeBtn)
 
@@ -544,13 +908,13 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
 
             spaceAvatar.leadingAnchor.constraint(equalTo: topBar.leadingAnchor),
             spaceAvatar.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            spaceAvatar.widthAnchor.constraint(equalToConstant: 34),
-            spaceAvatar.heightAnchor.constraint(equalToConstant: 34),
+            spaceAvatar.widthAnchor.constraint(equalToConstant: 32),
+            spaceAvatar.heightAnchor.constraint(equalToConstant: 32),
 
-            titleLabel.leadingAnchor.constraint(equalTo: spaceAvatar.trailingAnchor, constant: 10),
+            titleLabel.leadingAnchor.constraint(equalTo: spaceAvatar.trailingAnchor, constant: 9),
             titleLabel.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
 
-            countBadgeView.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 7),
+            countBadgeView.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 6),
             countBadgeView.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
             countBadgeView.heightAnchor.constraint(equalToConstant: 19),
 
@@ -560,7 +924,7 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
 
             closeBtn.trailingAnchor.constraint(equalTo: topBar.trailingAnchor),
             closeBtn.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            closeBtn.widthAnchor.constraint(equalToConstant: 30),
+            closeBtn.widthAnchor.constraint(equalToConstant: 52),
             closeBtn.heightAnchor.constraint(equalToConstant: 30),
 
             wipeIncognitoPill.trailingAnchor.constraint(equalTo: closeBtn.leadingAnchor, constant: -8),
@@ -575,15 +939,15 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
         segmented.addTarget(self, action: #selector(spaceSegmentChanged), for: .valueChanged)
         headerStack.addArrangedSubview(segmented)
 
-        spaceHintLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        spaceHintLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
         spaceHintLabel.textColor = .secondaryLabel
-        spaceHintLabel.numberOfLines = 2
+        spaceHintLabel.numberOfLines = 1
         headerStack.addArrangedSubview(spaceHintLabel)
 
-        // 3. Two-Column Card Grid (scrolls cleanly underneath floating specular dock)
+        // 3. Safari Two-Column Portrait Preview Grid (Newest Tabs First at Top!)
         let layout = UICollectionViewFlowLayout()
         layout.minimumInteritemSpacing = 12
-        layout.minimumLineSpacing = 12
+        layout.minimumLineSpacing = 14
         layout.sectionInset = UIEdgeInsets(top: 6, left: 16, bottom: 16, right: 16)
 
         collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
@@ -597,11 +961,11 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
         collectionView.register(TabCardCell.self, forCellWithReuseIdentifier: TabCardCell.reuseID)
         view.addSubview(collectionView)
 
-        // 4. Floating Specular Frosted-Glass Bottom Action Dock (JetWeb Design Language)
+        // 4. Floating Specular Frosted-Glass Bottom Action Dock
         dockShadowWrap.translatesAutoresizingMaskIntoConstraints = false
         dockShadowWrap.backgroundColor = .clear
         dockShadowWrap.layer.shadowColor = UIColor.black.cgColor
-        dockShadowWrap.layer.shadowOpacity = 0.14
+        dockShadowWrap.layer.shadowOpacity = 0.16
         dockShadowWrap.layer.shadowRadius = 16
         dockShadowWrap.layer.shadowOffset = CGSize(width: 0, height: 6)
         view.addSubview(dockShadowWrap)
@@ -614,7 +978,7 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
 
         dehydratePill = TabDockActionPill(
             symbol: "moon.zzz.fill",
-            title: "脱水休眠",
+            title: "全量脱水",
             style: .glassSecondary(.indigo),
             height: 42,
             horizontalPadding: 13
@@ -657,11 +1021,11 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
         dockTrail.priority = UILayoutPriority(999)
 
         NSLayoutConstraint.activate([
-            headerStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 14),
+            headerStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
             headerStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
             headerStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
 
-            collectionView.topAnchor.constraint(equalTo: headerStack.bottomAnchor, constant: 8),
+            collectionView.topAnchor.constraint(equalTo: headerStack.bottomAnchor, constant: 6),
             collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
@@ -718,13 +1082,13 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
             botGrad = UIColor(red: 0.40, green: 0.16, blue: 0.84, alpha: 1.0)
         }
 
-        spaceAvatar.configureWithSymbol(activeSpace.symbolName, topColor: topGrad, bottomColor: botGrad, pointSize: 15)
+        spaceAvatar.configureWithSymbol(activeSpace.symbolName, topColor: topGrad, bottomColor: botGrad, pointSize: 14)
         countBadgeView.backgroundColor = JBGlassPalette.pillBackground(for: role)
         countBadgeView.layer.borderColor = JBGlassPalette.chipBorder(for: role).cgColor
         countBadgeLabel.textColor = JBGlassPalette.foreground(for: role)
 
         ambientGlowLayer.colors = [
-            topGrad.withAlphaComponent(isDark ? 0.16 : 0.09).cgColor,
+            topGrad.withAlphaComponent(isDark ? 0.20 : 0.11).cgColor,
             UIColor.clear.cgColor
         ]
 
@@ -732,20 +1096,23 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
     }
 
     func reloadSpaceTabs() {
-        spaceItems = tabsProvider?(activeSpace) ?? []
+        // Reverse order so the newest opened/created tabs ALWAYS sit at the very top of the grid!
+        let raw = tabsProvider?(activeSpace) ?? []
+        spaceItems = Array(raw.reversed())
+
         wipeIncognitoPill?.isHidden = !activeSpace.isIncognito
-        countBadgeLabel.text = "\(spaceItems.count) 标签"
+        countBadgeLabel.text = "\(spaceItems.count)"
         updateSpaceThemeChrome()
 
         switch activeSpace {
         case .standard:
-            spaceHintLabel.text = "默认空间：共享系统主存储与钥匙串自动填充（长按卡片可固定或脱水休眠）"
+            spaceHintLabel.text = "最新标签置顶 · 点卡片右下角月亮或底部「全量脱水」可强制清空内存"
         case .persona1:
-            spaceHintLabel.text = "分身空间 1：独立持久化 WKWebsiteDataStore 容器，支持同网站双开登录"
+            spaceHintLabel.text = "分身空间 1：独立持久化容器，支持同网站多号同时在线"
         case .persona2:
-            spaceHintLabel.text = "分身空间 2：第二套物理隔离持久化存储空间，Cookie / IndexedDB 互不串号"
+            spaceHintLabel.text = "分身空间 2：第二套物理隔离存储，Cookie / 缓存互不串号"
         case .incognito:
-            spaceHintLabel.text = "无痕隐私空间：纯内存非持久沙盒，不写历史记录，点击右上角可瞬间销毁"
+            spaceHintLabel.text = "无痕隐私空间：纯内存非持久沙盒，点右上角一键彻底销毁"
         }
         collectionView?.reloadData()
     }
@@ -757,24 +1124,22 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
         activeSpace = BrowserSpace.allCases[idx]
         onSwitchSpace?(activeSpace)
         reloadSpaceTabs()
+        zoomTargetTabId = selectedTabIdProvider?(activeSpace)
     }
 
     @objc private func newTabTapped() {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         onCreateNewTabInSpace?(activeSpace)
+        reloadSpaceTabs()
+        zoomTargetTabId = selectedTabIdProvider?(activeSpace)
+        collectionView.layoutIfNeeded()
         dismiss(animated: true)
     }
 
     @objc private func dehydrateAllTapped() {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        onDehydrateAllBackground?()
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        onDehydrateAllTabs?()
         reloadSpaceTabs()
-        JBToastBanner.show(
-            in: view,
-            message: "已将后台非活跃标签无损脱水，释放 WebKit 进程内存",
-            symbol: "moon.zzz.fill",
-            tint: .systemIndigo
-        )
     }
 
     @objc private func closeUnpinnedTapped() {
@@ -782,6 +1147,7 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
         let unpinnedCount = spaceItems.filter { !$0.isPinned }.count
         onCloseAllUnpinnedInSpace?(activeSpace)
         reloadSpaceTabs()
+        zoomTargetTabId = selectedTabIdProvider?(activeSpace)
         JBToastBanner.show(
             in: view,
             message: unpinnedCount > 0 ? "已清理当前空间 \(unpinnedCount) 个非固定标签" : "当前空间没有可清理的非固定标签",
@@ -794,6 +1160,7 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
         UINotificationFeedbackGenerator().notificationOccurred(.warning)
         onWipeIncognitoSpace?()
         reloadSpaceTabs()
+        zoomTargetTabId = selectedTabIdProvider?(activeSpace)
         JBToastBanner.show(
             in: view,
             message: "已彻底销毁无痕空间内存沙盒与会话数据",
@@ -803,6 +1170,7 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
     }
 
     @objc private func doneTapped() {
+        zoomTargetTabId = selectedTabIdProvider?(activeSpace)
         dismiss(animated: true)
     }
 
@@ -819,10 +1187,18 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
         let tab = spaceItems[indexPath.item]
         let selId = selectedTabIdProvider?(activeSpace)
         let isLive = isTabLiveProvider?(tab.id) ?? false
-        cell.configure(tab: tab, isSelected: tab.id == selId, isLiveLoaded: isLive)
+        let snap = snapshotProvider?(tab)
+        cell.configure(tab: tab, isSelected: tab.id == selId, isLiveLoaded: isLive, snapshot: snap)
         cell.onTapClose = { [weak self] in
-            self?.onCloseTab?(tab.id)
-            self?.reloadSpaceTabs()
+            guard let self = self else { return }
+            self.onCloseTab?(tab.id)
+            self.reloadSpaceTabs()
+            self.zoomTargetTabId = self.selectedTabIdProvider?(self.activeSpace)
+        }
+        cell.onTapQuickDehydrate = { [weak self] in
+            guard let self = self else { return }
+            self.onDehydrateTab?(tab.id)
+            self.reloadSpaceTabs()
         }
         return cell
     }
@@ -834,11 +1210,13 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
     ) -> CGSize {
         let avail = collectionView.bounds.width - 16 * 2 - 12
         let colW = floor(max(130, avail / 2.0))
-        return CGSize(width: colW, height: 148)
+        let colH = min(244, max(196, floor(colW * 1.28)))
+        return CGSize(width: colW, height: colH)
     }
 
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         let tab = spaceItems[indexPath.item]
+        zoomTargetTabId = tab.id
         onSelectTab?(tab)
         dismiss(animated: true)
     }
@@ -849,6 +1227,7 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
         point: CGPoint
     ) -> UIContextMenuConfiguration? {
         let tab = spaceItems[indexPath.item]
+        let isLive = isTabLiveProvider?(tab.id) ?? false
         return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
             var actions: [UIMenuElement] = []
 
@@ -859,8 +1238,17 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
                 self?.reloadSpaceTabs()
             })
 
-            if !tab.isStartPage && !tab.isHibernated {
-                actions.append(UIAction(title: "立即脱水休眠（省内存）", image: UIImage(systemName: "moon.zzz.fill")) { _ in
+            if !tab.isStartPage {
+                let lockTitle = tab.keepAliveLocked ? "取消后台锁定" : "后台锁定（防杀保活）"
+                let lockIcon = tab.keepAliveLocked ? "lock.open" : "lock.fill"
+                actions.append(UIAction(title: lockTitle, image: UIImage(systemName: lockIcon)) { _ in
+                    self?.onToggleBackgroundLockTab?(tab.id)
+                    self?.reloadSpaceTabs()
+                })
+            }
+
+            if !tab.isStartPage && isLive {
+                actions.append(UIAction(title: "立即强制脱水（释放内存）", image: UIImage(systemName: "moon.zzz.fill")) { _ in
                     self?.onDehydrateTab?(tab.id)
                     self?.reloadSpaceTabs()
                 })
@@ -871,6 +1259,7 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
                 let spaceSubActions = otherSpaces.map { targetSpace in
                     UIAction(title: "在「\(targetSpace.displayName)」打开", image: UIImage(systemName: targetSpace.symbolName)) { _ in
                         self?.onCloneTabToSpace?(tab, targetSpace)
+                        self?.zoomTargetTabId = self?.selectedTabIdProvider?(targetSpace)
                         self?.dismiss(animated: true)
                     }
                 }
@@ -878,8 +1267,10 @@ final class TabSwitcherSheet: UIViewController, UICollectionViewDataSource, UICo
             }
 
             actions.append(UIAction(title: "关闭此标签", image: UIImage(systemName: "trash"), attributes: .destructive) { _ in
-                self?.onCloseTab?(tab.id)
-                self?.reloadSpaceTabs()
+                guard let self = self else { return }
+                self.onCloseTab?(tab.id)
+                self.reloadSpaceTabs()
+                self.zoomTargetTabId = self.selectedTabIdProvider?(self.activeSpace)
             })
             return UIMenu(title: tab.title, children: actions)
         }

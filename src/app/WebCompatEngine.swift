@@ -4,6 +4,7 @@ import WebKit
 enum WebCompatEngine {
     static let interactionMessageHandlerName = "jbInteraction"
     static let cssFetchMessageHandlerName = "jbCSSFetch"
+    static let diagnosticMessageHandlerName = "jbDiag"
     static let safari18MobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1"
     static let safari18DesktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15"
 
@@ -1536,12 +1537,26 @@ enum WebCompatEngine {
     syncExplicitColorScheme();
   }
 
-  // 3. Process <style> and <link rel="stylesheet"> elements
+  // 3. Process <style> and <link="stylesheet"> elements (with zero-overhead WeakSet dedup)
   var rewrittenTextByStyle = new WeakMap();
+  var observedStyles = new WeakSet();
   var processedLinks = new WeakSet();
+  var scannedNodes = new WeakSet();
+
+  function observeStyleMutations(styleEl) {
+    if (!styleEl || observedStyles.has(styleEl) || typeof MutationObserver === 'undefined') return;
+    observedStyles.add(styleEl);
+    try {
+      var smo = new MutationObserver(function() {
+        processStyleElement(styleEl);
+      });
+      smo.observe(styleEl, { childList: true, characterData: true });
+    } catch (_) {}
+  }
 
   function processStyleElement(styleEl) {
     if (!styleEl || styleEl.hasAttribute('data-jb-compat-vars') || styleEl.hasAttribute('data-jb-compat-link')) return;
+    observeStyleMutations(styleEl);
     var raw = styleEl.textContent;
     if (!raw || rewrittenTextByStyle.get(styleEl) === raw) return;
     var transpiled = transpileCSS(raw);
@@ -1638,6 +1653,7 @@ enum WebCompatEngine {
   function scanSubtree(node) {
     if (!node) return;
     var nt = node.nodeType;
+    if (nt !== 1 && nt !== 11) return;
     if (nt === 1) {
       var tag = node.tagName;
       if (tag === 'STYLE') {
@@ -1648,6 +1664,8 @@ enum WebCompatEngine {
         processLinkElement(node);
         return;
       }
+      if (scannedNodes.has(node)) return;
+      scannedNodes.add(node);
       if (node.childElementCount > 0 && node.getElementsByTagName) {
         var styles = node.getElementsByTagName('style');
         for (var i = 0; i < styles.length; i++) processStyleElement(styles[i]);
@@ -1663,21 +1681,39 @@ enum WebCompatEngine {
     }
   }
 
-  // 4. Synchronous pre-insertion DOM hooks (eliminates FOUC on dynamically appended <style> like Angular / Tailwind v4)
+  function shouldFastScanInsert(parent, child) {
+    if (!child || typeof child !== 'object') return false;
+    var cnt = child.nodeType;
+    if (cnt === 1) {
+      var tag = child.tagName;
+      if (tag === 'STYLE' || tag === 'LINK') return true;
+      if (parent && (parent.nodeType === 11 || parent.tagName === 'HEAD')) return true;
+      return false;
+    }
+    return cnt === 11;
+  }
+
+  // 4. Synchronous pre-insertion DOM hooks (scoped to STYLE/LINK/DocumentFragment or HEAD/ShadowRoot parents)
   try {
     var origAppendChild = Node.prototype.appendChild;
     Node.prototype.appendChild = function(child) {
-      try { scanSubtree(child); } catch (_) {}
+      try {
+        if (shouldFastScanInsert(this, child)) scanSubtree(child);
+      } catch (_) {}
       return origAppendChild.call(this, child);
     };
     var origInsertBefore = Node.prototype.insertBefore;
     Node.prototype.insertBefore = function(newNode, refNode) {
-      try { scanSubtree(newNode); } catch (_) {}
+      try {
+        if (shouldFastScanInsert(this, newNode)) scanSubtree(newNode);
+      } catch (_) {}
       return origInsertBefore.call(this, newNode, refNode);
     };
     var origReplaceChild = Node.prototype.replaceChild;
     Node.prototype.replaceChild = function(newChild, oldChild) {
-      try { scanSubtree(newChild); } catch (_) {}
+      try {
+        if (shouldFastScanInsert(this, newChild)) scanSubtree(newChild);
+      } catch (_) {}
       return origReplaceChild.call(this, newChild, oldChild);
     };
     var hookVariadicInsert = function(proto, method) {
@@ -1687,7 +1723,7 @@ enum WebCompatEngine {
         try {
           for (var i = 0; i < arguments.length; i++) {
             var arg = arguments[i];
-            if (arg && typeof arg === 'object') scanSubtree(arg);
+            if (shouldFastScanInsert(this, arg)) scanSubtree(arg);
           }
         } catch (_) {}
         return orig.apply(this, arguments);
@@ -1751,46 +1787,58 @@ enum WebCompatEngine {
     }
   }
 
-  // 6. MutationObserver for SSR <style> streaming, in-place <style> text mutations, ShadowRoots & theme toggles
+  // 6. Lightweight childList-only subtree observer + isolated theme-root attribute observer
+  var themeObservedTargets = new WeakSet();
+  var themeSyncTimer = 0;
+
+  function scheduleThemeSync() {
+    if (themeSyncTimer) clearTimeout(themeSyncTimer);
+    themeSyncTimer = setTimeout(function() {
+      themeSyncTimer = 0;
+      syncExplicitColorScheme();
+    }, 120);
+  }
+
+  function observeThemeTargets() {
+    if (typeof MutationObserver === 'undefined') return;
+    var targets = [document.documentElement, document.body];
+    for (var i = 0; i < targets.length; i++) {
+      var target = targets[i];
+      if (!target || themeObservedTargets.has(target)) continue;
+      themeObservedTargets.add(target);
+      try {
+        var tmo = new MutationObserver(function() {
+          scheduleThemeSync();
+        });
+        tmo.observe(target, {
+          attributes: true,
+          subtree: false,
+          attributeFilter: ['class', 'style', 'data-theme', 'data-color-scheme', 'data-color-mode']
+        });
+      } catch (_) {}
+    }
+  }
+
   function observeRoot(root) {
     if (!root || typeof MutationObserver === 'undefined') return;
     var mo = new MutationObserver(function(mutations) {
-      var checkTheme = false;
       for (var i = 0; i < mutations.length; i++) {
         var m = mutations[i];
-        if (m.type === 'childList') {
-          var t = m.target;
-          if (t && t.nodeType === 1 && t.tagName === 'STYLE') {
-            processStyleElement(t);
-            continue;
+        if (m.type !== 'childList') continue;
+        var added = m.addedNodes;
+        for (var j = 0; j < added.length; j++) {
+          var node = added[j];
+          if (node && node.nodeType === 1 && node.tagName === 'BODY') {
+            observeThemeTargets();
           }
-          var added = m.addedNodes;
-          for (var j = 0; j < added.length; j++) {
-            scanSubtree(added[j]);
-          }
-        } else if (m.type === 'characterData') {
-          var p = m.target && m.target.parentNode;
-          if (p && p.nodeType === 1 && p.tagName === 'STYLE') {
-            processStyleElement(p);
-          }
-        } else if (m.type === 'attributes') {
-          var at = m.target;
-          if (at === document.documentElement || at === document.body) {
-            checkTheme = true;
-          } else if (at && at.nodeType === 1 && at.tagName === 'LINK') {
-            processLinkElement(at);
-          }
+          scanSubtree(node);
         }
       }
-      if (checkTheme) syncExplicitColorScheme();
     });
     try {
       mo.observe(root, {
         childList: true,
-        characterData: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['class', 'style', 'data-theme', 'data-color-scheme', 'data-color-mode', 'href', 'rel']
+        subtree: true
       });
     } catch (_) {}
   }
@@ -1808,6 +1856,7 @@ enum WebCompatEngine {
     if (didEmitLightDark) ensureLightDarkVars();
     scanSubtree(document.documentElement);
     observeRoot(document.documentElement);
+    observeThemeTargets();
   } else {
     var bootMo = new MutationObserver(function() {
       if (document.documentElement) {
@@ -1815,6 +1864,7 @@ enum WebCompatEngine {
         if (didEmitLightDark) ensureLightDarkVars();
         scanSubtree(document.documentElement);
         observeRoot(document.documentElement);
+        observeThemeTargets();
       }
     });
     bootMo.observe(document, { childList: true });
@@ -1822,9 +1872,85 @@ enum WebCompatEngine {
 
   document.addEventListener('DOMContentLoaded', function() {
     if (didEmitLightDark) ensureLightDarkVars();
-    if (document.documentElement) scanSubtree(document.documentElement);
+    if (document.documentElement) {
+      scannedNodes.delete(document.documentElement);
+      scanSubtree(document.documentElement);
+    }
+    observeThemeTargets();
     syncExplicitColorScheme();
   }, { once: true });
+})();
+"""#
+
+    static func makeDiagnosticUserScript() -> WKUserScript {
+        return WKUserScript(
+            source: diagnosticJavaScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true,
+            in: .page
+        )
+    }
+
+    private static let diagnosticJavaScript = #"""
+(() => {
+  'use strict';
+  if (window.__jbDiagInstalled) return;
+  window.__jbDiagInstalled = true;
+
+  var sent = 0;
+  var maxCount = 8;
+
+  function sanitizeSource(raw) {
+    try {
+      if (!raw || typeof raw !== 'string') return '';
+      if (/^(https?:)?\/\//i.test(raw)) {
+        var u = new URL(raw, location.href);
+        return (u.host || '') + (u.pathname || '/');
+      }
+      var qIdx = raw.indexOf('?');
+      return qIdx >= 0 ? raw.slice(0, qIdx) : raw;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function postDiag(kind, msg, src, line, col) {
+    try {
+      if (sent >= maxCount) return;
+      var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.jbDiag;
+      if (!handler) return;
+      sent += 1;
+      var text = String(msg || '').slice(0, 240);
+      handler.postMessage({
+        kind: String(kind || 'error'),
+        msg: text,
+        src: sanitizeSource(src),
+        line: Number(line) || 0,
+        col: Number(col) || 0
+      });
+    } catch (_) {}
+  }
+
+  try {
+    window.addEventListener('error', function(e) {
+      try {
+        if (!e) return;
+        var msg = e.message || (e.error && e.error.message) || '';
+        if (!msg) return;
+        postDiag('error', msg, e.filename || '', e.lineno || 0, e.colno || 0);
+      } catch (_) {}
+    });
+  } catch (_) {}
+
+  try {
+    window.addEventListener('unhandledrejection', function(e) {
+      try {
+        var reason = e && e.reason;
+        var msg = (reason && typeof reason === 'object' && reason.message) ? reason.message : String(reason || 'UnhandledRejection');
+        postDiag('rejection', msg, location.pathname || '/', 0, 0);
+      } catch (_) {}
+    });
+  } catch (_) {}
 })();
 """#
 }

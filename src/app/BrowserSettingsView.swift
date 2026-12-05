@@ -9,15 +9,18 @@ final class BrowserSettingsBridgeModel: ObservableObject {
     @Published var bypassMarkerFound: Bool = false
     @Published var processExemptActive: Bool = true
     @Published var whitelistedDomains: [String] = []
+    @Published var newWhitelistDomainInput: String = ""
     @Published var currentDefaultBrowserID: String = ""
     @Published var isSwitchingDefaultBrowser: Bool = false
     @Published var liveTabSummary: String = ""
     @Published var statusToast: String = ""
+    @Published var isTestingTranslation: Bool = false
 
     var onApplyConfig: ((BrowserConfig) -> Void)?
     var onLockdownWhitelistChanged: (() -> Void)?
     var onDefaultBrowserChanged: (() -> Void)?
     var onDehydrateAllBackground: (() -> Int)?
+    var onDehydrateAllIncludingActive: (() -> Int)?
     var onRunKernelMemoryTrim: ((@escaping (String) -> Void) -> Void)?
     var onPurgePersonaSpace: ((BrowserSpace) -> Void)?
     var onClearStandardCache: (() -> Void)?
@@ -35,13 +38,14 @@ final class BrowserSettingsBridgeModel: ObservableObject {
     }
 
     var effectiveWebKitModeSummary: (text: String, color: Color) {
-        if processExemptActive {
-            return ("全局满血豁免 (JIT/Wasm 启用)", .green)
+        let mode = JBLockdownPolicy.normalizeGlobal(config.lockdownGlobalPolicy)
+        if mode == JBLockdownPolicy.exempt {
+            return ("全局关闭锁定 (全部满血 JIT)", .green)
         }
-        if config.lockdownGlobalPolicy == JBLockdownPolicy.auto && !whitelistedDomains.isEmpty {
-            return ("白名单 \(whitelistedDomains.count) 站满血 · 陌生站沙盒", .blue)
+        if mode == JBLockdownPolicy.enforce {
+            return ("强制全部锁定 (忽略白名单)", .red)
         }
-        return ("受限沙盒", .orange)
+        return ("默认锁定 · 例外放行 \(whitelistedDomains.count) 站", .orange)
     }
 
     init(
@@ -58,7 +62,15 @@ final class BrowserSettingsBridgeModel: ObservableObject {
         bypassMarkerFound = JBBridgeIsLockdownBypassIgnored()
         let mode = JBLockdownPolicy.bridgeOverrideMode(for: config.lockdownGlobalPolicy)
         processExemptActive = JBBridgeSyncProcessLockdownState(mode)
-        whitelistedDomains = JBBridgeLoadLockdownWhitelistedDomains()
+        let sysDomains = JBBridgeLoadLockdownWhitelistedDomains()
+        var merged = Set(sysDomains.map { $0.lowercased() }.filter { !$0.isEmpty })
+        for dom in config.effectiveCustomWhitelist {
+            let norm = JBLockdownPolicy.normalizeDomainEntry(dom)
+            if !norm.isEmpty {
+                merged.insert(norm)
+            }
+        }
+        whitelistedDomains = merged.sorted()
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let defID = JBBridgeCurrentDefaultBrowserBundleID()
@@ -69,6 +81,54 @@ final class BrowserSettingsBridgeModel: ObservableObject {
                 self?.rootHelperOK = (code == 0)
             }
         }
+    }
+
+    func addWhitelistDomain() {
+        let domain = JBLockdownPolicy.normalizeDomainEntry(newWhitelistDomainInput)
+        guard !domain.isEmpty else {
+            statusToast = "请输入有效域名，例如 example.com"
+            return
+        }
+        newWhitelistDomainInput = ""
+        let dbOK = JBBridgeSetDomainLockdownWhitelisted(domain, true)
+        var custom = Set(config.effectiveCustomWhitelist.map { JBLockdownPolicy.normalizeDomainEntry($0) }.filter { !$0.isEmpty })
+        custom.insert(domain)
+        config.customLockdownWhitelist = Array(custom).sorted()
+
+        var ov = config.siteOverrides[domain] ?? SitePolicyOverride()
+        if ov.lockdownMode == JBLockdownPolicy.enforce {
+            ov.lockdownMode = JBLockdownPolicy.inherit
+            config.siteOverrides[domain] = ov.isDefault ? nil : ov
+        }
+        commitChange()
+        onLockdownWhitelistChanged?()
+        statusToast = dbOK
+            ? "已将 \(domain) 加入锁定模式例外白名单（已同步安全模式 App 数据库）"
+            : "已将 \(domain) 加入 JetBrowser 本地例外白名单"
+    }
+
+    func removeWhitelistDomain(_ domain: String) {
+        let clean = JBLockdownPolicy.normalizeDomainEntry(domain)
+        let target = clean.isEmpty ? domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : clean
+        guard !target.isEmpty else { return }
+        _ = JBBridgeSetDomainLockdownWhitelisted(domain, false)
+        if target != domain {
+            _ = JBBridgeSetDomainLockdownWhitelisted(target, false)
+        }
+        var custom = Set(config.effectiveCustomWhitelist.map { JBLockdownPolicy.normalizeDomainEntry($0) }.filter { !$0.isEmpty })
+        custom.remove(target)
+        custom.remove(domain.lowercased())
+        config.customLockdownWhitelist = Array(custom).sorted()
+
+        for key in [target, domain.lowercased()] {
+            if var ov = config.siteOverrides[key], ov.lockdownMode == JBLockdownPolicy.exempt {
+                ov.lockdownMode = JBLockdownPolicy.inherit
+                config.siteOverrides[key] = ov.isDefault ? nil : ov
+            }
+        }
+        commitChange()
+        onLockdownWhitelistChanged?()
+        statusToast = "已将 \(target) 移出白名单（恢复默认锁定模式防护）"
     }
 
     func setSelfAppBypass(_ enabled: Bool) {
@@ -101,6 +161,23 @@ final class BrowserSettingsBridgeModel: ObservableObject {
         config.save()
         refreshSystemDiagnostics()
         onApplyConfig?(config)
+    }
+
+    func testTranslationChannel() {
+        guard !isTestingTranslation else { return }
+        commitChange()
+        isTestingTranslation = true
+        statusToast = "正在测试「\(config.effectiveTranslateProvider.shortTitle)」连通性…"
+        PageTranslationEngine.shared.probeConnectivity(config: config) { [weak self] result in
+            guard let self = self else { return }
+            self.isTestingTranslation = false
+            switch result {
+            case .success(let info):
+                self.statusToast = "连通正常 (\(info.elapsedMS) ms)：\(info.translated)"
+            case .failure(let err):
+                self.statusToast = "翻译通道测试失败：\(err.localizedDescription)"
+            }
+        }
     }
 }
 
@@ -230,6 +307,106 @@ struct BrowserSettingsSheetView: View {
                 }
 
                 Section(
+                    header: Text("原生超轻量网页翻译引擎"),
+                    footer: Text("不点翻译时 0 MB 内存开销：轻点地址栏右侧气泡图标即可一键翻译/还原网页，长按该图标可实时切换「双语对照」与「仅显示译文」。原生 URLSession 免受网页 CSP 跨域拦截，代码块与命令参数自动原样保留。")
+                ) {
+                    Picker("翻译服务通道", selection: $model.config.effectiveTranslateProvider) {
+                        ForEach(TranslateProvider.allCases, id: \.self) { prov in
+                            Text(prov.displayName).tag(prov)
+                        }
+                    }
+                    .onChange(of: model.config.effectiveTranslateProvider) { _ in model.commitChange() }
+
+                    Picker("默认显示样式", selection: $model.config.effectiveTranslateDisplayMode) {
+                        ForEach(TranslateDisplayMode.allCases, id: \.self) { dm in
+                            Text(dm.displayName).tag(dm)
+                        }
+                    }
+                    .onChange(of: model.config.effectiveTranslateDisplayMode) { _ in model.commitChange() }
+
+                    Picker("目标翻译语言", selection: $model.config.effectiveTranslateTargetLang) {
+                        ForEach(TranslateTargetLanguage.allCases, id: \.self) { lang in
+                            Text(lang.displayName).tag(lang)
+                        }
+                    }
+                    .onChange(of: model.config.effectiveTranslateTargetLang) { _ in model.commitChange() }
+
+                    Toggle("自动检测并翻译外文网页", isOn: $model.config.isAutoTranslateEnabled)
+                        .onChange(of: model.config.isAutoTranslateEnabled) { _ in model.commitChange() }
+
+                    if model.config.effectiveTranslateProvider == .openAICompatible {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("API Base URL")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(.secondary)
+                            TextField(
+                                "https://api.openai.com/v1",
+                                text: Binding(
+                                    get: { model.config.translateOpenAIBaseURL ?? "https://api.openai.com/v1" },
+                                    set: { val in
+                                        model.config.translateOpenAIBaseURL = val
+                                        model.commitChange()
+                                    }
+                                )
+                            )
+                            .font(.system(size: 13.5, design: .monospaced))
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("API Key（仅保存在本机沙盒外私有目录）")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(.secondary)
+                            SecureField(
+                                "sk-...",
+                                text: Binding(
+                                    get: { model.config.translateOpenAIKey ?? "" },
+                                    set: { val in
+                                        model.config.translateOpenAIKey = val
+                                        model.commitChange()
+                                    }
+                                )
+                            )
+                            .font(.system(size: 13.5, design: .monospaced))
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("模型名称 (Model)")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(.secondary)
+                            TextField(
+                                "gpt-4o-mini / deepseek-chat",
+                                text: Binding(
+                                    get: { model.config.translateOpenAIModel ?? "gpt-4o-mini" },
+                                    set: { val in
+                                        model.config.translateOpenAIModel = val
+                                        model.commitChange()
+                                    }
+                                )
+                            )
+                            .font(.system(size: 13.5, design: .monospaced))
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                        }
+                    }
+
+                    Button(action: {
+                        model.testTranslationChannel()
+                    }) {
+                        HStack {
+                            Image(systemName: model.isTestingTranslation ? "hourglass" : "bolt.horizontal.circle.fill")
+                                .foregroundColor(.blue)
+                            Text(model.isTestingTranslation ? "正在测试翻译通道…" : "一键测试当前翻译通道连通性")
+                                .font(.system(size: 14, weight: .semibold))
+                        }
+                    }
+                    .disabled(model.isTestingTranslation)
+                }
+
+                Section(
                     header: Text("WebKit 软内核满血升级（iOS 15/16 兼容引擎）"),
                     footer: Text("在 .atDocumentStart 以 0 额外物理内存补齐 ES2023~ES2026 标准接口（Promise.withResolvers、ReadableStream 异步迭代、Set 集合运算、Iterator 辅助链、scheduler.postTask 等），消除现代站点白屏。")
                 ) {
@@ -256,44 +433,52 @@ struct BrowserSettingsSheetView: View {
                 }
 
                 Section(
-                    header: Text("系统全局「锁定模式」与安全模式白名单联动"),
-                    footer: Text("双向联动您的「安全模式白名单 App」：① 在「智能联动安全模式白名单」策略下，自动读取其网站白名单库（PerSitePreferences.db）对信任域名满血启用 JIT / WebAssembly / WebGL，未知陌生链接保持锁定沙盒防护；② 也可直接开启上方「应用级白名单标记」（或在安全模式白名单 App 切到「系统应用/全部」找到 JetBrowser 开启）实现整包豁免。")
+                    header: Text("网页「锁定模式」防护与白名单联动"),
+                    footer: Text("默认对全部网站开启「锁定模式」防护（禁用高危 JIT / WebAssembly / WebGL）；仅当站点位于「安全模式白名单 App」网站库（PerSitePreferences.db）或下方例外白名单时才放行满血 JIT，且新增/移出会双向同步至安全模式数据库。")
                 ) {
+                    Picker("全局锁定模式策略", selection: $model.config.lockdownGlobalPolicy) {
+                        Text("默认全部锁定 · 仅白名单例外满血").tag(JBLockdownPolicy.auto)
+                        Text("强制全部锁定（忽略所有白名单）").tag(JBLockdownPolicy.enforce)
+                        Text("全局关闭锁定（全部满血 JIT）").tag(JBLockdownPolicy.exempt)
+                    }
+                    .onChange(of: model.config.lockdownGlobalPolicy) { _ in model.commitChange() }
+
                     HStack {
-                        Text("iOS 全局锁定模式状态")
+                        Text("当前 WebKit 运行态")
                         Spacer()
-                        Text(model.systemLockdownOn ? "系统已开启" : "系统未开启")
-                            .foregroundColor(model.systemLockdownOn ? .orange : .secondary)
+                        let summary = model.effectiveWebKitModeSummary
+                        Text(summary.text)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(summary.color)
                     }
 
-                    Toggle(
-                        isOn: Binding(
-                            get: { model.bypassMarkerFound },
-                            set: { newVal in model.setSelfAppBypass(newVal) }
-                        )
-                    ) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("应用级白名单标记 (cpmconfig_ignore)")
-                            Text(model.bypassMarkerFound ? "已写入容器（与安全模式白名单 App 同步）" : "未写入（关闭时按下方网站白名单精准豁免）")
-                                .font(.system(size: 11.5))
-                                .foregroundColor(model.bypassMarkerFound ? .green : .secondary)
+                    HStack(spacing: 8) {
+                        TextField("输入例外域名，如 google.com", text: $model.newWhitelistDomainInput)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                            .keyboardType(.URL)
+                        Button("加入白名单") {
+                            model.addWhitelistDomain()
                         }
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.blue)
+                        .disabled(model.newWhitelistDomainInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
 
                     if model.whitelistedDomains.isEmpty {
                         HStack {
-                            Text("安全模式白名单 App 网站库")
+                            Text("锁定模式例外白名单")
                             Spacer()
                             Button {
                                 model.refreshSystemDiagnostics()
                                 model.onLockdownWhitelistChanged?()
                             } label: {
                                 HStack(spacing: 4) {
-                                    Text("未检出豁免域名")
+                                    Text("点击扫描同步")
                                     Image(systemName: "arrow.clockwise")
                                 }
                                 .font(.system(size: 13))
-                                .foregroundColor(.secondary)
+                                .foregroundColor(.blue)
                             }
                         }
                     } else {
@@ -306,13 +491,21 @@ struct BrowserSettingsSheetView: View {
                                     Text(dom)
                                         .font(.system(size: 13, design: .monospaced))
                                     Spacer()
+                                    Button {
+                                        model.removeWhitelistDomain(dom)
+                                    } label: {
+                                        Image(systemName: "minus.circle.fill")
+                                            .foregroundColor(.red)
+                                            .font(.system(size: 16))
+                                    }
+                                    .buttonStyle(.borderless)
                                 }
                             }
                         } label: {
                             HStack {
-                                Text("安全模式白名单 App 网站库")
+                                Text("锁定模式例外白名单库")
                                 Spacer()
-                                Text("已联动 \(model.whitelistedDomains.count) 个域名")
+                                Text("已放行 \(model.whitelistedDomains.count) 个域名")
                                     .font(.system(size: 13, weight: .medium))
                                     .foregroundColor(.green)
                             }
@@ -320,20 +513,25 @@ struct BrowserSettingsSheetView: View {
                     }
 
                     HStack {
-                        Text("当前 WebKit 运行态")
+                        Text("iOS 系统级锁定模式状态")
                         Spacer()
-                        let summary = model.effectiveWebKitModeSummary
-                        Text(summary.text)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundColor(summary.color)
+                        Text(model.systemLockdownOn ? "系统已开启" : "系统未开启")
+                            .foregroundColor(model.systemLockdownOn ? .orange : .secondary)
                     }
 
-                    Picker("全局锁定模式策略", selection: $model.config.lockdownGlobalPolicy) {
-                        Text("默认豁免（满血运行）").tag(JBLockdownPolicy.exempt)
-                        Text("智能联动安全模式白名单").tag(JBLockdownPolicy.auto)
-                        Text("全局强制锁定隔离").tag(JBLockdownPolicy.enforce)
+                    Toggle(
+                        isOn: Binding(
+                            get: { model.bypassMarkerFound },
+                            set: { newVal in model.setSelfAppBypass(newVal) }
+                        )
+                    ) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("容器级标记同步 (cpmconfig_ignore)")
+                            Text(model.bypassMarkerFound ? "已写入容器（与安全模式白名单 App 显示同步）" : "未写入容器")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(model.bypassMarkerFound ? .green : .secondary)
+                        }
                     }
-                    .onChange(of: model.config.lockdownGlobalPolicy) { _ in model.commitChange() }
                 }
 
                 Section(
@@ -399,6 +597,12 @@ struct BrowserSettingsSheetView: View {
                         model.statusToast = "已无损脱水 \(count) 个后台标签，内存已释放"
                     }
 
+                    Button("强制全量脱水释放内存（含当前活动页面）") {
+                        let count = model.onDehydrateAllIncludingActive?() ?? 0
+                        model.statusToast = "已强制脱水 \(count) 个标签（含当前页），当前 WebContent 已挂起归零"
+                    }
+                    .foregroundColor(.orange)
+
                     Button("执行内核级无损内存回收 (jetbrowserctl --trim)") {
                         model.onRunKernelMemoryTrim? { summary in
                             model.statusToast = summary
@@ -418,6 +622,18 @@ struct BrowserSettingsSheetView: View {
                     Button("清理默认空间网页缓存（保留 Cookie 登录态）") {
                         model.onClearStandardCache?()
                         model.statusToast = "已清理网页离线与图片缓存"
+                    }
+                    Picker("诊断日志详细程度", selection: Binding(
+                        get: { model.config.effectiveLogLevel },
+                        set: { newLevel in
+                            model.config.effectiveLogLevel = newLevel
+                            JBLogger.shared.setLevel(newLevel)
+                            model.commitChange()
+                        }
+                    )) {
+                        Text("详细诊断（初期推荐）").tag(JBLogLevel.verbose)
+                        Text("标准精简").tag(JBLogLevel.standard)
+                        Text("关闭日志").tag(JBLogLevel.off)
                     }
                     Button("查看运行与诊断日志 (jetbrowser.log)") {
                         JBLogger.shared.readCombinedLogs { txt in
@@ -449,9 +665,33 @@ struct BrowserSettingsSheetView: View {
     }
 }
 
+private struct JBActivityShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let vc = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        if let pop = vc.popoverPresentationController {
+            let scene = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first
+            let anchorView = scene?.windows.first(where: \.isKeyWindow)?.rootViewController?.view
+            pop.sourceView = anchorView
+            if let anchorView = anchorView {
+                pop.sourceRect = CGRect(x: anchorView.bounds.midX, y: 64, width: 1, height: 1)
+            }
+            pop.permittedArrowDirections = []
+        }
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
 private struct DiagnosticLogViewerSheet: View {
     @Binding var logText: String
     @Environment(\.presentationMode) private var presentationMode
+    @State private var exportFileURL: URL? = nil
+    @State private var showExportSheet: Bool = false
 
     var body: some View {
         NavigationView {
@@ -473,6 +713,14 @@ private struct DiagnosticLogViewerSheet: View {
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     HStack(spacing: 12) {
+                        Button("导出") {
+                            JBLogger.shared.exportLogFile { url in
+                                if let url = url {
+                                    exportFileURL = url
+                                    showExportSheet = true
+                                }
+                            }
+                        }
                         Button("复制") {
                             UIPasteboard.general.string = logText
                         }
@@ -480,6 +728,11 @@ private struct DiagnosticLogViewerSheet: View {
                             presentationMode.wrappedValue.dismiss()
                         }
                     }
+                }
+            }
+            .sheet(isPresented: $showExportSheet) {
+                if let url = exportFileURL {
+                    JBActivityShareSheet(items: [url])
                 }
             }
         }

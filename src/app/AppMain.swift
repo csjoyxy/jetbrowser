@@ -9,7 +9,16 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
-        // Apply process-level Lockdown Mode exemption BEFORE any WKWebView / WKProcessPool is created!
+        // Configure persistent HTTP disk/memory cache so Back/Forward & revisited assets never re-download unnecessarily
+        let cacheDir = (JBStoragePaths.effectiveDir() as NSString).appendingPathComponent("HTTPCache")
+        URLCache.shared = URLCache(
+            memoryCapacity: 16 * 1024 * 1024,
+            diskCapacity: 96 * 1024 * 1024,
+            directory: URL(fileURLWithPath: cacheDir, isDirectory: true)
+        )
+        HTTPCookieStorage.shared.cookieAcceptPolicy = .always
+
+        // Apply process-level Lockdown Mode policy BEFORE any WKWebView / WKProcessPool is created!
         let initialConfig = BrowserConfig.load()
         let lockdownMode = JBLockdownPolicy.bridgeOverrideMode(for: initialConfig.lockdownGlobalPolicy)
         _ = JBBridgeSyncProcessLockdownState(lockdownMode)

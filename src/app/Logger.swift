@@ -227,6 +227,40 @@ final class JBLogger {
         }
     }
 
+    func exportLogFile(completion: @escaping (URL?) -> Void) {
+        queue.async {
+            var combined = ""
+            if let prevData = try? Data(contentsOf: URL(fileURLWithPath: JBLogger.prevLogFilePath)),
+               let prevText = String(data: prevData, encoding: .utf8), !prevText.isEmpty {
+                combined += prevText
+            }
+            if let curData = try? Data(contentsOf: URL(fileURLWithPath: JBLogger.logFilePath)),
+               let curText = String(data: curData, encoding: .utf8), !curText.isEmpty {
+                combined += curText
+            }
+            if combined.isEmpty {
+                combined = "(暂无日志)\n"
+            }
+
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.dateFormat = "yyyyMMdd-HHmmss"
+            let fileName = "JetBrowser-log-\(df.string(from: Date())).txt"
+            let exportURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+
+            do {
+                try combined.write(to: exportURL, atomically: true, encoding: .utf8)
+                DispatchQueue.main.async {
+                    completion(exportURL)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    completion(nil)
+                }
+            }
+        }
+    }
+
     static func maskURL(_ url: URL?) -> String {
         guard let url = url else { return "(nil)" }
         let scheme = url.scheme ?? "https"

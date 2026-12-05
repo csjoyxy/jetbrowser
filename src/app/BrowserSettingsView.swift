@@ -665,9 +665,33 @@ struct BrowserSettingsSheetView: View {
     }
 }
 
+private struct JBActivityShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let vc = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        if let pop = vc.popoverPresentationController {
+            let scene = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first
+            let anchorView = scene?.windows.first(where: \.isKeyWindow)?.rootViewController?.view
+            pop.sourceView = anchorView
+            if let anchorView = anchorView {
+                pop.sourceRect = CGRect(x: anchorView.bounds.midX, y: 64, width: 1, height: 1)
+            }
+            pop.permittedArrowDirections = []
+        }
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
 private struct DiagnosticLogViewerSheet: View {
     @Binding var logText: String
     @Environment(\.presentationMode) private var presentationMode
+    @State private var exportFileURL: URL? = nil
+    @State private var showExportSheet: Bool = false
 
     var body: some View {
         NavigationView {
@@ -689,6 +713,14 @@ private struct DiagnosticLogViewerSheet: View {
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     HStack(spacing: 12) {
+                        Button("导出") {
+                            JBLogger.shared.exportLogFile { url in
+                                if let url = url {
+                                    exportFileURL = url
+                                    showExportSheet = true
+                                }
+                            }
+                        }
                         Button("复制") {
                             UIPasteboard.general.string = logText
                         }
@@ -696,6 +728,11 @@ private struct DiagnosticLogViewerSheet: View {
                             presentationMode.wrappedValue.dismiss()
                         }
                     }
+                }
+            }
+            .sheet(isPresented: $showExportSheet) {
+                if let url = exportFileURL {
+                    JBActivityShareSheet(items: [url])
                 }
             }
         }

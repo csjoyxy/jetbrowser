@@ -79,17 +79,23 @@ final class ErrorOverlayView: UIView {
         retryCfg.image = UIImage(systemName: "arrow.clockwise", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .bold))
         retryCfg.imagePadding = 6
         retryCfg.cornerStyle = .capsule
-        retryCfg.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 20, bottom: 10, trailing: 20)
+        retryCfg.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12)
         retryButton.configuration = retryCfg
+        retryButton.titleLabel?.adjustsFontSizeToFitWidth = true
+        retryButton.titleLabel?.minimumScaleFactor = 0.8
+        retryButton.titleLabel?.lineBreakMode = .byTruncatingTail
         retryButton.addTarget(self, action: #selector(retryTapped), for: .touchUpInside)
 
         var extCfg = UIButton.Configuration.tinted()
-        extCfg.title = "外部浏览器打开"
+        extCfg.title = "外部打开"
         extCfg.image = UIImage(systemName: "safari", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold))
         extCfg.imagePadding = 6
         extCfg.cornerStyle = .capsule
-        extCfg.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16)
+        extCfg.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12)
         externalButton.configuration = extCfg
+        externalButton.titleLabel?.adjustsFontSizeToFitWidth = true
+        externalButton.titleLabel?.minimumScaleFactor = 0.8
+        externalButton.titleLabel?.lineBreakMode = .byTruncatingTail
         externalButton.addTarget(self, action: #selector(externalTapped), for: .touchUpInside)
 
         var startCfg = UIButton.Configuration.plain()
@@ -98,9 +104,11 @@ final class ErrorOverlayView: UIView {
         startButton.addTarget(self, action: #selector(startTapped), for: .touchUpInside)
 
         let rowBtns = UIStackView(arrangedSubviews: [retryButton, externalButton])
+        rowBtns.translatesAutoresizingMaskIntoConstraints = false
         rowBtns.axis = .horizontal
+        rowBtns.distribution = .fillEqually
         rowBtns.spacing = 10
-        rowBtns.alignment = .center
+        rowBtns.alignment = .fill
 
         let vStack = UIStackView(arrangedSubviews: [rowBtns, startButton])
         vStack.translatesAutoresizingMaskIntoConstraints = false
@@ -145,7 +153,9 @@ final class ErrorOverlayView: UIView {
             detailLabel.trailingAnchor.constraint(equalTo: glassCard.contentView.trailingAnchor, constant: -20),
 
             vStack.topAnchor.constraint(equalTo: detailLabel.bottomAnchor, constant: 20),
-            vStack.centerXAnchor.constraint(equalTo: glassCard.contentView.centerXAnchor),
+            vStack.leadingAnchor.constraint(equalTo: glassCard.contentView.leadingAnchor, constant: 16),
+            vStack.trailingAnchor.constraint(equalTo: glassCard.contentView.trailingAnchor, constant: -16),
+            rowBtns.widthAnchor.constraint(equalTo: vStack.widthAnchor),
             vStack.bottomAnchor.constraint(equalTo: glassCard.contentView.bottomAnchor, constant: -18)
         ])
     }

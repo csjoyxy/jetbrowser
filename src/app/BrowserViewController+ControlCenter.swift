@@ -34,9 +34,6 @@ extension BrowserViewController {
         let buildPrimaryChips: () -> [JBGlassChipItem] = { [weak self] in
             guard let self = self, isHTTPPage else { return [] }
             var result: [JBGlassChipItem] = []
-            if self.config.siteOverrides[host]?.liteModeEnabled == true {
-                result.append(JBGlassChipItem(symbol: "leaf.fill", text: "精简", tint: .systemGreen))
-            }
             let curUA = WebCompatEngine.effectiveUAMode(
                 forURL: liveURLStr,
                 defaultMode: self.config.defaultUAMode,
@@ -115,9 +112,6 @@ extension BrowserViewController {
             let chipCount = buildPrimaryChips().count
             let siteStatus: String = {
                 if !isHTTPPage { return "仅网页可用" }
-                if self.config.siteOverrides[host]?.liteModeEnabled == true {
-                    return chipCount > 1 ? "精简+\(chipCount - 1)" : "精简模式"
-                }
                 return chipCount > 0 ? "\(chipCount) 项已启用" : "默认"
             }()
 
@@ -181,7 +175,6 @@ extension BrowserViewController {
             subtitle: host
         ) { [weak self] in
             guard let self = self else { return [] }
-            let liteOn = (self.config.siteOverrides[host]?.liteModeEnabled == true)
             let curUA = WebCompatEngine.effectiveUAMode(
                 forURL: liveURLStr,
                 defaultMode: self.config.defaultUAMode,
@@ -200,15 +193,6 @@ extension BrowserViewController {
             let compatEnabled = (self.config.siteOverrides[host]?.webCompatDisabled != true)
 
             let displayAndPerfGroup: [JBGlassRowItem] = [
-                JBGlassRowItem(
-                    symbol: "leaf.fill",
-                    tint: .systemGreen,
-                    title: "省内存精简模式（Lite Mode）",
-                    toggleState: liteOn,
-                    dismissesSheet: false
-                ) { [weak self] in
-                    self?.toggleSiteLiteMode(host: host)
-                },
                 JBGlassRowItem(
                     symbol: "desktopcomputer",
                     tint: .systemIndigo,
@@ -458,42 +442,6 @@ extension BrowserViewController {
             injectConfiguredScriptsAndRules(into: wv.configuration.userContentController, forURL: wv.url?.absoluteString)
             wv.reload()
         }
-    }
-
-    private func toggleSiteLiteMode(host: String) {
-        guard !host.isEmpty else { return }
-        var ov = config.siteOverrides[host] ?? SitePolicyOverride()
-        let nextEnabled = !(ov.liteModeEnabled == true)
-        ov.liteModeEnabled = nextEnabled ? true : nil
-        config.siteOverrides[host] = ov.isDefault ? nil : ov
-        config.save()
-        refreshAddressBarState()
-
-        let domJS = SiteLiteModeEngine.liveToggleJavaScript(enabled: nextEnabled)
-        let applyToTargets: () -> Void = { [weak self] in
-            guard let self = self else { return }
-            for (tid, wv) in self.webViews {
-                let tabURL = self.config.tabs.first(where: { $0.id == tid }).flatMap { URL(string: $0.urlString) }
-                if let u = wv.url ?? tabURL, JBURLHelper.hostKey(u.absoluteString) == host {
-                    wv.evaluateJavaScript(domJS, in: nil, in: .page, completionHandler: nil)
-                    self.injectConfiguredScriptsAndRules(into: wv.configuration.userContentController, forURL: u.absoluteString)
-                    wv.reload()
-                }
-            }
-        }
-        if nextEnabled && SiteLiteModeEngine.shared.cachedRuleList == nil {
-            SiteLiteModeEngine.shared.prepareRuleList { _ in
-                applyToTargets()
-            }
-        } else {
-            applyToTargets()
-        }
-        JBToastBanner.show(
-            in: view,
-            message: nextEnabled ? "已开启 \(host) 省内存精简模式" : "已关闭 \(host) 精简模式",
-            symbol: "leaf.fill",
-            tint: nextEnabled ? .systemGreen : .secondaryLabel
-        )
     }
 
     private func toggleSiteWebCompat(host: String) {

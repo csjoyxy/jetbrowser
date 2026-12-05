@@ -518,7 +518,6 @@ struct SitePolicyOverride: Codable, Equatable {
     var allowPopups: Bool? = nil
     var autoTranslate: Bool? = nil
     var pageZoomPercent: Int? = nil
-    var liteModeEnabled: Bool? = nil
 
     var isDefault: Bool {
         uaMode == "inherit"
@@ -528,7 +527,6 @@ struct SitePolicyOverride: Codable, Equatable {
             && (allowPopups ?? false) == false
             && (autoTranslate ?? false) == false
             && (pageZoomPercent == nil || pageZoomPercent == 100)
-            && (liteModeEnabled ?? false) == false
     }
 }
 

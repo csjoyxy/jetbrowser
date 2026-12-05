@@ -252,10 +252,9 @@ extension BrowserViewController:
                 if !targetHost.isEmpty && targetHost != curHost {
                     injectConfiguredScriptsAndRules(into: webView.configuration.userContentController, forURL: url.absoluteString)
                 }
-                let liteOn = SiteLiteModeEngine.isLiteModeActive(forURL: url.absoluteString, siteOverrides: config.siteOverrides)
                 JBLogVerbose(
                     "NAV",
-                    "url=\(JBLogger.maskURL(url)) ua=\(uaMode.rawValue) lockdown=\(enforceLockdown) compat=\(config.webCompatEnabled) lite=\(liteOn) exp=\(config.unlockExperimentalWebKit)"
+                    "url=\(JBLogger.maskURL(url)) ua=\(uaMode.rawValue) lockdown=\(enforceLockdown) compat=\(config.webCompatEnabled) exp=\(config.unlockExperimentalWebKit)"
                 )
             }
         }

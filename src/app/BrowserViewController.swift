@@ -430,8 +430,9 @@ final class BrowserViewController: UIViewController,
         DOMPurifier.shared.prepareRuleList { [weak self] _ in
             self?.refreshRuleListsOnLiveWebViews()
         }
-        SiteLiteModeEngine.shared.prepareRuleList { [weak self] _ in
-            self?.refreshRuleListsOnLiveWebViews()
+        if let store = WKContentRuleListStore.default() {
+            store.removeContentRuleList(forIdentifier: "jb_site_lite_mode_v1") { _ in }
+            store.removeContentRuleList(forIdentifier: "jb_site_lite_mode_v2") { _ in }
         }
 
         applyAppearanceStyle()
@@ -1194,13 +1195,6 @@ final class BrowserViewController: UIViewController,
                siteOverrides: config.siteOverrides
            ) {
             ucc.add(ruleList)
-        }
-
-        if SiteLiteModeEngine.isLiteModeActive(forURL: urlString, siteOverrides: config.siteOverrides) {
-            ucc.addUserScript(SiteLiteModeEngine.makeLiteModeUserScript())
-            if let liteRuleList = SiteLiteModeEngine.shared.cachedRuleList {
-                ucc.add(liteRuleList)
-            }
         }
     }
 

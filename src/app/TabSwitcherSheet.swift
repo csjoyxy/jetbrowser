@@ -189,8 +189,11 @@ final class TabCardCell: UICollectionViewCell {
     private let topStrip = UIView()
     private let miniAvatar = JBSquircleAvatarView(frame: .zero)
     private let titleLabel = UILabel()
+    private let lockBadge = UIImageView()
     private let pinBadge = UIImageView()
     private let closeButton = UIButton(type: .system)
+    private var titleTrailingToRightAction: NSLayoutConstraint!
+    private var titleTrailingToLockBadge: NSLayoutConstraint!
 
     // Webpage Preview Viewport (Top-Aligned Retina Thumbnail or Clean Fallback Poster)
     let previewViewport = UIView()
@@ -253,6 +256,16 @@ final class TabCardCell: UICollectionViewCell {
         titleLabel.textColor = .label
         titleLabel.lineBreakMode = .byTruncatingTail
         topStrip.addSubview(titleLabel)
+
+        lockBadge.translatesAutoresizingMaskIntoConstraints = false
+        lockBadge.image = UIImage(
+            systemName: "lock.fill",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .bold)
+        )
+        lockBadge.tintColor = .systemTeal
+        lockBadge.contentMode = .scaleAspectFit
+        lockBadge.isHidden = true
+        topStrip.addSubview(lockBadge)
 
         pinBadge.translatesAutoresizingMaskIntoConstraints = false
         pinBadge.image = UIImage(
@@ -346,6 +359,8 @@ final class TabCardCell: UICollectionViewCell {
 
         let initialImgH = previewImageView.heightAnchor.constraint(equalTo: previewViewport.heightAnchor)
         previewHeightConstraint = initialImgH
+        titleTrailingToRightAction = titleLabel.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -4)
+        titleTrailingToLockBadge = titleLabel.trailingAnchor.constraint(equalTo: lockBadge.leadingAnchor, constant: -4)
 
         NSLayoutConstraint.activate([
             shadowContainer.topAnchor.constraint(equalTo: contentView.topAnchor),
@@ -378,8 +393,13 @@ final class TabCardCell: UICollectionViewCell {
             pinBadge.widthAnchor.constraint(equalToConstant: 15),
             pinBadge.heightAnchor.constraint(equalToConstant: 15),
 
+            lockBadge.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -4),
+            lockBadge.centerYAnchor.constraint(equalTo: topStrip.centerYAnchor),
+            lockBadge.widthAnchor.constraint(equalToConstant: 14),
+            lockBadge.heightAnchor.constraint(equalToConstant: 14),
+
             titleLabel.leadingAnchor.constraint(equalTo: miniAvatar.trailingAnchor, constant: 5.5),
-            titleLabel.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -4),
+            titleTrailingToRightAction,
             titleLabel.centerYAnchor.constraint(equalTo: topStrip.centerYAnchor),
 
             sep.topAnchor.constraint(equalTo: topStrip.bottomAnchor),
@@ -439,6 +459,10 @@ final class TabCardCell: UICollectionViewCell {
         let domain = tab.isStartPage ? "起始页" : JBURLHelper.displayDomain(tab.urlString)
         let displayTitle = tab.title.isEmpty ? domain : tab.title
         titleLabel.text = displayTitle
+        let showLock = !tab.isStartPage && tab.keepAliveLocked
+        lockBadge.isHidden = !showLock
+        titleTrailingToRightAction.isActive = !showLock
+        titleTrailingToLockBadge.isActive = showLock
         pinBadge.isHidden = !tab.isPinned
         closeButton.isHidden = tab.isPinned
 
@@ -696,6 +720,7 @@ final class TabSwitcherSheet: UIViewController,
     var onSelectTab: ((TabItem) -> Void)?
     var onCloseTab: ((String) -> Void)?
     var onTogglePinTab: ((String) -> Void)?
+    var onToggleBackgroundLockTab: ((String) -> Void)?
     var onDehydrateTab: ((String) -> Void)?
     var onDehydrateAllTabs: (() -> Void)?
     var onCloseAllUnpinnedInSpace: ((BrowserSpace) -> Void)?
@@ -1212,6 +1237,15 @@ final class TabSwitcherSheet: UIViewController,
                 self?.onTogglePinTab?(tab.id)
                 self?.reloadSpaceTabs()
             })
+
+            if !tab.isStartPage {
+                let lockTitle = tab.keepAliveLocked ? "取消后台锁定" : "后台锁定（防杀保活）"
+                let lockIcon = tab.keepAliveLocked ? "lock.open" : "lock.fill"
+                actions.append(UIAction(title: lockTitle, image: UIImage(systemName: lockIcon)) { _ in
+                    self?.onToggleBackgroundLockTab?(tab.id)
+                    self?.reloadSpaceTabs()
+                })
+            }
 
             if !tab.isStartPage && isLive {
                 actions.append(UIAction(title: "立即强制脱水（释放内存）", image: UIImage(systemName: "moon.zzz.fill")) { _ in

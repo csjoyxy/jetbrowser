@@ -534,9 +534,15 @@ struct TabItem: Identifiable, Codable, Equatable {
     var title: String
     var urlString: String
     var isPinned: Bool
+    var isBackgroundLocked: Bool?
     var isHibernated: Bool
     var scrollYRatio: Double
     var lastActiveAt: TimeInterval
+
+    var keepAliveLocked: Bool {
+        get { isBackgroundLocked == true }
+        set { isBackgroundLocked = newValue ? true : nil }
+    }
 
     init(
         id: String = UUID().uuidString,
@@ -544,6 +550,7 @@ struct TabItem: Identifiable, Codable, Equatable {
         title: String = "起始页",
         urlString: String = "",
         isPinned: Bool = false,
+        isBackgroundLocked: Bool? = nil,
         isHibernated: Bool = false,
         scrollYRatio: Double = 0.0,
         lastActiveAt: TimeInterval = Date().timeIntervalSince1970
@@ -553,6 +560,7 @@ struct TabItem: Identifiable, Codable, Equatable {
         self.title = title
         self.urlString = JBURLHelper.sanitizePersistedURL(urlString)
         self.isPinned = isPinned
+        self.isBackgroundLocked = isBackgroundLocked
         self.isHibernated = isHibernated
         self.scrollYRatio = min(1.0, max(0.0, scrollYRatio))
         self.lastActiveAt = lastActiveAt

@@ -1496,27 +1496,43 @@ final class BrowserViewController: UIViewController,
     private func dehydrateAllBackgroundTabs(includePinned: Bool) -> Int {
         let activeId = currentTab?.id
         var count = 0
+        var hasKeptLocked = false
         for tab in config.tabs {
             if tab.id == activeId { continue }
             if tab.isPinned && !includePinned { continue }
+            if tab.keepAliveLocked {
+                if webViews[tab.id] != nil { hasKeptLocked = true }
+                continue
+            }
             if dehydrateTab(id: tab.id, reason: "manual_or_batch", allowActive: false) {
                 count += 1
             }
         }
         JBBridgeReleaseHostMemory()
+        if hasKeptLocked {
+            JBBridgeReleaseMallocPressure()
+        }
         return count
     }
 
     @discardableResult
     private func dehydrateAllTabsIncludingActive() -> Int {
         var count = 0
-        let ids = config.tabs.map(\.id)
-        for tid in ids {
-            if dehydrateTab(id: tid, reason: "manual_force_all", allowActive: true) {
+        var hasKeptLocked = false
+        let snapshotTabs = config.tabs
+        for tab in snapshotTabs {
+            if tab.keepAliveLocked {
+                if webViews[tab.id] != nil { hasKeptLocked = true }
+                continue
+            }
+            if dehydrateTab(id: tab.id, reason: "manual_force_all", allowActive: true) {
                 count += 1
             }
         }
         JBBridgeReleaseHostMemory()
+        if hasKeptLocked {
+            JBBridgeReleaseMallocPressure()
+        }
         TabSnapshotStore.shared.purgeMemoryCache()
         renderActiveTab(keepHibernatedStandby: true)
         refreshAddressBarState()
@@ -1541,7 +1557,7 @@ final class BrowserViewController: UIViewController,
         var dehydratedAny = false
 
         for tab in config.tabs {
-            if tab.id == activeId || tab.isPinned || tab.isStartPage { continue }
+            if tab.id == activeId || tab.isPinned || tab.keepAliveLocked || tab.isStartPage { continue }
             if webViews[tab.id] != nil && (now - tab.lastActiveAt) >= threshold {
                 if dehydrateTab(id: tab.id, reason: "idle_\(mins)m") {
                     dehydratedAny = true
@@ -1557,6 +1573,16 @@ final class BrowserViewController: UIViewController,
         var specs: [String] = ["\(getpid()):\(config.targetJetsamBand)"]
         var seen: Set<pid_t> = [getpid()]
         if let wv = currentWebView {
+            for p in [
+                JBBridgeWebViewContentPID(wv),
+                JBBridgeWebViewNetworkingPID(wv),
+                JBBridgeWebViewGPUPID(wv)
+            ] where p > 0 && seen.insert(p).inserted {
+                specs.append("\(p):\(config.targetJetsamBand)")
+            }
+        }
+        for tab in config.tabs where tab.keepAliveLocked {
+            guard let wv = webViews[tab.id] else { continue }
             for p in [
                 JBBridgeWebViewContentPID(wv),
                 JBBridgeWebViewNetworkingPID(wv),
@@ -1610,9 +1636,9 @@ final class BrowserViewController: UIViewController,
 
     @objc private func handleMemoryWarning() {
         let activeId = currentTab?.id
-        // Sort background non-pinned live tabs oldest-first (LRU eviction)
+        // Sort background non-pinned, non-locked live tabs oldest-first (LRU eviction)
         let candidates = config.tabs
-            .filter { $0.id != activeId && !$0.isPinned && webViews[$0.id] != nil }
+            .filter { $0.id != activeId && !$0.isPinned && !$0.keepAliveLocked && webViews[$0.id] != nil }
             .sorted { $0.lastActiveAt < $1.lastActiveAt }
 
         var count = 0
@@ -1623,6 +1649,7 @@ final class BrowserViewController: UIViewController,
         }
         TabSnapshotStore.shared.purgeMemoryCache()
         JBBridgeReleaseHostMemory()
+        JBBridgeReleaseMallocPressure()
         let specs = collectActivePIDSpecs()
         DispatchQueue.global(qos: .utility).async {
             var args = ["--trim", "deep"]
@@ -1867,6 +1894,23 @@ final class BrowserViewController: UIViewController,
             guard let self = self, let idx = self.config.tabs.firstIndex(where: { $0.id == id }) else { return }
             self.config.tabs[idx].isPinned.toggle()
             self.config.save()
+        }
+        sheet.onToggleBackgroundLockTab = { [weak self, weak sheet] id in
+            guard let self = self,
+                  let idx = self.config.tabs.firstIndex(where: { $0.id == id }),
+                  !self.config.tabs[idx].isStartPage else { return }
+            self.config.tabs[idx].keepAliveLocked.toggle()
+            let locked = self.config.tabs[idx].keepAliveLocked
+            self.config.save()
+            if locked && self.config.jetsamBgGuardEnabled {
+                self.applyForegroundJetsamProtectionSoon()
+            }
+            JBToastBanner.show(
+                in: sheet?.view ?? self.view,
+                message: locked ? "已后台锁定（防杀保活）" : "已取消后台锁定",
+                symbol: locked ? "lock.fill" : "lock.open",
+                tint: locked ? .systemTeal : .secondaryLabel
+            )
         }
         sheet.onDehydrateTab = { [weak self, weak sheet] id in
             guard let self = self else { return }

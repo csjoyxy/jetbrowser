@@ -246,9 +246,15 @@ extension BrowserViewController:
             JBBridgeApplyWebpageLockdownPreference(preferences, enforceLockdown)
 
             if (navigationAction.targetFrame?.isMainFrame ?? true) && (scheme == "http" || scheme == "https") {
+                let targetHost = JBURLHelper.hostKey(url.absoluteString)
+                let curHost = JBURLHelper.hostKey(webView.url?.absoluteString)
+                if !targetHost.isEmpty && targetHost != curHost {
+                    injectConfiguredScriptsAndRules(into: webView.configuration.userContentController, forURL: url.absoluteString)
+                }
+                let liteOn = SiteLiteModeEngine.isLiteModeActive(forURL: url.absoluteString, siteOverrides: config.siteOverrides)
                 JBLogVerbose(
                     "NAV",
-                    "url=\(JBLogger.maskURL(url)) ua=\(uaMode.rawValue) lockdown=\(enforceLockdown) compat=\(config.webCompatEnabled) exp=\(config.unlockExperimentalWebKit)"
+                    "url=\(JBLogger.maskURL(url)) ua=\(uaMode.rawValue) lockdown=\(enforceLockdown) compat=\(config.webCompatEnabled) lite=\(liteOn) exp=\(config.unlockExperimentalWebKit)"
                 )
             }
         }

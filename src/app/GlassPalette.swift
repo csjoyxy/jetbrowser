@@ -325,14 +325,24 @@ struct JBGlassRowItem {
     var isSelected: Bool = false
     var isDestructive: Bool = false
     var showsChevron: Bool = false
+    var isEnabled: Bool = true
+    var toggleState: Bool? = nil
+    var dismissesSheet: Bool = true
+    var opensSecondaryPage: Bool = false
     let action: () -> Void
 }
 
-struct JBGlassPageZoomItem {
-    let initialPercent: Int
-    var isEnabled: Bool = true
-    let onStep: (Int) -> Int
-    let onReset: () -> Int
+struct JBGlassQuickToolItem {
+    let symbol: String
+    let title: String
+    var tint: UIColor = .systemBlue
+    let action: () -> Void
+}
+
+struct JBGlassSecondaryPage {
+    let title: String
+    var subtitle: String = ""
+    let sectionsProvider: () -> [[JBGlassRowItem]]
 }
 
 private final class JBGlassTileControl: UIControl {
@@ -349,6 +359,7 @@ private final class JBGlassTileControl: UIControl {
         layer.cornerRadius = 16
         layer.cornerCurve = .continuous
         isEnabled = item.isEnabled
+        isUserInteractionEnabled = item.isEnabled
         itemRole = JBGlassPalette.role(for: item.tint)
         itemActive = item.isActive
         tapAction = { onInvoke(item.action) }
@@ -441,12 +452,18 @@ private final class JBGlassTileControl: UIControl {
 }
 
 private final class JBGlassRowControl: UIControl {
-    private var tapAction: (() -> Void)?
+    private let item: JBGlassRowItem
+    private let invokeHandler: (JBGlassRowItem) -> Void
+    private var switchControl: UISwitch?
 
-    init(item: JBGlassRowItem, showBottomSeparator: Bool, onInvoke: @escaping (@escaping () -> Void) -> Void) {
+    init(item: JBGlassRowItem, showBottomSeparator: Bool, onInvoke: @escaping (JBGlassRowItem) -> Void) {
+        self.item = item
+        self.invokeHandler = onInvoke
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
-        tapAction = { onInvoke(item.action) }
+        isEnabled = item.isEnabled
+        isUserInteractionEnabled = item.isEnabled
+        alpha = item.isEnabled ? 1.0 : 0.42
 
         let badge = UIView()
         badge.translatesAutoresizingMaskIntoConstraints = false
@@ -484,7 +501,7 @@ private final class JBGlassRowControl: UIControl {
         rightStack.axis = .horizontal
         rightStack.alignment = .center
         rightStack.spacing = 6
-        rightStack.isUserInteractionEnabled = false
+        rightStack.isUserInteractionEnabled = (item.toggleState != nil)
         addSubview(rightStack)
 
         if !item.trailingText.isEmpty {
@@ -492,12 +509,24 @@ private final class JBGlassRowControl: UIControl {
             trail.text = item.trailingText
             trail.font = .systemFont(ofSize: 12.5, weight: .medium)
             trail.textColor = .secondaryLabel
+            trail.isUserInteractionEnabled = false
             trail.setContentHuggingPriority(.required, for: .horizontal)
             trail.setContentCompressionResistancePriority(.required, for: .horizontal)
             rightStack.addArrangedSubview(trail)
         }
 
-        if item.isSelected {
+        if let toggleVal = item.toggleState {
+            let sw = UISwitch()
+            sw.isOn = toggleVal
+            sw.isEnabled = item.isEnabled
+            sw.onTintColor = item.tint
+            sw.transform = CGAffineTransform(scaleX: 0.82, y: 0.82)
+            sw.addTarget(self, action: #selector(handleSwitchChanged), for: .valueChanged)
+            sw.setContentHuggingPriority(.required, for: .horizontal)
+            sw.setContentCompressionResistancePriority(.required, for: .horizontal)
+            rightStack.addArrangedSubview(sw)
+            switchControl = sw
+        } else if item.isSelected {
             let check = UIImageView(
                 image: UIImage(
                     systemName: "checkmark.circle.fill",
@@ -506,10 +535,11 @@ private final class JBGlassRowControl: UIControl {
             )
             check.tintColor = .systemBlue
             check.contentMode = .scaleAspectFit
+            check.isUserInteractionEnabled = false
             check.setContentHuggingPriority(.required, for: .horizontal)
             check.setContentCompressionResistancePriority(.required, for: .horizontal)
             rightStack.addArrangedSubview(check)
-        } else if item.showsChevron {
+        } else if item.showsChevron || item.opensSecondaryPage {
             let chev = UIImageView(
                 image: UIImage(
                     systemName: "chevron.right",
@@ -518,6 +548,7 @@ private final class JBGlassRowControl: UIControl {
             )
             chev.tintColor = .tertiaryLabel
             chev.contentMode = .scaleAspectFit
+            chev.isUserInteractionEnabled = false
             chev.setContentHuggingPriority(.required, for: .horizontal)
             chev.setContentCompressionResistancePriority(.required, for: .horizontal)
             rightStack.addArrangedSubview(chev)
@@ -570,190 +601,83 @@ private final class JBGlassRowControl: UIControl {
 
     @objc private func handleTap() {
         UISelectionFeedbackGenerator().selectionChanged()
-        tapAction?()
+        if let sw = switchControl {
+            sw.setOn(!sw.isOn, animated: true)
+        }
+        invokeHandler(item)
+    }
+
+    @objc private func handleSwitchChanged() {
+        UISelectionFeedbackGenerator().selectionChanged()
+        invokeHandler(item)
     }
 }
 
-private final class JBGlassPageZoomRowView: UIView {
-    private let item: JBGlassPageZoomItem
-    private var currentPercent: Int
+private final class JBGlassQuickToolControl: UIControl {
+    private let tapAction: () -> Void
 
-    private let titleLabel = UILabel()
-    private let pillContainer = UIView()
-    private let smallButton = UIButton(type: .system)
-    private let resetButton = UIButton(type: .system)
-    private let largeButton = UIButton(type: .system)
-    private let div1 = UIView()
-    private let div2 = UIView()
-
-    init(item: JBGlassPageZoomItem, showBottomSeparator: Bool) {
-        self.item = item
-        self.currentPercent = item.initialPercent
+    init(item: JBGlassQuickToolItem, onInvoke: @escaping (@escaping () -> Void) -> Void) {
+        self.tapAction = { onInvoke(item.action) }
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
 
-        let badge = UIView()
-        badge.translatesAutoresizingMaskIntoConstraints = false
-        badge.layer.cornerRadius = 8
-        badge.layer.cornerCurve = .continuous
-        let fgColor = JBGlassPalette.foreground(for: .cobalt)
-        badge.backgroundColor = JBGlassPalette.chipFill(for: .cobalt)
-        badge.isUserInteractionEnabled = false
-        addSubview(badge)
+        let role = JBGlassPalette.role(for: item.tint)
+        let fg = JBGlassPalette.foreground(for: role)
 
         let iconView = UIImageView()
         iconView.translatesAutoresizingMaskIntoConstraints = false
-        let cfg = UIImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
-        iconView.image = UIImage(systemName: "textformat.size", withConfiguration: cfg)
-        iconView.tintColor = fgColor
+        iconView.image = UIImage(
+            systemName: item.symbol,
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 15.5, weight: .semibold)
+        )
+        iconView.tintColor = fg
         iconView.contentMode = .scaleAspectFit
-        badge.addSubview(iconView)
+        iconView.isUserInteractionEnabled = false
 
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.text = "页面缩放"
-        titleLabel.font = .systemFont(ofSize: 14.5, weight: .medium)
-        titleLabel.textColor = item.isEnabled ? .label : .secondaryLabel
-        titleLabel.numberOfLines = 1
-        titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        addSubview(titleLabel)
+        let lbl = UILabel()
+        lbl.translatesAutoresizingMaskIntoConstraints = false
+        lbl.text = item.title
+        lbl.font = .systemFont(ofSize: 11, weight: .medium)
+        lbl.textColor = .label
+        lbl.textAlignment = .center
+        lbl.lineBreakMode = .byTruncatingTail
+        lbl.isUserInteractionEnabled = false
 
-        pillContainer.translatesAutoresizingMaskIntoConstraints = false
-        pillContainer.layer.cornerRadius = 10
-        pillContainer.layer.cornerCurve = .continuous
-        pillContainer.clipsToBounds = true
-        addSubview(pillContainer)
+        let vStack = UIStackView(arrangedSubviews: [iconView, lbl])
+        vStack.translatesAutoresizingMaskIntoConstraints = false
+        vStack.axis = .vertical
+        vStack.alignment = .center
+        vStack.spacing = 4
+        vStack.isUserInteractionEnabled = false
+        addSubview(vStack)
 
-        smallButton.translatesAutoresizingMaskIntoConstraints = false
-        smallButton.setTitle("小", for: .normal)
-        smallButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
-        smallButton.setTitleColor(.label, for: .normal)
-        smallButton.setTitleColor(.tertiaryLabel, for: .disabled)
-        smallButton.addTarget(self, action: #selector(handleSmallerTap), for: .touchUpInside)
-
-        resetButton.translatesAutoresizingMaskIntoConstraints = false
-        resetButton.titleLabel?.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
-        resetButton.setTitleColor(.label, for: .normal)
-        resetButton.setTitleColor(.tertiaryLabel, for: .disabled)
-        resetButton.addTarget(self, action: #selector(handleResetTap), for: .touchUpInside)
-
-        largeButton.translatesAutoresizingMaskIntoConstraints = false
-        largeButton.setTitle("大", for: .normal)
-        largeButton.titleLabel?.font = .systemFont(ofSize: 15.5, weight: .semibold)
-        largeButton.setTitleColor(.label, for: .normal)
-        largeButton.setTitleColor(.tertiaryLabel, for: .disabled)
-        largeButton.addTarget(self, action: #selector(handleLargerTap), for: .touchUpInside)
-
-        for div in [div1, div2] {
-            div.translatesAutoresizingMaskIntoConstraints = false
-            div.isUserInteractionEnabled = false
-        }
-
-        let segStack = UIStackView(arrangedSubviews: [smallButton, div1, resetButton, div2, largeButton])
-        segStack.translatesAutoresizingMaskIntoConstraints = false
-        segStack.axis = .horizontal
-        segStack.alignment = .fill
-        segStack.spacing = 0
-        pillContainer.addSubview(segStack)
-
-        let px = 1.0 / UIScreen.main.scale
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 48),
-            badge.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 13),
-            badge.centerYAnchor.constraint(equalTo: centerYAnchor),
-            badge.widthAnchor.constraint(equalToConstant: 29),
-            badge.heightAnchor.constraint(equalToConstant: 29),
-
-            iconView.centerXAnchor.constraint(equalTo: badge.centerXAnchor),
-            iconView.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
-
-            titleLabel.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 11),
-            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: pillContainer.leadingAnchor, constant: -8),
-
-            pillContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -13),
-            pillContainer.centerYAnchor.constraint(equalTo: centerYAnchor),
-            pillContainer.heightAnchor.constraint(equalToConstant: 32),
-
-            segStack.topAnchor.constraint(equalTo: pillContainer.topAnchor),
-            segStack.bottomAnchor.constraint(equalTo: pillContainer.bottomAnchor),
-            segStack.leadingAnchor.constraint(equalTo: pillContainer.leadingAnchor),
-            segStack.trailingAnchor.constraint(equalTo: pillContainer.trailingAnchor),
-
-            smallButton.widthAnchor.constraint(equalToConstant: 46),
-            div1.widthAnchor.constraint(equalToConstant: px),
-            resetButton.widthAnchor.constraint(equalToConstant: 58),
-            div2.widthAnchor.constraint(equalToConstant: px),
-            largeButton.widthAnchor.constraint(equalToConstant: 46)
+            heightAnchor.constraint(equalToConstant: 56),
+            iconView.heightAnchor.constraint(equalToConstant: 19),
+            vStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            vStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            vStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4)
         ])
 
-        if showBottomSeparator {
-            let sep = UIView()
-            sep.translatesAutoresizingMaskIntoConstraints = false
-            sep.backgroundColor = UIColor.separator.withAlphaComponent(0.36)
-            sep.isUserInteractionEnabled = false
-            addSubview(sep)
-            NSLayoutConstraint.activate([
-                sep.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-                sep.trailingAnchor.constraint(equalTo: trailingAnchor),
-                sep.bottomAnchor.constraint(equalTo: bottomAnchor),
-                sep.heightAnchor.constraint(equalToConstant: px)
-            ])
-        }
-
-        refreshState()
+        addTarget(self, action: #selector(handleTap), for: .touchUpInside)
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
-        super.traitCollectionDidChange(previousTraitCollection)
-        refreshState()
+    override var isHighlighted: Bool {
+        didSet {
+            UIView.animate(withDuration: 0.12) {
+                self.alpha = self.isHighlighted ? 0.55 : 1.0
+                self.transform = self.isHighlighted ? CGAffineTransform(scaleX: 0.95, y: 0.95) : .identity
+            }
+        }
     }
 
-    private func refreshState() {
-        let isDark = (traitCollection.userInterfaceStyle == .dark)
-        pillContainer.backgroundColor = UIColor.tertiarySystemFill.withAlphaComponent(isDark ? 0.55 : 0.72)
-        pillContainer.layer.borderWidth = 1.0 / UIScreen.main.scale
-        pillContainer.layer.borderColor = UIColor.separator.withAlphaComponent(0.32).cgColor
-        div1.backgroundColor = UIColor.separator.withAlphaComponent(0.38)
-        div2.backgroundColor = UIColor.separator.withAlphaComponent(0.38)
-
-        let enabled = item.isEnabled
-        let isCustom = (currentPercent != 100)
-        resetButton.setTitle("\(currentPercent)%", for: .normal)
-        resetButton.titleLabel?.font = .monospacedDigitSystemFont(ofSize: 13, weight: isCustom ? .bold : .semibold)
-        resetButton.setTitleColor(isCustom ? JBGlassPalette.foreground(for: .cobalt) : .label, for: .normal)
-        resetButton.backgroundColor = isCustom ? JBGlassPalette.chipFill(for: .cobalt) : .clear
-
-        let canShrink = enabled && currentPercent > 50
-        let canGrow = enabled && currentPercent < 150
-        smallButton.isEnabled = canShrink
-        smallButton.alpha = canShrink ? 1.0 : 0.35
-        largeButton.isEnabled = canGrow
-        largeButton.alpha = canGrow ? 1.0 : 0.35
-        resetButton.isEnabled = enabled
-        resetButton.alpha = enabled ? 1.0 : 0.35
-    }
-
-    @objc private func handleSmallerTap() {
-        UISelectionFeedbackGenerator().selectionChanged()
-        currentPercent = item.onStep(-1)
-        refreshState()
-    }
-
-    @objc private func handleResetTap() {
-        UISelectionFeedbackGenerator().selectionChanged()
-        currentPercent = item.onReset()
-        refreshState()
-    }
-
-    @objc private func handleLargerTap() {
-        UISelectionFeedbackGenerator().selectionChanged()
-        currentPercent = item.onStep(1)
-        refreshState()
+    @objc private func handleTap() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        tapAction()
     }
 }
 
@@ -768,12 +692,20 @@ final class JBGlassSheetController: UIViewController {
     private let sheetSubtitle: String
     private let chips: [JBGlassChipItem]
     private let tiles: [JBGlassTileItem]
-    private let pageZoomItem: JBGlassPageZoomItem?
+    private let quickTools: [JBGlassQuickToolItem]
     private let sections: [[JBGlassRowItem]]
+    private let primaryChipsProvider: (() -> [JBGlassChipItem])?
+    private let primarySectionsProvider: (() -> [[JBGlassRowItem]])?
+    private let secondaryPage: JBGlassSecondaryPage?
+
+    private var isShowingSecondary = false
 
     private let dimView = UIView()
     private let shadowWrap = UIView()
     private let glassCard = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
+    private let headerHostView = UIView()
+    private let scrollView = UIScrollView()
+    private let bodyStack = UIStackView()
     private var cardBottomConstraint: NSLayoutConstraint!
     private var didAnimateIn = false
     private var isDismissingSheet = false
@@ -784,16 +716,22 @@ final class JBGlassSheetController: UIViewController {
         subtitle: String = "",
         chips: [JBGlassChipItem] = [],
         tiles: [JBGlassTileItem] = [],
-        pageZoomItem: JBGlassPageZoomItem? = nil,
-        sections: [[JBGlassRowItem]]
+        quickTools: [JBGlassQuickToolItem] = [],
+        sections: [[JBGlassRowItem]],
+        primaryChipsProvider: (() -> [JBGlassChipItem])? = nil,
+        primarySectionsProvider: (() -> [[JBGlassRowItem]])? = nil,
+        secondaryPage: JBGlassSecondaryPage? = nil
     ) {
         self.headerIcon = icon
         self.sheetTitle = title
         self.sheetSubtitle = subtitle
         self.chips = chips
         self.tiles = tiles
-        self.pageZoomItem = pageZoomItem
+        self.quickTools = quickTools
         self.sections = sections
+        self.primaryChipsProvider = primaryChipsProvider
+        self.primarySectionsProvider = primarySectionsProvider
+        self.secondaryPage = secondaryPage
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .overFullScreen
         modalTransitionStyle = .crossDissolve
@@ -835,78 +773,18 @@ final class JBGlassSheetController: UIViewController {
         grabber.layer.cornerRadius = 2.25
         glassCard.contentView.addSubview(grabber)
 
-        let headerView = buildHeaderView()
-        glassCard.contentView.addSubview(headerView)
+        headerHostView.translatesAutoresizingMaskIntoConstraints = false
+        glassCard.contentView.addSubview(headerHostView)
 
-        let scrollView = UIScrollView()
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.showsVerticalScrollIndicator = false
         scrollView.alwaysBounceVertical = false
         glassCard.contentView.addSubview(scrollView)
 
-        let bodyStack = UIStackView()
         bodyStack.translatesAutoresizingMaskIntoConstraints = false
         bodyStack.axis = .vertical
         bodyStack.spacing = 10
         scrollView.addSubview(bodyStack)
-
-        if !tiles.isEmpty {
-            let hasSub = tiles.contains { !$0.subtitle.isEmpty }
-            let tileH: CGFloat = hasSub ? 72 : 68
-            let tileRow = UIStackView()
-            tileRow.translatesAutoresizingMaskIntoConstraints = false
-            tileRow.axis = .horizontal
-            tileRow.distribution = .fillEqually
-            tileRow.alignment = .fill
-            tileRow.spacing = 8
-            tileRow.heightAnchor.constraint(equalToConstant: tileH).isActive = true
-            for t in tiles {
-                let ctrl = JBGlassTileControl(item: t, fixedHeight: tileH) { [weak self] action in
-                    self?.dismissAndInvoke(action)
-                }
-                tileRow.addArrangedSubview(ctrl)
-            }
-            bodyStack.addArrangedSubview(tileRow)
-        }
-
-        let isDark = (traitCollection.userInterfaceStyle == .dark)
-        let nonEmptySections = sections.filter { !$0.isEmpty }
-        for (secIdx, group) in nonEmptySections.enumerated() {
-            let groupCard = UIView()
-            groupCard.translatesAutoresizingMaskIntoConstraints = false
-            groupCard.backgroundColor = UIColor.secondarySystemGroupedBackground.withAlphaComponent(isDark ? 0.56 : 0.80)
-            groupCard.layer.cornerRadius = 16
-            groupCard.layer.cornerCurve = .continuous
-            groupCard.layer.borderWidth = 1.0 / UIScreen.main.scale
-            groupCard.layer.borderColor = UIColor.white.withAlphaComponent(isDark ? 0.09 : 0.68).cgColor
-            groupCard.clipsToBounds = true
-
-            let rowsStack = UIStackView()
-            rowsStack.translatesAutoresizingMaskIntoConstraints = false
-            rowsStack.axis = .vertical
-            rowsStack.spacing = 0
-            if secIdx == 0, let zoomItem = pageZoomItem {
-                let zoomRow = JBGlassPageZoomRowView(item: zoomItem, showBottomSeparator: !group.isEmpty)
-                rowsStack.addArrangedSubview(zoomRow)
-            }
-            for (idx, rowItem) in group.enumerated() {
-                let rowCtrl = JBGlassRowControl(
-                    item: rowItem,
-                    showBottomSeparator: idx < (group.count - 1)
-                ) { [weak self] action in
-                    self?.dismissAndInvoke(action)
-                }
-                rowsStack.addArrangedSubview(rowCtrl)
-            }
-            groupCard.addSubview(rowsStack)
-            NSLayoutConstraint.activate([
-                rowsStack.topAnchor.constraint(equalTo: groupCard.topAnchor),
-                rowsStack.leadingAnchor.constraint(equalTo: groupCard.leadingAnchor),
-                rowsStack.trailingAnchor.constraint(equalTo: groupCard.trailingAnchor),
-                rowsStack.bottomAnchor.constraint(equalTo: groupCard.bottomAnchor)
-            ])
-            bodyStack.addArrangedSubview(groupCard)
-        }
 
         let contentHeightConstraint = scrollView.heightAnchor.constraint(equalTo: bodyStack.heightAnchor)
         contentHeightConstraint.priority = UILayoutPriority(995)
@@ -944,11 +822,11 @@ final class JBGlassSheetController: UIViewController {
             grabber.widthAnchor.constraint(equalToConstant: 36),
             grabber.heightAnchor.constraint(equalToConstant: 4.5),
 
-            headerView.topAnchor.constraint(equalTo: grabber.bottomAnchor, constant: 10),
-            headerView.leadingAnchor.constraint(equalTo: glassCard.contentView.leadingAnchor, constant: 16),
-            headerView.trailingAnchor.constraint(equalTo: glassCard.contentView.trailingAnchor, constant: -16),
+            headerHostView.topAnchor.constraint(equalTo: grabber.bottomAnchor, constant: 10),
+            headerHostView.leadingAnchor.constraint(equalTo: glassCard.contentView.leadingAnchor, constant: 16),
+            headerHostView.trailingAnchor.constraint(equalTo: glassCard.contentView.trailingAnchor, constant: -16),
 
-            scrollView.topAnchor.constraint(equalTo: headerView.bottomAnchor, constant: 12),
+            scrollView.topAnchor.constraint(equalTo: headerHostView.bottomAnchor, constant: 12),
             scrollView.leadingAnchor.constraint(equalTo: glassCard.contentView.leadingAnchor, constant: 13),
             scrollView.trailingAnchor.constraint(equalTo: glassCard.contentView.trailingAnchor, constant: -13),
             scrollView.bottomAnchor.constraint(equalTo: glassCard.contentView.bottomAnchor, constant: -13),
@@ -964,21 +842,159 @@ final class JBGlassSheetController: UIViewController {
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handleCardPan(_:)))
         glassCard.addGestureRecognizer(pan)
 
+        rebuildContent(animated: false)
         updateSpecularBorder()
+    }
+
+    private func rebuildContent(animated: Bool) {
+        headerHostView.subviews.forEach { $0.removeFromSuperview() }
+        let hdr = buildHeaderView()
+        headerHostView.addSubview(hdr)
+        NSLayoutConstraint.activate([
+            hdr.topAnchor.constraint(equalTo: headerHostView.topAnchor),
+            hdr.leadingAnchor.constraint(equalTo: headerHostView.leadingAnchor),
+            hdr.trailingAnchor.constraint(equalTo: headerHostView.trailingAnchor),
+            hdr.bottomAnchor.constraint(equalTo: headerHostView.bottomAnchor)
+        ])
+
+        bodyStack.arrangedSubviews.forEach { v in
+            bodyStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+
+        let isDark = (traitCollection.userInterfaceStyle == .dark)
+        if !isShowingSecondary {
+            if !tiles.isEmpty {
+                let hasSub = tiles.contains { !$0.subtitle.isEmpty }
+                let tileH: CGFloat = hasSub ? 66 : 62
+                let tileRow = UIStackView()
+                tileRow.translatesAutoresizingMaskIntoConstraints = false
+                tileRow.axis = .horizontal
+                tileRow.distribution = .fillEqually
+                tileRow.alignment = .fill
+                tileRow.spacing = 8
+                tileRow.heightAnchor.constraint(equalToConstant: tileH).isActive = true
+                for t in tiles {
+                    let ctrl = JBGlassTileControl(item: t, fixedHeight: tileH) { [weak self] action in
+                        self?.dismissAndInvoke(action)
+                    }
+                    tileRow.addArrangedSubview(ctrl)
+                }
+                bodyStack.addArrangedSubview(tileRow)
+            }
+
+            let activeSections = (primarySectionsProvider?() ?? sections).filter { !$0.isEmpty }
+            for group in activeSections {
+                bodyStack.addArrangedSubview(makeSectionCard(group: group, isDark: isDark))
+            }
+
+            if !quickTools.isEmpty {
+                let quickCard = UIView()
+                quickCard.translatesAutoresizingMaskIntoConstraints = false
+                quickCard.backgroundColor = UIColor.secondarySystemGroupedBackground.withAlphaComponent(isDark ? 0.56 : 0.80)
+                quickCard.layer.cornerRadius = 16
+                quickCard.layer.cornerCurve = .continuous
+                quickCard.layer.borderWidth = 1.0 / UIScreen.main.scale
+                quickCard.layer.borderColor = UIColor.white.withAlphaComponent(isDark ? 0.09 : 0.68).cgColor
+                quickCard.clipsToBounds = true
+
+                let qStack = UIStackView()
+                qStack.translatesAutoresizingMaskIntoConstraints = false
+                qStack.axis = .horizontal
+                qStack.distribution = .fillEqually
+                qStack.alignment = .fill
+                qStack.spacing = 2
+                for qt in quickTools {
+                    let ctrl = JBGlassQuickToolControl(item: qt) { [weak self] action in
+                        self?.dismissAndInvoke(action)
+                    }
+                    qStack.addArrangedSubview(ctrl)
+                }
+                quickCard.addSubview(qStack)
+                NSLayoutConstraint.activate([
+                    qStack.topAnchor.constraint(equalTo: quickCard.topAnchor),
+                    qStack.leadingAnchor.constraint(equalTo: quickCard.leadingAnchor, constant: 4),
+                    qStack.trailingAnchor.constraint(equalTo: quickCard.trailingAnchor, constant: -4),
+                    qStack.bottomAnchor.constraint(equalTo: quickCard.bottomAnchor)
+                ])
+                bodyStack.addArrangedSubview(quickCard)
+            }
+        } else if let sec = secondaryPage {
+            let secSections = sec.sectionsProvider().filter { !$0.isEmpty }
+            for group in secSections {
+                bodyStack.addArrangedSubview(makeSectionCard(group: group, isDark: isDark))
+            }
+        }
+
+        scrollView.setContentOffset(.zero, animated: false)
+        if animated {
+            headerHostView.alpha = 0.25
+            scrollView.alpha = 0.25
+            UIView.animate(withDuration: 0.24, delay: 0, options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]) {
+                self.headerHostView.alpha = 1.0
+                self.scrollView.alpha = 1.0
+                self.view.layoutIfNeeded()
+            }
+        }
+    }
+
+    private func makeSectionCard(group: [JBGlassRowItem], isDark: Bool) -> UIView {
+        let groupCard = UIView()
+        groupCard.translatesAutoresizingMaskIntoConstraints = false
+        groupCard.backgroundColor = UIColor.secondarySystemGroupedBackground.withAlphaComponent(isDark ? 0.56 : 0.80)
+        groupCard.layer.cornerRadius = 16
+        groupCard.layer.cornerCurve = .continuous
+        groupCard.layer.borderWidth = 1.0 / UIScreen.main.scale
+        groupCard.layer.borderColor = UIColor.white.withAlphaComponent(isDark ? 0.09 : 0.68).cgColor
+        groupCard.clipsToBounds = true
+
+        let rowsStack = UIStackView()
+        rowsStack.translatesAutoresizingMaskIntoConstraints = false
+        rowsStack.axis = .vertical
+        rowsStack.spacing = 0
+        for (idx, rowItem) in group.enumerated() {
+            let rowCtrl = JBGlassRowControl(
+                item: rowItem,
+                showBottomSeparator: idx < (group.count - 1)
+            ) { [weak self] invoked in
+                guard let self = self else { return }
+                if invoked.opensSecondaryPage, self.secondaryPage != nil {
+                    invoked.action()
+                    self.isShowingSecondary = true
+                    self.rebuildContent(animated: true)
+                    return
+                }
+                if invoked.dismissesSheet {
+                    self.dismissAndInvoke(invoked.action)
+                } else {
+                    invoked.action()
+                    if self.isShowingSecondary {
+                        self.rebuildContent(animated: false)
+                    }
+                }
+            }
+            rowsStack.addArrangedSubview(rowCtrl)
+        }
+        groupCard.addSubview(rowsStack)
+        NSLayoutConstraint.activate([
+            rowsStack.topAnchor.constraint(equalTo: groupCard.topAnchor),
+            rowsStack.leadingAnchor.constraint(equalTo: groupCard.leadingAnchor),
+            rowsStack.trailingAnchor.constraint(equalTo: groupCard.trailingAnchor),
+            rowsStack.bottomAnchor.constraint(equalTo: groupCard.bottomAnchor)
+        ])
+        return groupCard
+    }
+
+    @objc private func backToPrimaryTapped() {
+        guard isShowingSecondary else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        isShowingSecondary = false
+        rebuildContent(animated: true)
     }
 
     private func buildHeaderView() -> UIView {
         let container = UIView()
         container.translatesAutoresizingMaskIntoConstraints = false
-
-        let avatar = JBSquircleAvatarView(frame: .zero)
-        switch headerIcon {
-        case .siteTitle(let t, let seed):
-            avatar.configureWithTitle(t, seedKey: seed, fontSize: 17)
-        case .symbol(let name, let top, let bottom):
-            avatar.configureWithSymbol(name, topColor: top, bottomColor: bottom, pointSize: 17)
-        }
-        container.addSubview(avatar)
 
         let closeBtn = UIButton(type: .system)
         closeBtn.translatesAutoresizingMaskIntoConstraints = false
@@ -994,54 +1010,108 @@ final class JBGlassSheetController: UIViewController {
         textStack.translatesAutoresizingMaskIntoConstraints = false
         textStack.axis = .vertical
         textStack.alignment = .leading
-        textStack.spacing = 4.5
+        textStack.spacing = 4
         container.addSubview(textStack)
 
         let titleLbl = UILabel()
-        titleLbl.text = sheetTitle
         titleLbl.font = .systemFont(ofSize: 16.5, weight: .bold)
         titleLbl.textColor = .label
         titleLbl.lineBreakMode = .byTruncatingTail
         textStack.addArrangedSubview(titleLbl)
 
-        if !sheetSubtitle.isEmpty {
-            let subLbl = UILabel()
-            subLbl.text = sheetSubtitle
-            subLbl.font = .systemFont(ofSize: 12, weight: .regular)
-            subLbl.textColor = .secondaryLabel
-            subLbl.lineBreakMode = .byTruncatingMiddle
-            subLbl.widthAnchor.constraint(lessThanOrEqualToConstant: 310).isActive = true
-            textStack.addArrangedSubview(subLbl)
-        }
+        if isShowingSecondary, let sec = secondaryPage {
+            let backBtn = UIButton(type: .system)
+            backBtn.translatesAutoresizingMaskIntoConstraints = false
+            backBtn.backgroundColor = UIColor.tertiarySystemFill.withAlphaComponent(0.9)
+            backBtn.layer.cornerRadius = 14
+            backBtn.setImage(
+                UIImage(systemName: "chevron.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .bold)),
+                for: .normal
+            )
+            backBtn.setTitle(" 返回", for: .normal)
+            backBtn.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+            backBtn.tintColor = .label
+            backBtn.contentEdgeInsets = UIEdgeInsets(top: 0, left: 10, bottom: 0, right: 12)
+            backBtn.addTarget(self, action: #selector(backToPrimaryTapped), for: .touchUpInside)
+            container.addSubview(backBtn)
 
-        if !chips.isEmpty {
-            let chipRow = UIStackView()
-            chipRow.axis = .horizontal
-            chipRow.spacing = 5.5
-            chipRow.alignment = .center
-            for ch in chips {
-                chipRow.addArrangedSubview(makeChipView(ch))
+            titleLbl.text = sec.title
+            if !sec.subtitle.isEmpty {
+                let subLbl = UILabel()
+                subLbl.text = sec.subtitle
+                subLbl.font = .systemFont(ofSize: 12, weight: .regular)
+                subLbl.textColor = .secondaryLabel
+                subLbl.lineBreakMode = .byTruncatingMiddle
+                textStack.addArrangedSubview(subLbl)
             }
-            textStack.addArrangedSubview(chipRow)
+
+            NSLayoutConstraint.activate([
+                backBtn.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                backBtn.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+                backBtn.heightAnchor.constraint(equalToConstant: 28),
+
+                closeBtn.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                closeBtn.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+                closeBtn.widthAnchor.constraint(equalToConstant: 28),
+                closeBtn.heightAnchor.constraint(equalToConstant: 28),
+
+                textStack.leadingAnchor.constraint(equalTo: backBtn.trailingAnchor, constant: 10),
+                textStack.trailingAnchor.constraint(lessThanOrEqualTo: closeBtn.leadingAnchor, constant: -8),
+                textStack.topAnchor.constraint(equalTo: container.topAnchor, constant: 1),
+                textStack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -1),
+                container.heightAnchor.constraint(greaterThanOrEqualToConstant: 42)
+            ])
+        } else {
+            let avatar = JBSquircleAvatarView(frame: .zero)
+            switch headerIcon {
+            case .siteTitle(let t, let seed):
+                avatar.configureWithTitle(t, seedKey: seed, fontSize: 17)
+            case .symbol(let name, let top, let bottom):
+                avatar.configureWithSymbol(name, topColor: top, bottomColor: bottom, pointSize: 17)
+            }
+            container.addSubview(avatar)
+
+            titleLbl.text = sheetTitle
+            if !sheetSubtitle.isEmpty {
+                let subLbl = UILabel()
+                subLbl.text = sheetSubtitle
+                subLbl.font = .systemFont(ofSize: 12, weight: .regular)
+                subLbl.textColor = .secondaryLabel
+                subLbl.lineBreakMode = .byTruncatingMiddle
+                subLbl.widthAnchor.constraint(lessThanOrEqualToConstant: 310).isActive = true
+                textStack.addArrangedSubview(subLbl)
+            }
+
+            let activeChips = primaryChipsProvider?() ?? chips
+            if !activeChips.isEmpty {
+                let chipRow = UIStackView()
+                chipRow.axis = .horizontal
+                chipRow.spacing = 5.5
+                chipRow.alignment = .center
+                for ch in activeChips {
+                    chipRow.addArrangedSubview(makeChipView(ch))
+                }
+                textStack.addArrangedSubview(chipRow)
+            }
+
+            NSLayoutConstraint.activate([
+                avatar.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                avatar.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+                avatar.widthAnchor.constraint(equalToConstant: 38),
+                avatar.heightAnchor.constraint(equalToConstant: 38),
+
+                closeBtn.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                closeBtn.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+                closeBtn.widthAnchor.constraint(equalToConstant: 28),
+                closeBtn.heightAnchor.constraint(equalToConstant: 28),
+
+                textStack.leadingAnchor.constraint(equalTo: avatar.trailingAnchor, constant: 11),
+                textStack.trailingAnchor.constraint(lessThanOrEqualTo: closeBtn.leadingAnchor, constant: -8),
+                textStack.topAnchor.constraint(equalTo: container.topAnchor, constant: 1),
+                textStack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -1),
+                container.heightAnchor.constraint(greaterThanOrEqualToConstant: 40)
+            ])
         }
-
-        NSLayoutConstraint.activate([
-            avatar.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            avatar.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-            avatar.widthAnchor.constraint(equalToConstant: 40),
-            avatar.heightAnchor.constraint(equalToConstant: 40),
-
-            closeBtn.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            closeBtn.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-            closeBtn.widthAnchor.constraint(equalToConstant: 28),
-            closeBtn.heightAnchor.constraint(equalToConstant: 28),
-
-            textStack.leadingAnchor.constraint(equalTo: avatar.trailingAnchor, constant: 11),
-            textStack.trailingAnchor.constraint(lessThanOrEqualTo: closeBtn.leadingAnchor, constant: -8),
-            textStack.topAnchor.constraint(equalTo: container.topAnchor, constant: 1),
-            textStack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -1),
-            container.heightAnchor.constraint(greaterThanOrEqualToConstant: 42)
-        ])
 
         return container
     }

@@ -94,3 +94,159 @@ final class DOMPurifier {
 ]
 """#
 }
+
+final class SiteLiteModeEngine {
+    static let shared = SiteLiteModeEngine()
+
+    private let ruleIdentifier = "jb_site_lite_mode_v1"
+    private(set) var cachedRuleList: WKContentRuleList?
+    private var isCompiling = false
+    private var waiters: [(WKContentRuleList?) -> Void] = []
+
+    private init() {}
+
+    func prepareRuleList(completion: @escaping (WKContentRuleList?) -> Void) {
+        if let existing = cachedRuleList {
+            completion(existing)
+            return
+        }
+        waiters.append(completion)
+        guard !isCompiling else { return }
+        isCompiling = true
+
+        guard let store = WKContentRuleListStore.default() else {
+            finishCompilation(with: nil)
+            return
+        }
+
+        let ident = ruleIdentifier
+        store.lookUpContentRuleList(forIdentifier: ident) { [weak self] found, _ in
+            if let found = found {
+                self?.finishCompilation(with: found)
+                return
+            }
+            store.compileContentRuleList(
+                forIdentifier: ident,
+                encodedContentRuleList: SiteLiteModeEngine.liteModeRulesJSON
+            ) { [weak self] compiled, err in
+                if let err = err {
+                    JBLog("LITE", "WKContentRuleList compile error: \(err.localizedDescription)")
+                }
+                self?.finishCompilation(with: compiled)
+            }
+        }
+    }
+
+    private func finishCompilation(with list: WKContentRuleList?) {
+        DispatchQueue.main.async {
+            self.cachedRuleList = list
+            self.isCompiling = false
+            let callbacks = self.waiters
+            self.waiters.removeAll()
+            for cb in callbacks {
+                cb(list)
+            }
+        }
+    }
+
+    static func isLiteModeActive(
+        forURL urlString: String?,
+        siteOverrides: [String: SitePolicyOverride]
+    ) -> Bool {
+        let host = JBURLHelper.hostKey(urlString)
+        guard !host.isEmpty else { return false }
+        return siteOverrides[host]?.liteModeEnabled == true
+    }
+
+    static func makeLiteModeUserScript() -> WKUserScript {
+        return WKUserScript(
+            source: liteModeCSSJavaScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        )
+    }
+
+    static func liveToggleJavaScript(enabled: Bool) -> String {
+        if enabled {
+            return liteModeCSSJavaScript
+        }
+        return #"""
+(function() {
+  var el = document.getElementById('jb-lite-mode-style');
+  if (el && el.parentNode) {
+    el.parentNode.removeChild(el);
+  }
+})();
+"""#
+    }
+
+    private static let liteModeCSSRules: String =
+        "*, *::before, *::after {"
+        + " backdrop-filter: none !important;"
+        + " -webkit-backdrop-filter: none !important;"
+        + " box-shadow: none !important;"
+        + " text-shadow: none !important;"
+        + " animation-duration: 0.001ms !important;"
+        + " animation-iteration-count: 1 !important;"
+        + " transition-duration: 0.001ms !important;"
+        + " scroll-behavior: auto !important;"
+        + " }"
+
+    private static let liteModeCSSJavaScript: String = """
+(function() {
+  var STYLE_ID = 'jb-lite-mode-style';
+  var CSS = "\(liteModeCSSRules)";
+  function inject() {
+    var root = document.head || document.documentElement;
+    if (!root) return false;
+    var existing = document.getElementById(STYLE_ID);
+    if (existing) {
+      if (existing.textContent !== CSS) existing.textContent = CSS;
+      return true;
+    }
+    var st = document.createElement('style');
+    st.id = STYLE_ID;
+    st.type = 'text/css';
+    st.textContent = CSS;
+    root.appendChild(st);
+    return true;
+  }
+  if (!inject()) {
+    document.addEventListener('DOMContentLoaded', inject, { once: true });
+  }
+})();
+"""
+
+    private static let liteModeRulesJSON: String = #"""
+[
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?(google-analytics\\.com|googletagmanager\\.com|doubleclick\\.net|hm\\.baidu\\.com|hotjar\\.com|clarity\\.ms|sentry\\.io|googlesyndication\\.com|connect\\.facebook\\.net|analytics\\.tiktok\\.com)/",
+      "resource-type": ["script", "raw"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?(fonts\\.googleapis\\.com|fonts\\.gstatic\\.com|use\\.typekit\\.net)/",
+      "resource-type": ["font", "style-sheet"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://[^?#]+\\.gif([?#].*)?$",
+      "resource-type": ["image"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*",
+      "resource-type": ["media"]
+    },
+    "action": { "type": "block" }
+  }
+]
+"""#
+}

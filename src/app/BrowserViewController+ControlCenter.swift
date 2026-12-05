@@ -15,8 +15,7 @@ extension BrowserViewController {
             : (wv?.url?.absoluteString ?? currentTab?.urlString ?? "")
         let host = JBURLHelper.hostKey(liveURLStr)
         let rawTitle = (wv?.title ?? currentTab?.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let displayTitle = host.isEmpty ? "JetBrowser 控制中心" : (rawTitle.isEmpty ? host : rawTitle)
-        let subtitle = host.isEmpty ? "0 MB 原生起始页 · WebKit ES2026 软内核" : liveURLStr
+        let displayTitle = host.isEmpty ? "JetBrowser" : host
 
         let headerIcon: JBGlassSheetController.HeaderIcon = host.isEmpty
             ? .symbol(
@@ -24,47 +23,44 @@ extension BrowserViewController {
                 top: UIColor(red: 0.14, green: 0.45, blue: 0.96, alpha: 1),
                 bottom: UIColor(red: 0.08, green: 0.30, blue: 0.78, alpha: 1)
             )
-            : .siteTitle(displayTitle, seedKey: host)
-
-        let effectiveEnforceLockdown = shouldEnforceLockdown(forURL: liveURLStr)
-
-        let chips: [JBGlassChipItem] = [
-            JBGlassChipItem(
-                symbol: config.activeSpace.symbolName,
-                text: config.activeSpace.shortTitle,
-                tint: config.activeSpace.isIncognito ? .systemPurple : .systemBlue
-            ),
-            JBGlassChipItem(
-                symbol: "cpu",
-                text: "ES2026",
-                tint: .systemTeal
-            ),
-            JBGlassChipItem(
-                symbol: effectiveEnforceLockdown ? "lock.shield.fill" : "bolt.shield.fill",
-                text: effectiveEnforceLockdown ? "锁定沙盒" : "白名单满血",
-                tint: effectiveEnforceLockdown ? .systemOrange : .systemGreen
-            )
-        ]
+            : .siteTitle(rawTitle.isEmpty ? host : rawTitle, seedKey: host)
 
         let hasLivePage = !liveURLStr.isEmpty
+        let pageURL = hasLivePage ? URL(string: liveURLStr) : nil
+        let pageScheme = pageURL?.scheme?.lowercased() ?? ""
+        let isHTTPPage = hasLivePage && (pageScheme == "http" || pageScheme == "https") && !host.isEmpty
+
         let existingBM = hasLivePage ? BookmarkSyncEngine.shared.findBookmark(byURL: liveURLStr) : nil
-        let curUA = WebCompatEngine.effectiveUAMode(
-            forURL: liveURLStr,
-            defaultMode: config.defaultUAMode,
-            siteOverrides: config.siteOverrides
-        )
-        let toggleUATarget: UAMode = (curUA == .desktopMac) ? .safari18Mobile : .desktopMac
-        let isPageTranslated = hasLivePage && PageTranslationEngine.shared.isTranslated(webView: wv)
-        let curTranslateMode = PageTranslationEngine.shared.activeMode(
-            for: wv,
-            fallback: config.effectiveTranslateDisplayMode
-        )
+        let buildPrimaryChips: () -> [JBGlassChipItem] = { [weak self] in
+            guard let self = self, isHTTPPage else { return [] }
+            var result: [JBGlassChipItem] = []
+            if self.config.siteOverrides[host]?.liteModeEnabled == true {
+                result.append(JBGlassChipItem(symbol: "leaf.fill", text: "精简", tint: .systemGreen))
+            }
+            let curUA = WebCompatEngine.effectiveUAMode(
+                forURL: liveURLStr,
+                defaultMode: self.config.defaultUAMode,
+                siteOverrides: self.config.siteOverrides
+            )
+            if curUA == .desktopMac {
+                result.append(JBGlassChipItem(symbol: "desktopcomputer", text: "桌面", tint: .systemIndigo))
+            } else if curUA == .nativeIOS16 {
+                result.append(JBGlassChipItem(symbol: "iphone.radiowaves.left.and.right", text: "原生UA", tint: .systemTeal))
+            }
+            if !self.shouldEnforceLockdown(forURL: liveURLStr) {
+                result.append(JBGlassChipItem(symbol: "bolt.shield.fill", text: "白名单", tint: .systemGreen))
+            }
+            let zoomPct = self.sitePageZoomPercent(for: pageURL)
+            if zoomPct != 100 {
+                result.append(JBGlassChipItem(symbol: "textformat.size", text: "\(zoomPct)%", tint: .systemBlue))
+            }
+            return result
+        }
 
         let tiles: [JBGlassTileItem] = [
             JBGlassTileItem(
                 symbol: existingBM != nil ? "star.fill" : "star",
                 title: existingBM != nil ? "已收藏" : "收藏网页",
-                subtitle: existingBM != nil ? "点按移除" : "云端同步",
                 tint: .systemOrange,
                 isActive: existingBM != nil,
                 isEnabled: hasLivePage
@@ -83,250 +79,230 @@ extension BrowserViewController {
                 }
             },
             JBGlassTileItem(
-                symbol: isPageTranslated ? "character.bubble.fill" : "character.bubble",
-                title: isPageTranslated ? "还原原文" : "网页翻译",
-                subtitle: isPageTranslated ? "当前\(curTranslateMode.shortTitle)" : curTranslateMode.shortTitle,
+                symbol: "square.and.arrow.up",
+                title: "分享/拷贝",
                 tint: .systemBlue,
-                isActive: isPageTranslated,
-                isEnabled: hasLivePage
+                isEnabled: pageURL != nil
             ) { [weak self] in
-                self?.togglePageTranslationOnCurrentTab()
-            },
-            JBGlassTileItem(
-                symbol: curUA == .desktopMac ? "desktopcomputer" : "iphone",
-                title: curUA == .desktopMac ? "桌面模式" : "移动模式",
-                subtitle: curUA == .desktopMac ? "切回移动" : "切换桌面",
-                tint: .systemIndigo,
-                isActive: curUA == .desktopMac,
-                isEnabled: hasLivePage
-            ) { [weak self] in
-                self?.setSiteUAMode(host: host, mode: toggleUATarget)
+                if let url = pageURL {
+                    self?.presentSystemShare(items: [url])
+                }
             },
             JBGlassTileItem(
                 symbol: "doc.text.magnifyingglass",
                 title: "页内查找",
-                subtitle: "高亮定位",
                 tint: .systemTeal,
                 isActive: !findBar.isHidden,
                 isEnabled: hasLivePage
             ) { [weak self] in
                 self?.findBar.activate()
+            },
+            JBGlassTileItem(
+                symbol: "safari.fill",
+                title: "外部接力",
+                tint: .systemIndigo,
+                isEnabled: pageURL != nil
+            ) { [weak self] in
+                if let url = pageURL {
+                    self?.presentExternalBrowserPicker(for: url)
+                }
             }
         ]
 
-        var sections: [[JBGlassRowItem]] = []
+        let buildPrimarySections: () -> [[JBGlassRowItem]] = { [weak self] in
+            guard let self = self else { return [] }
+            let curZoom = isHTTPPage ? self.sitePageZoomPercent(for: pageURL) : 100
+            let chipCount = buildPrimaryChips().count
+            let siteStatus: String = {
+                if !isHTTPPage { return "仅网页可用" }
+                if self.config.siteOverrides[host]?.liteModeEnabled == true {
+                    return chipCount > 1 ? "精简+\(chipCount - 1)" : "精简模式"
+                }
+                return chipCount > 0 ? "\(chipCount) 项已启用" : "默认"
+            }()
 
-        if hasLivePage, let pageURL = URL(string: liveURLStr) {
+            return [[
+                JBGlassRowItem(
+                    symbol: "textformat.size",
+                    tint: .systemBlue,
+                    title: "页面缩放",
+                    trailingText: isHTTPPage ? "\(curZoom)%" : "—",
+                    isSelected: isHTTPPage && curZoom != 100,
+                    showsChevron: isHTTPPage && curZoom == 100,
+                    isEnabled: isHTTPPage
+                ) { [weak self] in
+                    self?.presentFloatingZoomPill()
+                },
+                JBGlassRowItem(
+                    symbol: "slider.horizontal.3",
+                    tint: .systemIndigo,
+                    title: "网站设置",
+                    trailingText: siteStatus,
+                    showsChevron: true,
+                    isEnabled: isHTTPPage,
+                    opensSecondaryPage: true
+                ) {}
+            ]]
+        }
+
+        let quickTools: [JBGlassQuickToolItem] = [
+            JBGlassQuickToolItem(
+                symbol: "icloud.and.arrow.up",
+                title: "书签",
+                tint: .systemTeal
+            ) { [weak self] in
+                self?.presentBookmarkHub()
+            },
+            JBGlassQuickToolItem(
+                symbol: "clock.arrow.circlepath",
+                title: "历史与下载",
+                tint: .systemBlue
+            ) { [weak self] in
+                self?.presentHistoryAndDownloads(initialTab: 0)
+            },
+            JBGlassQuickToolItem(
+                symbol: "curlybraces.square.fill",
+                title: "油猴脚本",
+                tint: .systemOrange
+            ) { [weak self] in
+                self?.presentUserscriptsHub()
+            },
+            JBGlassQuickToolItem(
+                symbol: "gearshape.fill",
+                title: "全局设置",
+                tint: .systemIndigo
+            ) { [weak self] in
+                self?.presentGlobalSettings()
+            }
+        ]
+
+        let secondaryPage: JBGlassSecondaryPage? = isHTTPPage ? JBGlassSecondaryPage(
+            title: "网站设置",
+            subtitle: host
+        ) { [weak self] in
+            guard let self = self else { return [] }
+            let liteOn = (self.config.siteOverrides[host]?.liteModeEnabled == true)
+            let curUA = WebCompatEngine.effectiveUAMode(
+                forURL: liveURLStr,
+                defaultMode: self.config.defaultUAMode,
+                siteOverrides: self.config.siteOverrides
+            )
+            let isDesktop = (curUA == .desktopMac)
+            let restoreMode: UAMode = (self.config.defaultUAMode == .nativeIOS16) ? .safari18Mobile : self.config.defaultUAMode
+            let siteAutoTrans = (self.config.siteOverrides[host]?.autoTranslate == true)
             let purifierOn = DOMPurifier.isPurifierActive(
                 forURL: liveURLStr,
-                globalEnabled: config.domPurifierEnabled,
-                siteOverrides: config.siteOverrides
+                globalEnabled: self.config.domPurifierEnabled,
+                siteOverrides: self.config.siteOverrides
             )
-            let siteAllowsPopups = config.siteOverrides[host]?.allowPopups ?? false
-            let siteAutoTrans = config.siteOverrides[host]?.autoTranslate ?? false
-            let flippedTransMode: TranslateDisplayMode = (curTranslateMode == .bilingual) ? .targetOnly : .bilingual
+            let siteAllowsPopups = (self.config.siteOverrides[host]?.allowPopups == true)
+            let enforceLockdown = self.shouldEnforceLockdown(forURL: liveURLStr)
+            let compatEnabled = (self.config.siteOverrides[host]?.webCompatDisabled != true)
 
-            let pageScheme = pageURL.scheme?.lowercased() ?? ""
-            let isHTTPZoomTarget = (pageScheme == "http" || pageScheme == "https") && !host.isEmpty
-            let curZoomPercent = isHTTPZoomTarget ? sitePageZoomPercent(for: pageURL) : 100
-
-            var pageRows: [JBGlassRowItem] = []
-            if isHTTPZoomTarget {
-                pageRows.append(
-                    JBGlassRowItem(
-                        symbol: "textformat.size",
-                        tint: .systemBlue,
-                        title: "页面缩放",
-                        trailingText: "\(curZoomPercent)%",
-                        isSelected: curZoomPercent != 100,
-                        showsChevron: curZoomPercent == 100
-                    ) { [weak self] in
-                        self?.presentFloatingZoomPill()
-                    }
-                )
-            }
-            pageRows.append(contentsOf: [
+            let displayAndPerfGroup: [JBGlassRowItem] = [
                 JBGlassRowItem(
-                    symbol: "arrow.clockwise",
-                    tint: .systemBlue,
-                    title: "刷新当前网页",
-                    trailingText: host
+                    symbol: "leaf.fill",
+                    tint: .systemGreen,
+                    title: "省内存精简模式（Lite Mode）",
+                    toggleState: liteOn,
+                    dismissesSheet: false
                 ) { [weak self] in
-                    self?.currentWebView?.reload()
+                    self?.toggleSiteLiteMode(host: host)
                 },
                 JBGlassRowItem(
-                    symbol: "text.bubble.fill",
-                    tint: .systemBlue,
-                    title: "切换翻译显示样式",
-                    trailingText: "\(curTranslateMode.shortTitle) → \(flippedTransMode.shortTitle)"
+                    symbol: "desktopcomputer",
+                    tint: .systemIndigo,
+                    title: "桌面版网站",
+                    toggleState: isDesktop,
+                    dismissesSheet: false
                 ) { [weak self] in
-                    self?.switchPageTranslationModeOnCurrentTab(to: flippedTransMode)
-                },
+                    self?.setSiteUAMode(host: host, mode: isDesktop ? .safari18Mobile : .desktopMac)
+                }
+            ]
+
+            let contentAndTranslateGroup: [JBGlassRowItem] = [
                 JBGlassRowItem(
                     symbol: "globe",
                     tint: .systemTeal,
                     title: "此域名自动翻译外文",
-                    trailingText: siteAutoTrans ? "自动翻译" : "手动触发",
-                    isSelected: siteAutoTrans
+                    toggleState: siteAutoTrans,
+                    dismissesSheet: false
                 ) { [weak self] in
                     self?.setSiteAutoTranslate(host: host, enabled: !siteAutoTrans)
-                },
-                JBGlassRowItem(
-                    symbol: "square.and.arrow.up",
-                    tint: .systemBlue,
-                    title: "分享或拷贝链接"
-                ) { [weak self] in
-                    self?.presentSystemShare(items: [pageURL])
-                },
-                JBGlassRowItem(
-                    symbol: "safari.fill",
-                    tint: .systemTeal,
-                    title: "用外部浏览器接力",
-                    trailingText: "Reynard / Safari",
-                    showsChevron: true
-                ) { [weak self] in
-                    self?.presentExternalBrowserPicker(for: pageURL)
-                },
-                JBGlassRowItem(
-                    symbol: "uiwindow.split.2x1",
-                    tint: .systemBlue,
-                    title: "允许此站点新窗口弹窗",
-                    trailingText: siteAllowsPopups ? "始终允许" : "跟随全局",
-                    isSelected: siteAllowsPopups
-                ) { [weak self] in
-                    self?.setSiteAllowPopups(host: host, allow: !siteAllowsPopups)
                 },
                 JBGlassRowItem(
                     symbol: "sparkles",
                     tint: .systemGreen,
                     title: "DOM 空白框净化",
-                    trailingText: purifierOn ? "已开启" : "已暂停",
-                    isSelected: purifierOn
+                    toggleState: purifierOn,
+                    dismissesSheet: false
                 ) { [weak self] in
                     self?.toggleSitePurifier(host: host)
                 },
                 JBGlassRowItem(
-                    symbol: effectiveEnforceLockdown ? "lock.shield.fill" : "bolt.shield.fill",
-                    tint: effectiveEnforceLockdown ? .systemOrange : .systemGreen,
-                    title: effectiveEnforceLockdown ? "加入锁定模式例外白名单" : "移出例外白名单（恢复锁定）",
-                    trailingText: effectiveEnforceLockdown ? "当前锁定沙盒" : "当前白名单满血",
-                    isSelected: !effectiveEnforceLockdown
+                    symbol: "uiwindow.split.2x1",
+                    tint: .systemBlue,
+                    title: "允许此站点新窗口弹窗",
+                    toggleState: siteAllowsPopups,
+                    dismissesSheet: false
                 ) { [weak self] in
-                    self?.toggleDomainLockdownWhitelist(host: host, currentlyLocked: effectiveEnforceLockdown)
+                    self?.setSiteAllowPopups(host: host, allow: !siteAllowsPopups)
+                }
+            ]
+
+            let lowLevelGroup: [JBGlassRowItem] = [
+                JBGlassRowItem(
+                    symbol: enforceLockdown ? "lock.shield.fill" : "bolt.shield.fill",
+                    tint: enforceLockdown ? .systemOrange : .systemGreen,
+                    title: "Lockdown 例外白名单",
+                    trailingText: enforceLockdown ? "锁定沙盒" : "满血放行",
+                    toggleState: !enforceLockdown,
+                    dismissesSheet: false
+                ) { [weak self] in
+                    self?.toggleDomainLockdownWhitelist(host: host, currentlyLocked: enforceLockdown)
+                },
+                JBGlassRowItem(
+                    symbol: "iphone.radiowaves.left.and.right",
+                    tint: .systemIndigo,
+                    title: curUA == .nativeIOS16 ? "此域名恢复伪装 UA" : "此域名回退原生 UA",
+                    trailingText: curUA == .nativeIOS16 ? "→ \(restoreMode.shortLabel)" : curUA.shortLabel,
+                    dismissesSheet: false
+                ) { [weak self] in
+                    self?.setSiteUAMode(host: host, mode: curUA == .nativeIOS16 ? restoreMode : .nativeIOS16)
+                },
+                JBGlassRowItem(
+                    symbol: "wrench.and.screwdriver.fill",
+                    tint: .systemTeal,
+                    title: "WebCompat 兼容补丁",
+                    toggleState: compatEnabled,
+                    dismissesSheet: false
+                ) { [weak self] in
+                    self?.toggleSiteWebCompat(host: host)
                 },
                 JBGlassRowItem(
                     symbol: "moon.zzz.fill",
                     tint: .systemOrange,
-                    title: "立即强制脱水当前页（0 MB 挂起）",
-                    trailingText: "释放 WebContent"
+                    title: "立即强制脱水当前标签",
+                    trailingText: "0 MB 挂起",
+                    dismissesSheet: true
                 ) { [weak self] in
                     self?.forceDehydrateCurrentTab()
                 }
-            ])
+            ]
 
-            if config.addressBarPosition == .bottom {
-                pageRows.append(
-                    JBGlassRowItem(
-                        symbol: isAddressBarMinimized ? "rectangle.bottomthird.inset.filled" : "chevron.down.circle.fill",
-                        tint: .systemTeal,
-                        title: isAddressBarMinimized ? "展开底部完整地址栏" : "收缩底栏为极窄域名条"
-                    ) { [weak self] in
-                        guard let self = self else { return }
-                        self.setAddressBarMinimized(!self.isAddressBarMinimized, animated: true)
-                    }
-                )
-            }
-
-            if curUA != .nativeIOS16 {
-                pageRows.append(
-                    JBGlassRowItem(
-                        symbol: "iphone.radiowaves.left.and.right",
-                        tint: .systemIndigo,
-                        title: "此域名回退原生 iOS UA",
-                        trailingText: curUA.shortLabel
-                    ) { [weak self] in
-                        self?.setSiteUAMode(host: host, mode: .nativeIOS16)
-                    }
-                )
-            } else {
-                let restoreMode: UAMode = (config.defaultUAMode == .nativeIOS16) ? .safari18Mobile : config.defaultUAMode
-                pageRows.append(
-                    JBGlassRowItem(
-                        symbol: "iphone.radiowaves.left.and.right",
-                        tint: .systemIndigo,
-                        title: "此域名恢复伪装 UA",
-                        trailingText: "→ \(restoreMode.shortLabel)"
-                    ) { [weak self] in
-                        self?.setSiteUAMode(host: host, mode: restoreMode)
-                    }
-                )
-            }
-            sections.append(pageRows)
-
-            let menuCmds = UserscriptManager.shared.menuCommands(for: wv)
-            if !menuCmds.isEmpty {
-                let scriptRows = menuCmds.map { cmd in
-                    JBGlassRowItem(
-                        symbol: "bolt.fill",
-                        tint: .systemOrange,
-                        title: cmd.caption,
-                        trailingText: "油猴命令"
-                    ) { [weak wv] in
-                        UserscriptManager.shared.invokeMenuCommand(cmd, on: wv)
-                    }
-                }
-                sections.append(scriptRows)
-            }
-        }
-
-        let enabledScriptsCount = UserscriptManager.shared.scripts.filter(\.isEnabled).count
-        let hubRows: [JBGlassRowItem] = [
-            JBGlassRowItem(
-                symbol: "icloud.and.arrow.up",
-                tint: .systemTeal,
-                title: "书签与云端同步",
-                trailingText: "GitHub / Safari",
-                showsChevron: true
-            ) { [weak self] in
-                self?.presentBookmarkHub()
-            },
-            JBGlassRowItem(
-                symbol: "clock.arrow.circlepath",
-                tint: .systemBlue,
-                title: "历史记录与文件下载",
-                trailingText: "\(HistoryStore.shared.entries.count) 条",
-                showsChevron: true
-            ) { [weak self] in
-                self?.presentHistoryAndDownloads(initialTab: 0)
-            },
-            JBGlassRowItem(
-                symbol: "curlybraces.square.fill",
-                tint: .systemOrange,
-                title: "油猴脚本管理器 (.user.js)",
-                trailingText: "\(enabledScriptsCount) 启用",
-                showsChevron: true
-            ) { [weak self] in
-                self?.presentUserscriptsHub()
-            },
-            JBGlassRowItem(
-                symbol: "gearshape.fill",
-                tint: .systemIndigo,
-                title: "设置与内存守护",
-                trailingText: "v\(JB_VERSION)",
-                showsChevron: true
-            ) { [weak self] in
-                self?.presentGlobalSettings()
-            }
-        ]
-        sections.append(hubRows)
+            return [displayAndPerfGroup, contentAndTranslateGroup, lowLevelGroup]
+        } : nil
 
         let sheet = JBGlassSheetController(
             icon: headerIcon,
             title: displayTitle,
-            subtitle: subtitle,
-            chips: chips,
+            chips: buildPrimaryChips(),
             tiles: tiles,
-            sections: sections
+            quickTools: quickTools,
+            sections: buildPrimarySections(),
+            primaryChipsProvider: buildPrimaryChips,
+            primarySectionsProvider: buildPrimarySections,
+            secondaryPage: secondaryPage
         )
         present(sheet, animated: false)
     }
@@ -459,6 +435,61 @@ extension BrowserViewController {
             injectConfiguredScriptsAndRules(into: wv.configuration.userContentController, forURL: wv.url?.absoluteString)
             wv.reload()
         }
+    }
+
+    private func toggleSiteLiteMode(host: String) {
+        guard !host.isEmpty else { return }
+        var ov = config.siteOverrides[host] ?? SitePolicyOverride()
+        let nextEnabled = !(ov.liteModeEnabled == true)
+        ov.liteModeEnabled = nextEnabled ? true : nil
+        config.siteOverrides[host] = ov.isDefault ? nil : ov
+        config.save()
+
+        let domJS = SiteLiteModeEngine.liveToggleJavaScript(enabled: nextEnabled)
+        let applyToTargets: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            for (tid, wv) in self.webViews {
+                let tabURL = self.config.tabs.first(where: { $0.id == tid }).flatMap { URL(string: $0.urlString) }
+                if let u = wv.url ?? tabURL, JBURLHelper.hostKey(u.absoluteString) == host {
+                    wv.evaluateJavaScript(domJS, in: nil, in: .page, completionHandler: nil)
+                    self.injectConfiguredScriptsAndRules(into: wv.configuration.userContentController, forURL: u.absoluteString)
+                    wv.reload()
+                }
+            }
+        }
+        if nextEnabled && SiteLiteModeEngine.shared.cachedRuleList == nil {
+            SiteLiteModeEngine.shared.prepareRuleList { _ in
+                applyToTargets()
+            }
+        } else {
+            applyToTargets()
+        }
+        JBToastBanner.show(
+            in: view,
+            message: nextEnabled ? "已开启 \(host) 省内存精简模式" : "已关闭 \(host) 精简模式",
+            symbol: "leaf.fill",
+            tint: nextEnabled ? .systemGreen : .secondaryLabel
+        )
+    }
+
+    private func toggleSiteWebCompat(host: String) {
+        guard !host.isEmpty else { return }
+        var ov = config.siteOverrides[host] ?? SitePolicyOverride()
+        ov.webCompatDisabled.toggle()
+        let compatOn = !ov.webCompatDisabled
+        config.siteOverrides[host] = ov.isDefault ? nil : ov
+        config.save()
+
+        if let wv = currentWebView {
+            injectConfiguredScriptsAndRules(into: wv.configuration.userContentController, forURL: wv.url?.absoluteString)
+            wv.reload()
+        }
+        JBToastBanner.show(
+            in: view,
+            message: compatOn ? "已开启 \(host) WebCompat 兼容补丁" : "已关闭 \(host) WebCompat 兼容补丁",
+            symbol: "wrench.and.screwdriver.fill",
+            tint: compatOn ? .systemTeal : .secondaryLabel
+        )
     }
 
     private func setSiteLockdown(host: String, policy: String) {

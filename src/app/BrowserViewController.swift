@@ -428,6 +428,9 @@ final class BrowserViewController: UIViewController,
         DOMPurifier.shared.prepareRuleList { [weak self] _ in
             self?.refreshRuleListsOnLiveWebViews()
         }
+        SiteLiteModeEngine.shared.prepareRuleList { [weak self] _ in
+            self?.refreshRuleListsOnLiveWebViews()
+        }
 
         applyAppearanceStyle()
         setupViewHierarchy()
@@ -1180,6 +1183,13 @@ final class BrowserViewController: UIViewController,
                siteOverrides: config.siteOverrides
            ) {
             ucc.add(ruleList)
+        }
+
+        if SiteLiteModeEngine.isLiteModeActive(forURL: urlString, siteOverrides: config.siteOverrides) {
+            ucc.addUserScript(SiteLiteModeEngine.makeLiteModeUserScript())
+            if let liteRuleList = SiteLiteModeEngine.shared.cachedRuleList {
+                ucc.add(liteRuleList)
+            }
         }
     }
 

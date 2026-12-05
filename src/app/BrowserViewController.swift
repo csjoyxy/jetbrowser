@@ -311,7 +311,7 @@ private final class FloatingPageZoomPillOverlay: UIView {
             shadowWrap.transform = .identity
             return
         }
-        UIView.animate(withDuration: 0.14, options: [.curveEaseIn]) {
+        UIView.animate(withDuration: 0.14, delay: 0, options: [.curveEaseIn]) {
             self.alpha = 0
             self.shadowWrap.transform = CGAffineTransform(translationX: 0, y: 8).scaledBy(x: 0.96, y: 0.96)
         } completion: { _ in

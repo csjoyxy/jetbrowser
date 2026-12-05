@@ -337,8 +337,13 @@ extension BrowserViewController:
         }
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        applyPageZoom(to: webView, url: webView.url)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         syncTabMetadata(from: webView)
+        applyPageZoom(to: webView, url: webView.url)
         let store = webView.configuration.websiteDataStore
         let netPID = JBBridgeWebViewNetworkingPID(webView)
         if store.isPersistent && netPID > 0 {

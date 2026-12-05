@@ -917,6 +917,7 @@ final class BrowserViewController: UIViewController,
             siteOverrides: config.siteOverrides
         )
         wv.customUserAgent = WebCompatEngine.customUserAgentString(for: uaMode)
+        applyPageZoom(to: wv, url: URL(string: tab.urlString))
 
         let obsTitle = wv.observe(\.title, options: [.new]) { [weak self, weak wv] _, _ in
             guard let self = self, let wv = wv else { return }
@@ -1054,6 +1055,7 @@ final class BrowserViewController: UIViewController,
         if let existing = webViews[tab.id] {
             dehydratedStandbyView.isHidden = true
             attachWebViewIfNeeded(existing)
+            applyPageZoom(to: existing, url: existing.url ?? URL(string: tab.urlString))
         } else if keepHibernatedStandby && tab.isHibernated {
             let snap = TabSnapshotStore.shared.image(forTabId: tab.id, isIncognito: tab.space.isIncognito)
             let dom = JBURLHelper.displayDomain(tab.urlString)
@@ -1072,6 +1074,7 @@ final class BrowserViewController: UIViewController,
             let wv = buildWebView(for: config.tabs[idx])
             attachWebViewIfNeeded(wv)
             if let url = URL(string: tab.urlString) {
+                applyPageZoom(to: wv, url: url)
                 performCookieSafeLoad(url, forTabId: tab.id, on: wv)
             }
             config.save()
@@ -1167,6 +1170,7 @@ final class BrowserViewController: UIViewController,
             siteOverrides: config.siteOverrides
         )
         wv.customUserAgent = WebCompatEngine.customUserAgentString(for: uaMode)
+        applyPageZoom(to: wv, url: url)
         injectConfiguredScriptsAndRules(into: wv.configuration.userContentController, forURL: url.absoluteString)
         performCookieSafeLoad(url, forTabId: tab.id, on: wv)
 

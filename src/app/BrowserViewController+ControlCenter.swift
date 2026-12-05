@@ -300,12 +300,27 @@ extension BrowserViewController {
         ]
         sections.append(hubRows)
 
+        let livePageURL = hasLivePage ? URL(string: liveURLStr) : nil
+        let liveScheme = livePageURL?.scheme?.lowercased() ?? ""
+        let isHTTPPage = hasLivePage && (liveScheme == "http" || liveScheme == "https") && !host.isEmpty
+        let pageZoomItem: JBGlassPageZoomItem? = hasLivePage ? JBGlassPageZoomItem(
+            initialPercent: isHTTPPage ? sitePageZoomPercent(for: livePageURL) : 100,
+            isEnabled: isHTTPPage,
+            onStep: { [weak self] delta in
+                self?.stepCurrentSitePageZoom(delta: delta) ?? 100
+            },
+            onReset: { [weak self] in
+                self?.resetCurrentSitePageZoom() ?? 100
+            }
+        ) : nil
+
         let sheet = JBGlassSheetController(
             icon: headerIcon,
             title: displayTitle,
             subtitle: subtitle,
             chips: chips,
             tiles: tiles,
+            pageZoomItem: pageZoomItem,
             sections: sections
         )
         present(sheet, animated: false)
@@ -468,5 +483,77 @@ extension BrowserViewController {
             symbol: allow ? "checkmark.shield.fill" : "hand.raised.fill",
             tint: allow ? .systemGreen : .systemBlue
         )
+    }
+
+    // MARK: - Per-Site Page Zoom (WKWebView.pageZoom)
+
+    private static let pageZoomPresets: [Int] = [50, 75, 85, 100, 115, 125, 150]
+
+    func sitePageZoomPercent(for url: URL?) -> Int {
+        guard let url = url,
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https") else {
+            return 100
+        }
+        let host = JBURLHelper.hostKey(url.absoluteString)
+        guard !host.isEmpty,
+              let raw = config.siteOverrides[host]?.pageZoomPercent,
+              Self.pageZoomPresets.contains(raw) else {
+            return 100
+        }
+        return raw
+    }
+
+    func applyPageZoom(to webView: WKWebView, url: URL?) {
+        let percent = sitePageZoomPercent(for: url)
+        let target = CGFloat(percent) / 100.0
+        if abs(webView.pageZoom - target) > 0.001 {
+            webView.pageZoom = target
+        }
+    }
+
+    @discardableResult
+    func updateCurrentSitePageZoom(to percent: Int) -> Int {
+        let clampedPercent = Self.pageZoomPresets.contains(percent) ? percent : 100
+        let fallbackURL = (currentTab?.isStartPage == false) ? URL(string: currentTab?.urlString ?? "") : nil
+        let targetURL = currentWebView?.url ?? fallbackURL
+        guard let url = targetURL,
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https") else {
+            return 100
+        }
+        let host = JBURLHelper.hostKey(url.absoluteString)
+        guard !host.isEmpty else { return 100 }
+
+        var ov = config.siteOverrides[host] ?? SitePolicyOverride()
+        ov.pageZoomPercent = (clampedPercent == 100) ? nil : clampedPercent
+        config.siteOverrides[host] = ov.isDefault ? nil : ov
+        config.save()
+
+        if let curWV = currentWebView {
+            applyPageZoom(to: curWV, url: curWV.url ?? url)
+        }
+        for (tid, wv) in webViews {
+            let tabURL = config.tabs.first(where: { $0.id == tid }).flatMap { URL(string: $0.urlString) }
+            if let liveOrTabURL = wv.url ?? tabURL,
+               JBURLHelper.hostKey(liveOrTabURL.absoluteString) == host {
+                applyPageZoom(to: wv, url: liveOrTabURL)
+            }
+        }
+        return clampedPercent
+    }
+
+    @discardableResult
+    func stepCurrentSitePageZoom(delta: Int) -> Int {
+        let fallbackURL = (currentTab?.isStartPage == false) ? URL(string: currentTab?.urlString ?? "") : nil
+        let cur = sitePageZoomPercent(for: currentWebView?.url ?? fallbackURL)
+        let curIdx = Self.pageZoomPresets.firstIndex(of: cur) ?? Self.pageZoomPresets.firstIndex(of: 100) ?? 3
+        let nextIdx = max(0, min(Self.pageZoomPresets.count - 1, curIdx + delta))
+        return updateCurrentSitePageZoom(to: Self.pageZoomPresets[nextIdx])
+    }
+
+    @discardableResult
+    func resetCurrentSitePageZoom() -> Int {
+        return updateCurrentSitePageZoom(to: 100)
     }
 }

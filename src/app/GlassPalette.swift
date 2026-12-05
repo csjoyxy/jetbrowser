@@ -328,6 +328,13 @@ struct JBGlassRowItem {
     let action: () -> Void
 }
 
+struct JBGlassPageZoomItem {
+    let initialPercent: Int
+    var isEnabled: Bool = true
+    let onStep: (Int) -> Int
+    let onReset: () -> Int
+}
+
 private final class JBGlassTileControl: UIControl {
     private let iconView = UIImageView()
     private let titleLabel = UILabel()
@@ -567,6 +574,189 @@ private final class JBGlassRowControl: UIControl {
     }
 }
 
+private final class JBGlassPageZoomRowView: UIView {
+    private let item: JBGlassPageZoomItem
+    private var currentPercent: Int
+
+    private let titleLabel = UILabel()
+    private let pillContainer = UIView()
+    private let smallButton = UIButton(type: .system)
+    private let resetButton = UIButton(type: .system)
+    private let largeButton = UIButton(type: .system)
+    private let div1 = UIView()
+    private let div2 = UIView()
+
+    init(item: JBGlassPageZoomItem, showBottomSeparator: Bool) {
+        self.item = item
+        self.currentPercent = item.initialPercent
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+
+        let badge = UIView()
+        badge.translatesAutoresizingMaskIntoConstraints = false
+        badge.layer.cornerRadius = 8
+        badge.layer.cornerCurve = .continuous
+        let fgColor = JBGlassPalette.foreground(for: .cobalt)
+        badge.backgroundColor = JBGlassPalette.chipFill(for: .cobalt)
+        badge.isUserInteractionEnabled = false
+        addSubview(badge)
+
+        let iconView = UIImageView()
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        let cfg = UIImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
+        iconView.image = UIImage(systemName: "textformat.size", withConfiguration: cfg)
+        iconView.tintColor = fgColor
+        iconView.contentMode = .scaleAspectFit
+        badge.addSubview(iconView)
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.text = "页面缩放"
+        titleLabel.font = .systemFont(ofSize: 14.5, weight: .medium)
+        titleLabel.textColor = item.isEnabled ? .label : .secondaryLabel
+        titleLabel.numberOfLines = 1
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        addSubview(titleLabel)
+
+        pillContainer.translatesAutoresizingMaskIntoConstraints = false
+        pillContainer.layer.cornerRadius = 10
+        pillContainer.layer.cornerCurve = .continuous
+        pillContainer.clipsToBounds = true
+        addSubview(pillContainer)
+
+        smallButton.translatesAutoresizingMaskIntoConstraints = false
+        smallButton.setTitle("小", for: .normal)
+        smallButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+        smallButton.setTitleColor(.label, for: .normal)
+        smallButton.setTitleColor(.tertiaryLabel, for: .disabled)
+        smallButton.addTarget(self, action: #selector(handleSmallerTap), for: .touchUpInside)
+
+        resetButton.translatesAutoresizingMaskIntoConstraints = false
+        resetButton.titleLabel?.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+        resetButton.setTitleColor(.label, for: .normal)
+        resetButton.setTitleColor(.tertiaryLabel, for: .disabled)
+        resetButton.addTarget(self, action: #selector(handleResetTap), for: .touchUpInside)
+
+        largeButton.translatesAutoresizingMaskIntoConstraints = false
+        largeButton.setTitle("大", for: .normal)
+        largeButton.titleLabel?.font = .systemFont(ofSize: 15.5, weight: .semibold)
+        largeButton.setTitleColor(.label, for: .normal)
+        largeButton.setTitleColor(.tertiaryLabel, for: .disabled)
+        largeButton.addTarget(self, action: #selector(handleLargerTap), for: .touchUpInside)
+
+        for div in [div1, div2] {
+            div.translatesAutoresizingMaskIntoConstraints = false
+            div.isUserInteractionEnabled = false
+        }
+
+        let segStack = UIStackView(arrangedSubviews: [smallButton, div1, resetButton, div2, largeButton])
+        segStack.translatesAutoresizingMaskIntoConstraints = false
+        segStack.axis = .horizontal
+        segStack.alignment = .fill
+        segStack.spacing = 0
+        pillContainer.addSubview(segStack)
+
+        let px = 1.0 / UIScreen.main.scale
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 48),
+            badge.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 13),
+            badge.centerYAnchor.constraint(equalTo: centerYAnchor),
+            badge.widthAnchor.constraint(equalToConstant: 29),
+            badge.heightAnchor.constraint(equalToConstant: 29),
+
+            iconView.centerXAnchor.constraint(equalTo: badge.centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
+
+            titleLabel.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 11),
+            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: pillContainer.leadingAnchor, constant: -8),
+
+            pillContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -13),
+            pillContainer.centerYAnchor.constraint(equalTo: centerYAnchor),
+            pillContainer.heightAnchor.constraint(equalToConstant: 32),
+
+            segStack.topAnchor.constraint(equalTo: pillContainer.topAnchor),
+            segStack.bottomAnchor.constraint(equalTo: pillContainer.bottomAnchor),
+            segStack.leadingAnchor.constraint(equalTo: pillContainer.leadingAnchor),
+            segStack.trailingAnchor.constraint(equalTo: pillContainer.trailingAnchor),
+
+            smallButton.widthAnchor.constraint(equalToConstant: 46),
+            div1.widthAnchor.constraint(equalToConstant: px),
+            resetButton.widthAnchor.constraint(equalToConstant: 58),
+            div2.widthAnchor.constraint(equalToConstant: px),
+            largeButton.widthAnchor.constraint(equalToConstant: 46)
+        ])
+
+        if showBottomSeparator {
+            let sep = UIView()
+            sep.translatesAutoresizingMaskIntoConstraints = false
+            sep.backgroundColor = UIColor.separator.withAlphaComponent(0.36)
+            sep.isUserInteractionEnabled = false
+            addSubview(sep)
+            NSLayoutConstraint.activate([
+                sep.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+                sep.trailingAnchor.constraint(equalTo: trailingAnchor),
+                sep.bottomAnchor.constraint(equalTo: bottomAnchor),
+                sep.heightAnchor.constraint(equalToConstant: px)
+            ])
+        }
+
+        refreshState()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        refreshState()
+    }
+
+    private func refreshState() {
+        let isDark = (traitCollection.userInterfaceStyle == .dark)
+        pillContainer.backgroundColor = UIColor.tertiarySystemFill.withAlphaComponent(isDark ? 0.55 : 0.72)
+        pillContainer.layer.borderWidth = 1.0 / UIScreen.main.scale
+        pillContainer.layer.borderColor = UIColor.separator.withAlphaComponent(0.32).cgColor
+        div1.backgroundColor = UIColor.separator.withAlphaComponent(0.38)
+        div2.backgroundColor = UIColor.separator.withAlphaComponent(0.38)
+
+        let enabled = item.isEnabled
+        let isCustom = (currentPercent != 100)
+        resetButton.setTitle("\(currentPercent)%", for: .normal)
+        resetButton.titleLabel?.font = .monospacedDigitSystemFont(ofSize: 13, weight: isCustom ? .bold : .semibold)
+        resetButton.setTitleColor(isCustom ? JBGlassPalette.foreground(for: .cobalt) : .label, for: .normal)
+        resetButton.backgroundColor = isCustom ? JBGlassPalette.chipFill(for: .cobalt) : .clear
+
+        let canShrink = enabled && currentPercent > 50
+        let canGrow = enabled && currentPercent < 150
+        smallButton.isEnabled = canShrink
+        smallButton.alpha = canShrink ? 1.0 : 0.35
+        largeButton.isEnabled = canGrow
+        largeButton.alpha = canGrow ? 1.0 : 0.35
+        resetButton.isEnabled = enabled
+        resetButton.alpha = enabled ? 1.0 : 0.35
+    }
+
+    @objc private func handleSmallerTap() {
+        UISelectionFeedbackGenerator().selectionChanged()
+        currentPercent = item.onStep(-1)
+        refreshState()
+    }
+
+    @objc private func handleResetTap() {
+        UISelectionFeedbackGenerator().selectionChanged()
+        currentPercent = item.onReset()
+        refreshState()
+    }
+
+    @objc private func handleLargerTap() {
+        UISelectionFeedbackGenerator().selectionChanged()
+        currentPercent = item.onStep(1)
+        refreshState()
+    }
+}
+
 final class JBGlassSheetController: UIViewController {
     enum HeaderIcon {
         case siteTitle(String, seedKey: String? = nil)
@@ -578,6 +768,7 @@ final class JBGlassSheetController: UIViewController {
     private let sheetSubtitle: String
     private let chips: [JBGlassChipItem]
     private let tiles: [JBGlassTileItem]
+    private let pageZoomItem: JBGlassPageZoomItem?
     private let sections: [[JBGlassRowItem]]
 
     private let dimView = UIView()
@@ -593,6 +784,7 @@ final class JBGlassSheetController: UIViewController {
         subtitle: String = "",
         chips: [JBGlassChipItem] = [],
         tiles: [JBGlassTileItem] = [],
+        pageZoomItem: JBGlassPageZoomItem? = nil,
         sections: [[JBGlassRowItem]]
     ) {
         self.headerIcon = icon
@@ -600,6 +792,7 @@ final class JBGlassSheetController: UIViewController {
         self.sheetSubtitle = subtitle
         self.chips = chips
         self.tiles = tiles
+        self.pageZoomItem = pageZoomItem
         self.sections = sections
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .overFullScreen
@@ -677,7 +870,8 @@ final class JBGlassSheetController: UIViewController {
         }
 
         let isDark = (traitCollection.userInterfaceStyle == .dark)
-        for group in sections where !group.isEmpty {
+        let nonEmptySections = sections.filter { !$0.isEmpty }
+        for (secIdx, group) in nonEmptySections.enumerated() {
             let groupCard = UIView()
             groupCard.translatesAutoresizingMaskIntoConstraints = false
             groupCard.backgroundColor = UIColor.secondarySystemGroupedBackground.withAlphaComponent(isDark ? 0.56 : 0.80)
@@ -691,6 +885,10 @@ final class JBGlassSheetController: UIViewController {
             rowsStack.translatesAutoresizingMaskIntoConstraints = false
             rowsStack.axis = .vertical
             rowsStack.spacing = 0
+            if secIdx == 0, let zoomItem = pageZoomItem {
+                let zoomRow = JBGlassPageZoomRowView(item: zoomItem, showBottomSeparator: !group.isEmpty)
+                rowsStack.addArrangedSubview(zoomRow)
+            }
             for (idx, rowItem) in group.enumerated() {
                 let rowCtrl = JBGlassRowControl(
                     item: rowItem,

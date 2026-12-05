@@ -21,10 +21,11 @@ extension BrowserViewController {
             }
         }
         lockdownWhitelistedDomains = merged
-        JBLog(
-            "LOCKDOWN",
-            "Global policy=\(config.lockdownGlobalPolicy) sys=\(systemLockdownEnabled) appBypass=\(lockdownAppBypassIgnored) syncedSites=\(lockdownWhitelistedDomains.count) processExempt=\(exempt)"
-        )
+        let summary = "Global policy=\(config.lockdownGlobalPolicy) sys=\(systemLockdownEnabled) appBypass=\(lockdownAppBypassIgnored) syncedSites=\(lockdownWhitelistedDomains.count) processExempt=\(exempt)"
+        if lastLoggedLockdownSignature != summary {
+            lastLoggedLockdownSignature = summary
+            JBLog("LOCKDOWN", summary)
+        }
     }
 
     func shouldEnforceLockdown(forURL urlString: String?) -> Bool {

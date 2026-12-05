@@ -98,7 +98,7 @@ final class DOMPurifier {
 final class SiteLiteModeEngine {
     static let shared = SiteLiteModeEngine()
 
-    private let ruleIdentifier = "jb_site_lite_mode_v1"
+    private let ruleIdentifier = "jb_site_lite_mode_v2"
     private(set) var cachedRuleList: WKContentRuleList?
     private var isCompiling = false
     private var waiters: [(WKContentRuleList?) -> Void] = []
@@ -122,6 +122,7 @@ final class SiteLiteModeEngine {
         let ident = ruleIdentifier
         store.lookUpContentRuleList(forIdentifier: ident) { [weak self] found, _ in
             if let found = found {
+                JBLog("LITE", "WKContentRuleList ready (id=\(ident))")
                 self?.finishCompilation(with: found)
                 return
             }
@@ -130,7 +131,10 @@ final class SiteLiteModeEngine {
                 encodedContentRuleList: SiteLiteModeEngine.liteModeRulesJSON
             ) { [weak self] compiled, err in
                 if let err = err {
-                    JBLog("LITE", "WKContentRuleList compile error: \(err.localizedDescription)")
+                    let nsErr = err as NSError
+                    JBLog("LITE", "WKContentRuleList compile error: \(err) userInfo=\(nsErr.userInfo)")
+                } else if compiled != nil {
+                    JBLog("LITE", "WKContentRuleList ready (id=\(ident))")
                 }
                 self?.finishCompilation(with: compiled)
             }
@@ -221,21 +225,118 @@ final class SiteLiteModeEngine {
 [
   {
     "trigger": {
-      "url-filter": "^https?://([^/]+\\.)?(google-analytics\\.com|googletagmanager\\.com|doubleclick\\.net|hm\\.baidu\\.com|hotjar\\.com|clarity\\.ms|sentry\\.io|googlesyndication\\.com|connect\\.facebook\\.net|analytics\\.tiktok\\.com)/",
+      "url-filter": "^https?://[^/]*google-analytics\\.com/",
+      "load-type": ["third-party"],
       "resource-type": ["script", "raw"]
     },
     "action": { "type": "block" }
   },
   {
     "trigger": {
-      "url-filter": "^https?://([^/]+\\.)?(fonts\\.googleapis\\.com|fonts\\.gstatic\\.com|use\\.typekit\\.net)/",
+      "url-filter": "^https?://[^/]*googletagmanager\\.com/",
+      "load-type": ["third-party"],
+      "resource-type": ["script", "raw"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://[^/]*doubleclick\\.net/",
+      "load-type": ["third-party"],
+      "resource-type": ["script", "raw"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://[^/]*hm\\.baidu\\.com/",
+      "load-type": ["third-party"],
+      "resource-type": ["script", "raw"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://[^/]*hotjar\\.com/",
+      "load-type": ["third-party"],
+      "resource-type": ["script", "raw"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://[^/]*clarity\\.ms/",
+      "load-type": ["third-party"],
+      "resource-type": ["script", "raw"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://[^/]*sentry\\.io/",
+      "load-type": ["third-party"],
+      "resource-type": ["script", "raw"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://[^/]*googlesyndication\\.com/",
+      "load-type": ["third-party"],
+      "resource-type": ["script", "raw"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://[^/]*connect\\.facebook\\.net/",
+      "load-type": ["third-party"],
+      "resource-type": ["script", "raw"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://[^/]*analytics\\.tiktok\\.com/",
+      "load-type": ["third-party"],
+      "resource-type": ["script", "raw"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://[^/]*fonts\\.googleapis\\.com/",
+      "load-type": ["third-party"],
       "resource-type": ["font", "style-sheet"]
     },
     "action": { "type": "block" }
   },
   {
     "trigger": {
-      "url-filter": "^https?://[^?#]+\\.gif([?#].*)?$",
+      "url-filter": "^https?://[^/]*fonts\\.gstatic\\.com/",
+      "load-type": ["third-party"],
+      "resource-type": ["font", "style-sheet"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://[^/]*use\\.typekit\\.net/",
+      "load-type": ["third-party"],
+      "resource-type": ["font", "style-sheet"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://[^?#]+\\.gif$",
+      "resource-type": ["image"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://[^?#]+\\.gif\\?",
       "resource-type": ["image"]
     },
     "action": { "type": "block" }
@@ -243,6 +344,7 @@ final class SiteLiteModeEngine {
   {
     "trigger": {
       "url-filter": ".*",
+      "load-type": ["third-party"],
       "resource-type": ["media"]
     },
     "action": { "type": "block" }

@@ -391,6 +391,7 @@ final class BrowserViewController: UIViewController,
     var systemLockdownEnabled: Bool = false
     var lockdownAppBypassIgnored: Bool = false
     var lockdownWhitelistedDomains: Set<String> = []
+    var lastLoggedLockdownSignature: String? = nil
     var lastUserTouchTime: TimeInterval = 0
     var lastBarTransitionAt: TimeInterval = 0
     var isAddressBarMinimized: Bool = false

@@ -502,9 +502,9 @@ extension BrowserViewController {
     func applyPageZoom(to webView: WKWebView, url: URL?) {
         let percent = sitePageZoomPercent(for: url)
         let target = CGFloat(percent) / 100.0
-        if webView.superview === webContainerView {
+        if let container = webView.superview {
             view.layoutIfNeeded()
-            webContainerView.layoutIfNeeded()
+            container.layoutIfNeeded()
         }
         if abs(JBWebViewGetViewScale(webView) - target) > 0.001 {
             JBWebViewSetViewScale(webView, target)

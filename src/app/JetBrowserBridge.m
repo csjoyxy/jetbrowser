@@ -18,6 +18,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <malloc/malloc.h>
+#include <mach/mach.h>
 
 #define POSIX_SPAWN_PERSONA_FLAGS_OVERRIDE 1
 extern int posix_spawnattr_set_persona_np(const posix_spawnattr_t *, uid_t, uint32_t);
@@ -474,6 +475,54 @@ void JBBridgeReleaseMallocPressure(void) {
 void JBBridgeReleaseHostMemory(void) {
     [[NSURLCache sharedURLCache] removeAllCachedResponses];
     (void)malloc_zone_pressure_relief(NULL, 0);
+}
+
+struct jb_rusage_info_v4 {
+    uint8_t  ri_uuid[16];
+    uint64_t ri_user_time;
+    uint64_t ri_system_time;
+    uint64_t ri_pkg_idle_wkups;
+    uint64_t ri_interrupt_wkups;
+    uint64_t ri_pageins;
+    uint64_t ri_wired_size;
+    uint64_t ri_resident_size;
+    uint64_t ri_phys_footprint;
+    uint64_t ri_reserved[28];
+};
+
+NSInteger JBBridgeCurrentProcessFootprintMB(void) {
+    task_vm_info_data_t vmInfo;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vmInfo, &count);
+    if (kr == KERN_SUCCESS) {
+        return (NSInteger)(vmInfo.phys_footprint / (1024ULL * 1024ULL));
+    }
+    return -1;
+}
+
+NSInteger JBBridgeProcessFootprintMB(pid_t pid) {
+    if (pid <= 0) {
+        return -1;
+    }
+    if (pid == getpid()) {
+        return JBBridgeCurrentProcessFootprintMB();
+    }
+    typedef int (*JBProcPidRusageFn)(int pid, int flavor, void *buffer);
+    static JBProcPidRusageFn sProcPidRusage = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sProcPidRusage = (JBProcPidRusageFn)dlsym(RTLD_DEFAULT, "proc_pid_rusage");
+    });
+    if (!sProcPidRusage) {
+        return -1;
+    }
+    struct jb_rusage_info_v4 ri;
+    memset(&ri, 0, sizeof(ri));
+    // RUSAGE_INFO_V4 == 4 on Darwin/XNU
+    if (sProcPidRusage((int)pid, 4, (void *)&ri) == 0) {
+        return (NSInteger)(ri.ri_phys_footprint / (1024ULL * 1024ULL));
+    }
+    return -1;
 }
 
 #pragma clang diagnostic push
@@ -1368,6 +1417,43 @@ void JBBridgeApplyWebpageLockdownPreference(WKWebpagePreferences *prefs, BOOL lo
             ((void (*)(id, SEL, BOOL))objc_msgSend)(prefs, privSel, lockdownEnabled);
         } @catch (__unused NSException *ex) {}
     }
+}
+
+void JBWebViewSetViewScale(WKWebView *webView, CGFloat scale) {
+    if (!webView) return;
+    if (@available(iOS 14.0, *)) {
+        if (fabs(webView.pageZoom - 1.0) > 0.001) {
+            webView.pageZoom = 1.0;
+        }
+    }
+    SEL setSel = NSSelectorFromString(@"_setViewScale:");
+    if ([webView respondsToSelector:setSel]) {
+        @try {
+            ((void (*)(id, SEL, CGFloat))objc_msgSend)(webView, setSel, scale);
+            return;
+        } @catch (__unused NSException *ex) {}
+    }
+    if (@available(iOS 14.0, *)) {
+        webView.pageZoom = scale;
+    }
+}
+
+CGFloat JBWebViewGetViewScale(WKWebView *webView) {
+    if (!webView) return 1.0;
+    SEL getSel = NSSelectorFromString(@"_viewScale");
+    if ([webView respondsToSelector:getSel]) {
+        @try {
+            CGFloat val = ((CGFloat (*)(id, SEL))objc_msgSend)(webView, getSel);
+            if (val > 0.01) {
+                return val;
+            }
+        } @catch (__unused NSException *ex) {}
+    }
+    if (@available(iOS 14.0, *)) {
+        CGFloat z = webView.pageZoom;
+        return (z > 0.01) ? z : 1.0;
+    }
+    return 1.0;
 }
 
 // MARK: - TLS Certificate Info & Self-Signed Trust Helper

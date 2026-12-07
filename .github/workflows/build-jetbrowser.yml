@@ -67,6 +67,9 @@ jobs:
             app/TabSwitcherSheet.swift \
             app/BrowserSettingsView.swift \
             app/BrowserViewController.swift \
+            app/BrowserViewController+Memory.swift \
+            app/BrowserViewController+ControlCenter.swift \
+            app/BrowserViewController+WebKitDelegates.swift \
             app/AppMain.swift \
             -Xlinker -rpath -Xlinker /usr/lib/swift \
             -lsqlite3 \

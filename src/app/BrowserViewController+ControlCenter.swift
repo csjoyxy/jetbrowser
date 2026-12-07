@@ -1,0 +1,773 @@
+import UIKit
+import SwiftUI
+import WebKit
+import Security
+import UniformTypeIdentifiers
+
+// MARK: - BrowserViewController + Control Center & Site Policy
+
+extension BrowserViewController {
+    func presentMoreControlSheet(startAtSiteSettings: Bool = false) {
+        dismissFloatingZoomPill(animated: false)
+        let wv = currentWebView
+        let liveURLStr = (currentTab?.isStartPage == true)
+            ? ""
+            : (wv?.url?.absoluteString ?? currentTab?.urlString ?? "")
+        let host = JBURLHelper.hostKey(liveURLStr)
+        let rawTitle = (wv?.title ?? currentTab?.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayTitle = host.isEmpty ? "JetBrowser" : host
+
+        let headerIcon: JBGlassSheetController.HeaderIcon = host.isEmpty
+            ? .symbol(
+                name: "sparkles",
+                top: UIColor(red: 0.14, green: 0.45, blue: 0.96, alpha: 1),
+                bottom: UIColor(red: 0.08, green: 0.30, blue: 0.78, alpha: 1)
+            )
+            : .siteTitle(rawTitle.isEmpty ? host : rawTitle, seedKey: host)
+
+        let hasLivePage = !liveURLStr.isEmpty
+        let pageURL = hasLivePage ? URL(string: liveURLStr) : nil
+        let pageScheme = pageURL?.scheme?.lowercased() ?? ""
+        let isHTTPPage = hasLivePage && (pageScheme == "http" || pageScheme == "https") && !host.isEmpty
+
+        let existingBM = hasLivePage ? BookmarkSyncEngine.shared.findBookmark(byURL: liveURLStr) : nil
+        let buildPrimaryChips: () -> [JBGlassChipItem] = { [weak self] in
+            guard let self = self, isHTTPPage else { return [] }
+            var result: [JBGlassChipItem] = []
+            let curUA = WebCompatEngine.effectiveUAMode(
+                forURL: liveURLStr,
+                defaultMode: self.config.defaultUAMode,
+                siteOverrides: self.config.siteOverrides
+            )
+            if curUA == .desktopMac {
+                result.append(JBGlassChipItem(symbol: "desktopcomputer", text: "桌面", tint: .systemIndigo))
+            } else if curUA == .nativeIOS16 {
+                result.append(JBGlassChipItem(symbol: "iphone.radiowaves.left.and.right", text: "原生UA", tint: .systemTeal))
+            }
+            if !self.shouldEnforceLockdown(forURL: liveURLStr) {
+                result.append(JBGlassChipItem(symbol: "bolt.shield.fill", text: "白名单", tint: .systemGreen))
+            }
+            let zoomPct = self.sitePageZoomPercent(for: pageURL)
+            if zoomPct != 100 {
+                result.append(JBGlassChipItem(symbol: "textformat.size", text: "\(zoomPct)%", tint: .systemBlue))
+            }
+            return result
+        }
+
+        let tiles: [JBGlassTileItem] = [
+            JBGlassTileItem(
+                symbol: existingBM != nil ? "star.fill" : "star",
+                title: existingBM != nil ? "已收藏" : "收藏网页",
+                tint: .systemOrange,
+                isActive: existingBM != nil,
+                isEnabled: hasLivePage
+            ) { [weak self] in
+                guard let self = self, hasLivePage else { return }
+                if let bm = existingBM {
+                    BookmarkSyncEngine.shared.deleteNode(id: bm.id)
+                    JBToastBanner.show(in: self.view, message: "已移除书签", symbol: "bookmark.slash", tint: .systemOrange)
+                } else {
+                    BookmarkSyncEngine.shared.addOrUpdateBookmark(
+                        title: rawTitle.isEmpty ? host : rawTitle,
+                        urlString: liveURLStr,
+                        isFavorite: true
+                    )
+                    JBToastBanner.show(in: self.view, message: "已加入收藏并排队同步", symbol: "star.fill", tint: .systemOrange)
+                }
+            },
+            JBGlassTileItem(
+                symbol: "square.and.arrow.up",
+                title: "分享/拷贝",
+                tint: .systemBlue,
+                isEnabled: pageURL != nil
+            ) { [weak self] in
+                if let url = pageURL {
+                    self?.presentSystemShare(items: [url])
+                }
+            },
+            JBGlassTileItem(
+                symbol: "doc.text.magnifyingglass",
+                title: "页内查找",
+                tint: .systemTeal,
+                isActive: !findBar.isHidden,
+                isEnabled: hasLivePage
+            ) { [weak self] in
+                self?.findBar.activate()
+            },
+            JBGlassTileItem(
+                symbol: "safari.fill",
+                title: "外部接力",
+                tint: .systemIndigo,
+                isEnabled: pageURL != nil
+            ) { [weak self] in
+                if let url = pageURL {
+                    self?.presentExternalBrowserPicker(for: url)
+                }
+            }
+        ]
+
+        let buildPrimarySections: () -> [[JBGlassRowItem]] = { [weak self] in
+            guard let self = self else { return [] }
+            let curZoom = isHTTPPage ? self.sitePageZoomPercent(for: pageURL) : 100
+            let chipCount = buildPrimaryChips().count
+            let siteStatus: String = {
+                if !isHTTPPage { return "仅网页可用" }
+                return chipCount > 0 ? "\(chipCount) 项已启用" : "默认"
+            }()
+
+            return [[
+                JBGlassRowItem(
+                    symbol: "textformat.size",
+                    tint: .systemBlue,
+                    title: "页面缩放",
+                    trailingText: isHTTPPage ? "\(curZoom)%" : "—",
+                    isSelected: isHTTPPage && curZoom != 100,
+                    showsChevron: isHTTPPage && curZoom == 100,
+                    isEnabled: isHTTPPage
+                ) { [weak self] in
+                    self?.presentFloatingZoomPill()
+                },
+                JBGlassRowItem(
+                    symbol: "slider.horizontal.3",
+                    tint: .systemIndigo,
+                    title: "网站设置",
+                    trailingText: siteStatus,
+                    showsChevron: true,
+                    isEnabled: isHTTPPage,
+                    opensSecondaryPage: true
+                ) {}
+            ]]
+        }
+
+        let quickTools: [JBGlassQuickToolItem] = [
+            JBGlassQuickToolItem(
+                symbol: "icloud.and.arrow.up",
+                title: "书签",
+                tint: .systemTeal
+            ) { [weak self] in
+                self?.presentBookmarkHub()
+            },
+            JBGlassQuickToolItem(
+                symbol: "clock.arrow.circlepath",
+                title: "历史与下载",
+                tint: .systemBlue
+            ) { [weak self] in
+                self?.presentHistoryAndDownloads(initialTab: 0)
+            },
+            JBGlassQuickToolItem(
+                symbol: "curlybraces.square.fill",
+                title: "油猴脚本",
+                tint: .systemOrange
+            ) { [weak self] in
+                self?.presentUserscriptsHub()
+            },
+            JBGlassQuickToolItem(
+                symbol: "gearshape.fill",
+                title: "全局设置",
+                tint: .systemIndigo
+            ) { [weak self] in
+                self?.presentGlobalSettings()
+            }
+        ]
+
+        let secondaryPage: JBGlassSecondaryPage? = isHTTPPage ? JBGlassSecondaryPage(
+            title: "网站设置",
+            subtitle: host
+        ) { [weak self] in
+            guard let self = self else { return [] }
+            let curUA = WebCompatEngine.effectiveUAMode(
+                forURL: liveURLStr,
+                defaultMode: self.config.defaultUAMode,
+                siteOverrides: self.config.siteOverrides
+            )
+            let isDesktop = (curUA == .desktopMac)
+            let restoreMode: UAMode = (self.config.defaultUAMode == .nativeIOS16) ? .safari18Mobile : self.config.defaultUAMode
+            let siteAutoTrans = (self.config.siteOverrides[host]?.autoTranslate == true)
+            let purifierOn = DOMPurifier.isPurifierActive(
+                forURL: liveURLStr,
+                globalEnabled: self.config.domPurifierEnabled,
+                siteOverrides: self.config.siteOverrides
+            )
+            let siteAllowsPopups = (self.config.siteOverrides[host]?.allowPopups == true)
+            let enforceLockdown = self.shouldEnforceLockdown(forURL: liveURLStr)
+            let compatEnabled = (self.config.siteOverrides[host]?.webCompatDisabled != true)
+
+            let displayAndPerfGroup: [JBGlassRowItem] = [
+                JBGlassRowItem(
+                    symbol: "desktopcomputer",
+                    tint: .systemIndigo,
+                    title: "桌面版网站",
+                    toggleState: isDesktop,
+                    dismissesSheet: false
+                ) { [weak self] in
+                    self?.setSiteUAMode(host: host, mode: isDesktop ? .safari18Mobile : .desktopMac)
+                }
+            ]
+
+            let contentAndTranslateGroup: [JBGlassRowItem] = [
+                JBGlassRowItem(
+                    symbol: "globe",
+                    tint: .systemTeal,
+                    title: "此域名自动翻译外文",
+                    toggleState: siteAutoTrans,
+                    dismissesSheet: false
+                ) { [weak self] in
+                    self?.setSiteAutoTranslate(host: host, enabled: !siteAutoTrans)
+                },
+                JBGlassRowItem(
+                    symbol: "sparkles",
+                    tint: .systemGreen,
+                    title: "DOM 空白框净化",
+                    toggleState: purifierOn,
+                    dismissesSheet: false
+                ) { [weak self] in
+                    self?.toggleSitePurifier(host: host)
+                },
+                JBGlassRowItem(
+                    symbol: "uiwindow.split.2x1",
+                    tint: .systemBlue,
+                    title: "允许此站点新窗口弹窗",
+                    toggleState: siteAllowsPopups,
+                    dismissesSheet: false
+                ) { [weak self] in
+                    self?.setSiteAllowPopups(host: host, allow: !siteAllowsPopups)
+                }
+            ]
+
+            let lowLevelGroup: [JBGlassRowItem] = [
+                JBGlassRowItem(
+                    symbol: enforceLockdown ? "lock.shield.fill" : "bolt.shield.fill",
+                    tint: enforceLockdown ? .systemOrange : .systemGreen,
+                    title: "Lockdown 例外白名单",
+                    trailingText: enforceLockdown ? "锁定沙盒" : "满血放行",
+                    toggleState: !enforceLockdown,
+                    dismissesSheet: false
+                ) { [weak self] in
+                    self?.toggleDomainLockdownWhitelist(host: host, currentlyLocked: enforceLockdown)
+                },
+                JBGlassRowItem(
+                    symbol: "iphone.radiowaves.left.and.right",
+                    tint: .systemIndigo,
+                    title: curUA == .nativeIOS16 ? "此域名恢复伪装 UA" : "此域名回退原生 UA",
+                    trailingText: curUA == .nativeIOS16 ? "→ \(restoreMode.shortLabel)" : curUA.shortLabel,
+                    dismissesSheet: false
+                ) { [weak self] in
+                    self?.setSiteUAMode(host: host, mode: curUA == .nativeIOS16 ? restoreMode : .nativeIOS16)
+                },
+                JBGlassRowItem(
+                    symbol: "wrench.and.screwdriver.fill",
+                    tint: .systemTeal,
+                    title: "WebCompat 兼容补丁",
+                    toggleState: compatEnabled,
+                    dismissesSheet: false
+                ) { [weak self] in
+                    self?.toggleSiteWebCompat(host: host)
+                },
+                JBGlassRowItem(
+                    symbol: "moon.zzz.fill",
+                    tint: .systemOrange,
+                    title: "立即强制脱水当前标签",
+                    trailingText: "0 MB 挂起",
+                    dismissesSheet: true
+                ) { [weak self] in
+                    self?.forceDehydrateCurrentTab()
+                }
+            ]
+
+            var groups: [[JBGlassRowItem]] = [displayAndPerfGroup, contentAndTranslateGroup, lowLevelGroup]
+            if startAtSiteSettings {
+                let zoomURL = self.currentWebView?.url ?? URL(string: liveURLStr)
+                let zoomPct = self.sitePageZoomPercent(for: zoomURL)
+                let zoomQuickGroup: [JBGlassRowItem] = [
+                    JBGlassRowItem(
+                        symbol: "textformat.size",
+                        tint: .systemBlue,
+                        title: "页面缩放",
+                        trailingText: "\(zoomPct)%",
+                        isSelected: zoomPct != 100,
+                        showsChevron: zoomPct == 100,
+                        dismissesSheet: true
+                    ) { [weak self] in
+                        self?.presentFloatingZoomPill()
+                    }
+                ]
+                groups.insert(zoomQuickGroup, at: 0)
+            }
+            return groups
+        } : nil
+
+        let sheet = JBGlassSheetController(
+            icon: headerIcon,
+            title: displayTitle,
+            chips: buildPrimaryChips(),
+            tiles: tiles,
+            quickTools: quickTools,
+            sections: buildPrimarySections(),
+            primaryChipsProvider: buildPrimaryChips,
+            primarySectionsProvider: buildPrimarySections,
+            secondaryPage: secondaryPage,
+            startAtSecondary: startAtSiteSettings
+        )
+        present(sheet, animated: false)
+    }
+
+    func togglePageTranslationOnCurrentTab() {
+        guard currentTab?.isStartPage == false, let wv = currentWebView else { return }
+        PageTranslationEngine.shared.toggleTranslation(on: wv, config: config) { [weak self] active, msg in
+            guard let self = self else { return }
+            self.refreshAddressBarState()
+            if let msg = msg, !msg.isEmpty {
+                JBToastBanner.show(
+                    in: self.view,
+                    message: msg,
+                    symbol: active ? "character.bubble.fill" : "arrow.uturn.backward.circle.fill",
+                    tint: active ? .systemBlue : .secondaryLabel
+                )
+            }
+        }
+    }
+
+    func switchPageTranslationModeOnCurrentTab(to mode: TranslateDisplayMode) {
+        config.effectiveTranslateDisplayMode = mode
+        config.save()
+        guard currentTab?.isStartPage == false, let wv = currentWebView else {
+            refreshAddressBarState()
+            return
+        }
+        PageTranslationEngine.shared.switchDisplayMode(on: wv, to: mode, config: config) { [weak self] active, msg in
+            guard let self = self else { return }
+            self.refreshAddressBarState()
+            if let msg = msg, !msg.isEmpty {
+                JBToastBanner.show(
+                    in: self.view,
+                    message: msg,
+                    symbol: active ? "character.bubble.fill" : "exclamationmark.triangle.fill",
+                    tint: active ? .systemBlue : .systemOrange
+                )
+            }
+        }
+    }
+
+    func restorePageTranslationOnCurrentTab() {
+        guard let wv = currentWebView else { return }
+        PageTranslationEngine.shared.restoreOriginal(on: wv) { [weak self] in
+            guard let self = self else { return }
+            self.refreshAddressBarState()
+            JBToastBanner.show(in: self.view, message: "已还原网页原文", symbol: "arrow.uturn.backward.circle.fill")
+        }
+    }
+
+    func toggleTranslateProviderQuick() {
+        let next: TranslateProvider = (config.effectiveTranslateProvider == .freeAggregator)
+            ? .openAICompatible
+            : .freeAggregator
+        if next == .openAICompatible && config.effectiveOpenAIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            JBToastBanner.show(
+                in: view,
+                message: "请先在「设置 → 网页翻译引擎」填写 OpenAI API Key",
+                symbol: "key.fill",
+                tint: .systemOrange
+            )
+            presentGlobalSettings()
+            return
+        }
+        config.effectiveTranslateProvider = next
+        config.save()
+        refreshAddressBarState()
+        if let wv = currentWebView, PageTranslationEngine.shared.isTranslated(webView: wv) {
+            let curMode = PageTranslationEngine.shared.activeMode(for: wv, fallback: config.effectiveTranslateDisplayMode)
+            PageTranslationEngine.shared.restoreOriginal(on: wv) { [weak self, weak wv] in
+                guard let self = self, let wv = wv else { return }
+                PageTranslationEngine.shared.activateTranslation(on: wv, mode: curMode, config: self.config) { [weak self] _, _ in
+                    self?.refreshAddressBarState()
+                }
+            }
+        }
+        JBToastBanner.show(
+            in: view,
+            message: "已切换为「\(next.shortTitle)」",
+            symbol: "bolt.horizontal.circle.fill",
+            tint: .systemBlue
+        )
+    }
+
+    private func setSiteAutoTranslate(host: String, enabled: Bool) {
+        guard !host.isEmpty else { return }
+        var ov = config.siteOverrides[host] ?? SitePolicyOverride()
+        ov.autoTranslate = enabled ? true : nil
+        config.siteOverrides[host] = ov.isDefault ? nil : ov
+        config.save()
+        refreshAddressBarState()
+        if enabled, let wv = currentWebView, !PageTranslationEngine.shared.isTranslated(webView: wv) {
+            PageTranslationEngine.shared.activateTranslation(
+                on: wv,
+                mode: config.effectiveTranslateDisplayMode,
+                config: config
+            ) { [weak self] _, _ in
+                self?.refreshAddressBarState()
+            }
+        }
+        JBToastBanner.show(
+            in: view,
+            message: enabled ? "已开启 \(host) 自动外文翻译" : "\(host) 已恢复手动触发翻译",
+            symbol: "globe",
+            tint: enabled ? .systemTeal : .systemBlue
+        )
+    }
+
+    private func setSiteUAMode(host: String, mode: UAMode) {
+        guard !host.isEmpty else { return }
+        var ov = config.siteOverrides[host] ?? SitePolicyOverride()
+        ov.uaMode = (mode == config.defaultUAMode) ? "inherit" : mode.rawValue
+        config.siteOverrides[host] = ov.isDefault ? nil : ov
+        config.save()
+        refreshAddressBarState()
+
+        if let wv = currentWebView {
+            wv.customUserAgent = WebCompatEngine.customUserAgentString(for: mode)
+            wv.reload()
+        }
+        JBToastBanner.show(in: view, message: "\(host) 已切换为 \(mode.shortLabel)", symbol: "desktopcomputer", tint: .systemIndigo)
+    }
+
+    private func toggleSitePurifier(host: String) {
+        guard !host.isEmpty else { return }
+        var ov = config.siteOverrides[host] ?? SitePolicyOverride()
+        ov.domPurifierDisabled.toggle()
+        config.siteOverrides[host] = ov.isDefault ? nil : ov
+        config.save()
+        refreshAddressBarState()
+
+        if let wv = currentWebView {
+            injectConfiguredScriptsAndRules(into: wv.configuration.userContentController, forURL: wv.url?.absoluteString)
+            wv.reload()
+        }
+    }
+
+    private func toggleSiteWebCompat(host: String) {
+        guard !host.isEmpty else { return }
+        var ov = config.siteOverrides[host] ?? SitePolicyOverride()
+        ov.webCompatDisabled.toggle()
+        let compatOn = !ov.webCompatDisabled
+        config.siteOverrides[host] = ov.isDefault ? nil : ov
+        config.save()
+        refreshAddressBarState()
+
+        if let wv = currentWebView {
+            injectConfiguredScriptsAndRules(into: wv.configuration.userContentController, forURL: wv.url?.absoluteString)
+            wv.reload()
+        }
+        JBToastBanner.show(
+            in: view,
+            message: compatOn ? "已开启 \(host) WebCompat 兼容补丁" : "已关闭 \(host) WebCompat 兼容补丁",
+            symbol: "wrench.and.screwdriver.fill",
+            tint: compatOn ? .systemTeal : .secondaryLabel
+        )
+    }
+
+    private func setSiteLockdown(host: String, policy: String) {
+        guard !host.isEmpty else { return }
+        var ov = config.siteOverrides[host] ?? SitePolicyOverride()
+        ov.lockdownMode = policy
+        config.siteOverrides[host] = ov.isDefault ? nil : ov
+        config.save()
+        refreshAddressBarState()
+        currentWebView?.reload()
+        JBToastBanner.show(
+            in: view,
+            message: "\(host)：\(JBLockdownPolicy.siteTitle(for: policy))",
+            symbol: "lock.shield.fill",
+            tint: .systemOrange
+        )
+    }
+
+    func setSiteAllowPopups(host: String, allow: Bool) {
+        guard !host.isEmpty else { return }
+        var ov = config.siteOverrides[host] ?? SitePolicyOverride()
+        ov.allowPopups = allow ? true : nil
+        config.siteOverrides[host] = ov.isDefault ? nil : ov
+        config.save()
+        refreshAddressBarState()
+        JBToastBanner.show(
+            in: view,
+            message: allow ? "已始终允许 \(host) 打开新窗口" : "\(host) 已恢复默认弹窗策略",
+            symbol: allow ? "checkmark.shield.fill" : "hand.raised.fill",
+            tint: allow ? .systemGreen : .systemBlue
+        )
+    }
+
+    // MARK: - Per-Site Page Zoom (WKWebView.pageZoom)
+
+    private static let pageZoomPresets: [Int] = [50, 75, 85, 100, 115, 125, 150]
+
+    func sitePageZoomPercent(for url: URL?) -> Int {
+        guard let url = url,
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https") else {
+            return 100
+        }
+        let host = JBURLHelper.hostKey(url.absoluteString)
+        guard !host.isEmpty,
+              let raw = config.siteOverrides[host]?.pageZoomPercent,
+              Self.pageZoomPresets.contains(raw) else {
+            return 100
+        }
+        return raw
+    }
+
+    func applyPageZoom(to webView: WKWebView, url: URL?) {
+        let percent = sitePageZoomPercent(for: url)
+        let target = CGFloat(percent) / 100.0
+        if abs(JBWebViewGetViewScale(webView) - target) > 0.001 {
+            JBWebViewSetViewScale(webView, target)
+        }
+    }
+
+    @discardableResult
+    func updateCurrentSitePageZoom(to percent: Int) -> Int {
+        let clampedPercent = Self.pageZoomPresets.contains(percent) ? percent : 100
+        let fallbackURL = (currentTab?.isStartPage == false) ? URL(string: currentTab?.urlString ?? "") : nil
+        let targetURL = currentWebView?.url ?? fallbackURL
+        guard let url = targetURL,
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https") else {
+            return 100
+        }
+        let host = JBURLHelper.hostKey(url.absoluteString)
+        guard !host.isEmpty else { return 100 }
+
+        var ov = config.siteOverrides[host] ?? SitePolicyOverride()
+        ov.pageZoomPercent = (clampedPercent == 100) ? nil : clampedPercent
+        config.siteOverrides[host] = ov.isDefault ? nil : ov
+        config.save()
+        refreshAddressBarState()
+
+        if let curWV = currentWebView {
+            applyPageZoom(to: curWV, url: curWV.url ?? url)
+        }
+        for (tid, wv) in webViews {
+            let tabURL = config.tabs.first(where: { $0.id == tid }).flatMap { URL(string: $0.urlString) }
+            if let liveOrTabURL = wv.url ?? tabURL,
+               JBURLHelper.hostKey(liveOrTabURL.absoluteString) == host {
+                applyPageZoom(to: wv, url: liveOrTabURL)
+            }
+        }
+        return clampedPercent
+    }
+
+    @discardableResult
+    func stepCurrentSitePageZoom(delta: Int) -> Int {
+        let fallbackURL = (currentTab?.isStartPage == false) ? URL(string: currentTab?.urlString ?? "") : nil
+        let cur = sitePageZoomPercent(for: currentWebView?.url ?? fallbackURL)
+        let curIdx = Self.pageZoomPresets.firstIndex(of: cur) ?? Self.pageZoomPresets.firstIndex(of: 100) ?? 3
+        let nextIdx = max(0, min(Self.pageZoomPresets.count - 1, curIdx + delta))
+        return updateCurrentSitePageZoom(to: Self.pageZoomPresets[nextIdx])
+    }
+
+    @discardableResult
+    func resetCurrentSitePageZoom() -> Int {
+        return updateCurrentSitePageZoom(to: 100)
+    }
+}
+
+extension BrowserViewController: UIContextMenuInteractionDelegate {
+    func contextMenuInteraction(
+        _ interaction: UIContextMenuInteraction,
+        configurationForMenuAtLocation location: CGPoint
+    ) -> UIContextMenuConfiguration? {
+        guard let target = addressBar.contextMenuTarget(for: interaction) else {
+            return nil
+        }
+
+        let liveURLStr = (currentTab?.isStartPage == true)
+            ? ""
+            : (currentWebView?.url?.absoluteString ?? currentTab?.urlString ?? "")
+        let host = JBURLHelper.hostKey(liveURLStr)
+
+        switch target {
+        case .translate:
+            guard !liveURLStr.isEmpty else { return nil }
+            let wv = currentWebView
+            let isTranslated = PageTranslationEngine.shared.isTranslated(webView: wv)
+            let activeMode = PageTranslationEngine.shared.activeMode(for: wv, fallback: config.effectiveTranslateDisplayMode)
+            let siteAutoTrans = (!host.isEmpty && (config.siteOverrides[host]?.autoTranslate ?? false))
+            let actions: [UIAction] = [
+                UIAction(
+                    title: "仅显示译文",
+                    image: UIImage(systemName: "doc.plaintext"),
+                    state: (isTranslated && activeMode == .targetOnly) ? .on : .off
+                ) { [weak self] _ in
+                    self?.switchPageTranslationModeOnCurrentTab(to: .targetOnly)
+                },
+                UIAction(
+                    title: "双语对照",
+                    image: UIImage(systemName: "text.bubble"),
+                    state: (isTranslated && activeMode == .bilingual) ? .on : .off
+                ) { [weak self] _ in
+                    self?.switchPageTranslationModeOnCurrentTab(to: .bilingual)
+                },
+                UIAction(
+                    title: "恢复原文",
+                    image: UIImage(systemName: "arrow.uturn.backward"),
+                    attributes: isTranslated ? .destructive : .disabled
+                ) { [weak self] _ in
+                    self?.restorePageTranslationOnCurrentTab()
+                },
+                UIAction(
+                    title: "此域名自动翻译",
+                    image: UIImage(systemName: "globe"),
+                    attributes: host.isEmpty ? .disabled : [],
+                    state: siteAutoTrans ? .on : .off
+                ) { [weak self] _ in
+                    self?.setSiteAutoTranslate(host: host, enabled: !siteAutoTrans)
+                }
+            ]
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+                UIMenu(title: "网页翻译", children: actions)
+            }
+
+        case .reloadStop:
+            guard !liveURLStr.isEmpty else { return nil }
+            let curUA = WebCompatEngine.effectiveUAMode(
+                forURL: liveURLStr,
+                defaultMode: config.defaultUAMode,
+                siteOverrides: config.siteOverrides
+            )
+            let toggleTarget: UAMode = (curUA == .desktopMac) ? .safari18Mobile : .desktopMac
+            let actions: [UIAction] = [
+                UIAction(
+                    title: "切换桌面/移动版",
+                    image: UIImage(systemName: curUA == .desktopMac ? "iphone" : "desktopcomputer"),
+                    attributes: host.isEmpty ? .disabled : []
+                ) { [weak self] _ in
+                    self?.setSiteUAMode(host: host, mode: toggleTarget)
+                },
+                UIAction(
+                    title: "忽略缓存强制刷新",
+                    image: UIImage(systemName: "arrow.clockwise.circle")
+                ) { [weak self] _ in
+                    self?.errorOverlay.isHidden = true
+                    self?.currentWebView?.reloadFromOrigin()
+                },
+                UIAction(
+                    title: "立即脱水释放内存",
+                    image: UIImage(systemName: "moon.zzz.fill")
+                ) { [weak self] _ in
+                    self?.forceDehydrateCurrentTab()
+                }
+            ]
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+                UIMenu(title: "", children: actions)
+            }
+
+        case .address:
+            var actions: [UIAction] = []
+            if !liveURLStr.isEmpty {
+                actions.append(
+                    UIAction(
+                        title: "拷贝链接",
+                        image: UIImage(systemName: "doc.on.doc")
+                    ) { [weak self] _ in
+                        UIPasteboard.general.string = liveURLStr
+                        if let self = self {
+                            JBToastBanner.show(in: self.view, message: "链接已复制到剪贴板", symbol: "doc.on.doc.fill", tint: .systemTeal)
+                        }
+                    }
+                )
+            }
+            if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !clip.isEmpty {
+                actions.append(
+                    UIAction(
+                        title: "粘贴并前往",
+                        image: UIImage(systemName: "doc.on.clipboard")
+                    ) { [weak self] _ in
+                        self?.navigateCurrentTab(userInput: clip)
+                    }
+                )
+            }
+            if config.addressBarPosition == .bottom && currentTab?.isStartPage == false && !isAddressBarMinimized {
+                actions.append(
+                    UIAction(
+                        title: "收缩为极窄底栏",
+                        image: UIImage(systemName: "chevron.down.circle")
+                    ) { [weak self] _ in
+                        self?.isAddressBarManuallyLockedMinimized = true
+                        self?.setAddressBarMinimized(true, animated: true)
+                    }
+                )
+            }
+            guard !actions.isEmpty else { return nil }
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+                UIMenu(title: "", children: actions)
+            }
+
+        case .tabs:
+            let actions: [UIAction] = [
+                UIAction(
+                    title: "新建标签页",
+                    image: UIImage(systemName: "plus")
+                ) { [weak self] _ in
+                    guard let self = self else { return }
+                    self.createNewTab(in: self.config.activeSpace, urlString: "", selectImmediately: true)
+                },
+                UIAction(
+                    title: "新建无痕标签页",
+                    image: UIImage(systemName: "eye.slash")
+                ) { [weak self] _ in
+                    self?.switchSpace(to: .incognito)
+                    self?.createNewTab(in: .incognito, urlString: "", selectImmediately: true)
+                },
+                UIAction(
+                    title: "关闭当前标签页",
+                    image: UIImage(systemName: "xmark"),
+                    attributes: .destructive
+                ) { [weak self] _ in
+                    guard let self = self, let cur = self.currentTab else { return }
+                    self.closeTab(id: cur.id)
+                }
+            ]
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+                UIMenu(title: "", children: actions)
+            }
+
+        case .back:
+            guard let wv = currentWebView else { return nil }
+            let backItems = Array(wv.backForwardList.backList.reversed().prefix(8))
+            guard !backItems.isEmpty else { return nil }
+            let actions = backItems.map { item -> UIAction in
+                let rawTitle = (item.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = rawTitle.isEmpty ? JBURLHelper.displayDomain(item.url.absoluteString) : rawTitle
+                let display = label.isEmpty ? item.url.absoluteString : label
+                return UIAction(
+                    title: display,
+                    image: UIImage(systemName: "clock")
+                ) { [weak wv] _ in
+                    wv?.go(to: item)
+                }
+            }
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+                UIMenu(title: "历史后退", children: actions)
+            }
+
+        case .forward:
+            guard let wv = currentWebView else { return nil }
+            let forwardItems = Array(wv.backForwardList.forwardList.prefix(8))
+            guard !forwardItems.isEmpty else { return nil }
+            let actions = forwardItems.map { item -> UIAction in
+                let rawTitle = (item.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = rawTitle.isEmpty ? JBURLHelper.displayDomain(item.url.absoluteString) : rawTitle
+                let display = label.isEmpty ? item.url.absoluteString : label
+                return UIAction(
+                    title: display,
+                    image: UIImage(systemName: "arrow.forward")
+                ) { [weak wv] _ in
+                    wv?.go(to: item)
+                }
+            }
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+                UIMenu(title: "历史前进", children: actions)
+            }
+        }
+    }
+}

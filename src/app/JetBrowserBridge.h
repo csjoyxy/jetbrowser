@@ -5,7 +5,7 @@
 #import <WebKit/WebKit.h>
 #import <Security/Security.h>
 
-#define JB_VERSION "0.1.4"
+#define JB_VERSION "0.1.5"
 #ifndef JB_COMMIT
 #define JB_COMMIT "dev"
 #endif
@@ -42,12 +42,16 @@ FOUNDATION_EXPORT NSInteger JBBridgeForceCloseAndReapWebView(WKWebView * _Nullab
                                                              BOOL flushSharedPool);
 FOUNDATION_EXPORT void JBBridgeReleaseMallocPressure(void);
 FOUNDATION_EXPORT void JBBridgeReleaseHostMemory(void);
+FOUNDATION_EXPORT NSInteger JBBridgeCurrentProcessFootprintMB(void);
+FOUNDATION_EXPORT NSInteger JBBridgeProcessFootprintMB(pid_t pid);
 
 FOUNDATION_EXPORT void JBBridgeAttachSharedBFCacheProcessPool(WKWebViewConfiguration * _Nullable config);
 FOUNDATION_EXPORT void JBBridgeConfigureBFCachePreferences(WKPreferences * _Nullable prefs);
 FOUNDATION_EXPORT NSInteger JBBridgeUnlockExperimentalWebKitFeatures(WKPreferences * _Nullable prefs);
 FOUNDATION_EXPORT NSArray<NSString *> *JBBridgeLastUnlockedExperimentalFeatureKeys(void);
 FOUNDATION_EXPORT void JBBridgeConfigureWebViewModernExtras(WKWebView * _Nullable webView);
+FOUNDATION_EXPORT void JBWebViewSetViewScale(WKWebView * _Nullable webView, CGFloat scale);
+FOUNDATION_EXPORT CGFloat JBWebViewGetViewScale(WKWebView * _Nullable webView);
 
 FOUNDATION_EXPORT NSString *JBBridgeResolveDataContainerPath(void);
 FOUNDATION_EXPORT BOOL JBBridgeIsLockdownBypassIgnored(void);

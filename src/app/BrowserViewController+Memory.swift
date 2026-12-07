@@ -1,0 +1,504 @@
+import UIKit
+import SwiftUI
+import WebKit
+import Security
+import UniformTypeIdentifiers
+
+// MARK: - BrowserViewController + Memory & Lockdown Governance
+
+extension BrowserViewController {
+    func syncGlobalLockdownPolicy() {
+        systemLockdownEnabled = JBBridgeIsSystemLockdownModeEnabled()
+        lockdownAppBypassIgnored = JBBridgeIsLockdownBypassIgnored()
+        let mode = JBLockdownPolicy.bridgeOverrideMode(for: config.lockdownGlobalPolicy)
+        let exempt = JBBridgeSyncProcessLockdownState(mode)
+        let syncedDomains = JBBridgeLoadLockdownWhitelistedDomains()
+        var merged = Set(syncedDomains.map { $0.lowercased() }.filter { !$0.isEmpty })
+        for dom in config.effectiveCustomWhitelist {
+            let norm = JBLockdownPolicy.normalizeDomainEntry(dom)
+            if !norm.isEmpty {
+                merged.insert(norm)
+            }
+        }
+        lockdownWhitelistedDomains = merged
+        let summary = "Global policy=\(config.lockdownGlobalPolicy) sys=\(systemLockdownEnabled) appBypass=\(lockdownAppBypassIgnored) syncedSites=\(lockdownWhitelistedDomains.count) processExempt=\(exempt)"
+        if lastLoggedLockdownSignature != summary {
+            lastLoggedLockdownSignature = summary
+            JBLog("LOCKDOWN", summary)
+        }
+    }
+
+    func shouldEnforceLockdown(forURL urlString: String?) -> Bool {
+        let host = JBURLHelper.hostKey(urlString)
+        let siteLockdown = config.siteOverrides[host]?.lockdownMode ?? JBLockdownPolicy.inherit
+        if siteLockdown == JBLockdownPolicy.enforce {
+            return true
+        }
+        if siteLockdown == JBLockdownPolicy.exempt {
+            return false
+        }
+
+        let globalPolicy = JBLockdownPolicy.normalizeGlobal(config.lockdownGlobalPolicy)
+        switch globalPolicy {
+        case JBLockdownPolicy.enforce:
+            return true
+        case JBLockdownPolicy.exempt:
+            return false
+        default:
+            // Default all sites to Lockdown Mode ON unless explicitly whitelisted (PerSitePreferences.db or JetBrowser custom whitelist)
+            if JBLockdownPolicy.isHostWhitelisted(host, in: lockdownWhitelistedDomains) {
+                return false
+            }
+            return true
+        }
+    }
+
+    func toggleDomainLockdownWhitelist(host: String, currentlyLocked: Bool) {
+        let clean = JBLockdownPolicy.normalizeDomainEntry(host)
+        let rawHost = JBURLHelper.hostKey(host)
+        let target = clean.isEmpty ? rawHost : clean
+        guard !target.isEmpty else { return }
+
+        let willWhitelist = currentlyLocked
+        let dbOK = JBBridgeSetDomainLockdownWhitelisted(target, willWhitelist)
+        if !willWhitelist && !rawHost.isEmpty && rawHost != target {
+            _ = JBBridgeSetDomainLockdownWhitelisted(rawHost, false)
+        }
+
+        var custom = Set(config.effectiveCustomWhitelist.map { JBLockdownPolicy.normalizeDomainEntry($0) }.filter { !$0.isEmpty })
+        if willWhitelist {
+            custom.insert(target)
+        } else {
+            custom.remove(target)
+            if !rawHost.isEmpty { custom.remove(rawHost) }
+        }
+        config.customLockdownWhitelist = Array(custom).sorted()
+
+        for key in Set([target, rawHost].filter { !$0.isEmpty }) {
+            var ov = config.siteOverrides[key] ?? SitePolicyOverride()
+            if willWhitelist {
+                if ov.lockdownMode == JBLockdownPolicy.enforce {
+                    ov.lockdownMode = JBLockdownPolicy.inherit
+                }
+            } else if ov.lockdownMode == JBLockdownPolicy.exempt {
+                ov.lockdownMode = JBLockdownPolicy.inherit
+            }
+            config.siteOverrides[key] = ov.isDefault ? nil : ov
+        }
+        config.save()
+        syncGlobalLockdownPolicy()
+
+        if !willWhitelist {
+            let checkHost = rawHost.isEmpty ? target : rawHost
+            if JBLockdownPolicy.isHostWhitelisted(checkHost, in: lockdownWhitelistedDomains) || config.lockdownGlobalPolicy == JBLockdownPolicy.exempt {
+                var ov = config.siteOverrides[checkHost] ?? SitePolicyOverride()
+                ov.lockdownMode = JBLockdownPolicy.enforce
+                config.siteOverrides[checkHost] = ov.isDefault ? nil : ov
+                config.save()
+            }
+        }
+
+        if let cur = currentTab, let wv = webViews[cur.id] {
+            let nowLocked = shouldEnforceLockdown(forURL: cur.urlString)
+            JBBridgeApplyWebpageLockdownPreference(wv.configuration.defaultWebpagePreferences, nowLocked)
+            wv.reload()
+        }
+        refreshAddressBarState()
+
+        let msg = willWhitelist
+            ? (dbOK ? "已将 \(target) 加入例外白名单并同步安全模式库（JIT 满血放行）" : "已将 \(target) 加入本地例外白名单（JIT 满血放行）")
+            : "已将 \(target) 移出白名单（恢复默认锁定模式防护）"
+        JBToastBanner.show(
+            in: view,
+            message: msg,
+            symbol: willWhitelist ? "bolt.shield.fill" : "lock.shield.fill",
+            tint: willWhitelist ? .systemGreen : .systemOrange
+        )
+    }
+
+    // MARK: - Module 6: Lossless Tab Dehydration, Memory Warning LRU & 0%-Power Jetsam Guard
+
+    func captureSnapshotForTab(id: String, completion: (() -> Void)? = nil) {
+        guard let wv = webViews[id],
+              let tab = config.tabs.first(where: { $0.id == id }),
+              !tab.isStartPage,
+              wv.bounds.width > 20,
+              wv.bounds.height > 20 else {
+            completion?()
+            return
+        }
+        let snapCfg = WKSnapshotConfiguration()
+        snapCfg.afterScreenUpdates = false
+        snapCfg.snapshotWidth = NSNumber(value: Int(min(480, max(260, wv.bounds.width))))
+        let isIncog = tab.space.isIncognito
+        wv.takeSnapshot(with: snapCfg) { image, _ in
+            if let img = image {
+                TabSnapshotStore.shared.store(image: img, forTabId: id, isIncognito: isIncog)
+            }
+            completion?()
+        }
+    }
+
+    private func captureScrollRatio(for wv: WKWebView) -> Double {
+        let sv = wv.scrollView
+        let scrollable = sv.contentSize.height - sv.bounds.height
+        guard scrollable > 20 else { return 0 }
+        return min(1.0, max(0.0, Double(sv.contentOffset.y / scrollable)))
+    }
+
+    func captureCurrentTabScrollRatio() {
+        guard let idx = currentTabIndex,
+              let wv = webViews[config.tabs[idx].id] else { return }
+        config.tabs[idx].scrollYRatio = captureScrollRatio(for: wv)
+    }
+
+    @discardableResult
+    func dehydrateTab(id: String, reason: String, allowActive: Bool = false) -> Bool {
+        if !allowActive && id == currentTab?.id {
+            return false
+        }
+        if !allowActive && reason != "manual" && popupOpenerTabIds.values.contains(id) {
+            return false
+        }
+        guard let idx = config.tabs.firstIndex(where: { $0.id == id }),
+              !config.tabs[idx].isStartPage,
+              let wv = webViews[id] else {
+            return false
+        }
+        if wv.window != nil
+            && wv.bounds.width > 20
+            && wv.bounds.height > 20
+            && UIApplication.shared.applicationState == .active
+            && !reason.contains("terminated") {
+            let renderer = UIGraphicsImageRenderer(bounds: wv.bounds)
+            let snap = renderer.image { _ in
+                wv.drawHierarchy(in: wv.bounds, afterScreenUpdates: false)
+            }
+            TabSnapshotStore.shared.store(image: snap, forTabId: id, isIncognito: config.tabs[idx].space.isIncognito)
+        }
+        let liveURL = JBURLHelper.sanitizePersistedURL(wv.url?.absoluteString)
+        if !liveURL.isEmpty {
+            config.tabs[idx].urlString = liveURL
+        }
+        if let liveTitle = wv.title?.trimmingCharacters(in: .whitespacesAndNewlines), !liveTitle.isEmpty {
+            config.tabs[idx].title = liveTitle
+        }
+        config.tabs[idx].scrollYRatio = captureScrollRatio(for: wv)
+        config.tabs[idx].isHibernated = true
+        let reaped = destroyWebView(forTabId: id, reapProcess: true, flushPool: false)
+        config.save()
+        if id == currentTab?.id {
+            renderActiveTab(keepHibernatedStandby: true)
+        }
+        JBLog(
+            "MEMORY",
+            "Dehydrated tab '\(config.tabs[idx].title)' reason=\(reason) reaped=\(reaped) yRatio=\(String(format: "%.2f", config.tabs[idx].scrollYRatio))"
+        )
+        return true
+    }
+
+    func forceDehydrateCurrentTab() {
+        guard let cur = currentTab else { return }
+        if cur.isStartPage {
+            JBToastBanner.show(in: view, message: "当前为起始页，本就处于 0 MB 零内存状态", symbol: "moon.zzz")
+            return
+        }
+        if webViews[cur.id] == nil && cur.isHibernated {
+            JBToastBanner.show(in: view, message: "当前标签页已处于脱水待机（0 MB）", symbol: "moon.zzz.fill", tint: .systemOrange)
+            return
+        }
+        let title = cur.title.isEmpty ? JBURLHelper.displayDomain(cur.urlString) : cur.title
+        let ok = dehydrateTab(id: cur.id, reason: "manual_force_active", allowActive: true)
+        JBBridgeReleaseHostMemory()
+        if ok {
+            JBToastBanner.show(
+                in: view,
+                message: "已强制脱水「\(title)」并回收 WebContent（0 MB 待机）",
+                symbol: "moon.zzz.fill",
+                tint: .systemOrange
+            )
+        }
+    }
+
+    @discardableResult
+    func dehydrateAllBackgroundTabs(includePinned: Bool) -> Int {
+        let activeId = currentTab?.id
+        var count = 0
+        var hasKeptLocked = false
+        for tab in config.tabs {
+            if tab.id == activeId { continue }
+            if tab.isPinned && !includePinned { continue }
+            if tab.keepAliveLocked {
+                if webViews[tab.id] != nil { hasKeptLocked = true }
+                continue
+            }
+            if dehydrateTab(id: tab.id, reason: "manual_or_batch", allowActive: false) {
+                count += 1
+            }
+        }
+        JBBridgeReleaseHostMemory()
+        if hasKeptLocked {
+            JBBridgeReleaseMallocPressure()
+        }
+        return count
+    }
+
+    @discardableResult
+    func dehydrateAllTabsIncludingActive() -> Int {
+        var count = 0
+        var hasKeptLocked = false
+        let snapshotTabs = config.tabs
+        for tab in snapshotTabs {
+            if tab.keepAliveLocked {
+                if webViews[tab.id] != nil { hasKeptLocked = true }
+                continue
+            }
+            if dehydrateTab(id: tab.id, reason: "manual_force_all", allowActive: true) {
+                count += 1
+            }
+        }
+        JBBridgeReleaseHostMemory()
+        if hasKeptLocked {
+            JBBridgeReleaseMallocPressure()
+        }
+        TabSnapshotStore.shared.purgeMemoryCache()
+        renderActiveTab(keepHibernatedStandby: true)
+        refreshAddressBarState()
+        return count
+    }
+
+    func startForegroundIdleTimer() {
+        idleDehydrateTimer?.invalidate()
+        let t = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
+            self?.checkIdleTabsForDehydration()
+        }
+        t.tolerance = 12.0
+        idleDehydrateTimer = t
+    }
+
+    private func checkIdleTabsForDehydration() {
+        let mins = config.idleDehydrateMinutes
+        guard mins > 0 else { return }
+        let threshold = TimeInterval(mins * 60)
+        let now = Date().timeIntervalSince1970
+        let activeId = currentTab?.id
+        var dehydratedAny = false
+
+        for tab in config.tabs {
+            if tab.id == activeId || tab.isPinned || tab.keepAliveLocked || tab.isStartPage { continue }
+            if webViews[tab.id] != nil && (now - tab.lastActiveAt) >= threshold {
+                if dehydrateTab(id: tab.id, reason: "idle_\(mins)m") {
+                    dehydratedAny = true
+                }
+            }
+        }
+        if dehydratedAny {
+            JBBridgeReleaseHostMemory()
+        }
+    }
+
+    func collectActivePIDSpecs() -> [String] {
+        var specs: [String] = ["\(getpid()):\(config.targetJetsamBand)"]
+        var seen: Set<pid_t> = [getpid()]
+        if let wv = currentWebView {
+            for p in [
+                JBBridgeWebViewContentPID(wv),
+                JBBridgeWebViewNetworkingPID(wv),
+                JBBridgeWebViewGPUPID(wv)
+            ] where p > 0 && seen.insert(p).inserted {
+                specs.append("\(p):\(config.targetJetsamBand)")
+            }
+        }
+        for tab in config.tabs where tab.keepAliveLocked {
+            guard let wv = webViews[tab.id] else { continue }
+            for p in [
+                JBBridgeWebViewContentPID(wv),
+                JBBridgeWebViewNetworkingPID(wv),
+                JBBridgeWebViewGPUPID(wv)
+            ] where p > 0 && seen.insert(p).inserted {
+                specs.append("\(p):\(config.targetJetsamBand)")
+            }
+        }
+        return specs
+    }
+
+    func hasLiveBackgroundLockedTabs() -> Bool {
+        return config.tabs.contains { $0.keepAliveLocked && webViews[$0.id] != nil }
+    }
+
+    func applyForegroundJetsamProtectionSoon() {
+        guard config.jetsamBgGuardEnabled || hasLiveBackgroundLockedTabs() else { return }
+        let specs = collectActivePIDSpecs()
+        let band = config.targetJetsamBand
+        let maxMB = config.maxWebContentMB
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.6) {
+            var args = ["--apply", "\(band)", "\(maxMB)"]
+            args.append(contentsOf: specs)
+            var rc: Int32 = -1
+            _ = JBBridgeRunJetBrowserCtl(args, &rc)
+        }
+    }
+
+    func releaseJetsamFloorAsync() {
+        var pids: [pid_t] = [getpid()]
+        var seen: Set<pid_t> = [getpid()]
+        for wv in webViews.values {
+            for p in [
+                JBBridgeWebViewContentPID(wv),
+                JBBridgeWebViewNetworkingPID(wv),
+                JBBridgeWebViewGPUPID(wv)
+            ] where p > 0 && seen.insert(p).inserted {
+                pids.append(p)
+            }
+        }
+        let pidArgs = pids.map { "\($0)" }
+        DispatchQueue.global(qos: .utility).async {
+            var args = ["--release"]
+            args.append(contentsOf: pidArgs)
+            var rc: Int32 = -1
+            _ = JBBridgeRunJetBrowserCtl(args, &rc)
+        }
+    }
+
+    private func writeBgEpoch(_ val: UInt) {
+        let text = "\(val)\n"
+        try? text.write(toFile: JBStoragePaths.bgEpochPath, atomically: true, encoding: .utf8)
+    }
+
+    func registerLifecycleNotifications() {
+        let nc = NotificationCenter.default
+        nc.addObserver(
+            self,
+            selector: #selector(handleMemoryWarning),
+            name: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleDidEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleWillEnterForeground),
+            name: UIApplication.willEnterForegroundNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleMemoryWarning() {
+        let activeId = currentTab?.id
+        // Sort background non-pinned, non-locked live tabs oldest-first (LRU eviction)
+        let candidates = config.tabs
+            .filter { $0.id != activeId && !$0.isPinned && !$0.keepAliveLocked && webViews[$0.id] != nil }
+            .sorted { $0.lastActiveAt < $1.lastActiveAt }
+
+        var count = 0
+        for c in candidates {
+            if dehydrateTab(id: c.id, reason: "memory_warning_lru") {
+                count += 1
+            }
+        }
+        TabSnapshotStore.shared.purgeMemoryCache()
+        JBBridgeReleaseHostMemory()
+        JBBridgeReleaseMallocPressure()
+        let specs = collectActivePIDSpecs()
+        DispatchQueue.global(qos: .utility).async {
+            var args = ["--trim", "deep"]
+            args.append(contentsOf: specs)
+            var rc: Int32 = -1
+            _ = JBBridgeRunJetBrowserCtl(args, &rc)
+        }
+        let activeHost = JBURLHelper.hostKey(currentTab?.urlString)
+        let logActiveHost = activeHost.isEmpty ? "-" : activeHost
+        let appMBVal = JBBridgeCurrentProcessFootprintMB()
+        let appMBText = appMBVal >= 0 ? "\(appMBVal)" : "n/a"
+        let activeWebPID: pid_t = currentWebView.map { JBBridgeWebViewContentPID($0) } ?? 0
+        let activeWebMBVal = activeWebPID > 0 ? JBBridgeProcessFootprintMB(activeWebPID) : -1
+        let activeWebMBText = activeWebPID <= 0 ? "0" : (activeWebMBVal >= 0 ? "\(activeWebMBVal)" : "n/a")
+        JBLog("MEMORY", "System didReceiveMemoryWarning -> dehydrated \(count) background tabs + deep trim (active=\(logActiveHost) appMB=\(appMBText) activeWebMB=\(activeWebMBText) liveWV=\(webViews.count))")
+    }
+
+    @objc private func handleDidEnterBackground() {
+        idleDehydrateTimer?.invalidate()
+        idleDehydrateTimer = nil
+
+        captureCurrentTabScrollRatio()
+        if let activeId = currentTab?.id {
+            captureSnapshotForTab(id: activeId)
+        }
+        config.save()
+
+        // Detach off-screen webViews from window layer tree
+        let activeId = currentTab?.id
+        for (tid, wv) in webViews where tid != activeId {
+            wv.removeFromSuperview()
+        }
+        JBBridgeReleaseMallocPressure()
+
+        guard config.jetsamBgGuardEnabled else {
+            releaseJetsamFloorAsync()
+            return
+        }
+        bgEpochCounter &+= 1
+        writeBgEpoch(bgEpochCounter)
+        let specs = collectActivePIDSpecs()
+        JBBridgeSpawnDetachedBgGuard(
+            config.targetJetsamBand,
+            config.maxWebContentMB,
+            JBStoragePaths.bgEpochPath,
+            bgEpochCounter,
+            JBLogger.logFilePath,
+            specs
+        )
+        JBLog("BG", "Entered 0%-power freeze with detached jetbrowserctl --bg-guard epoch=\(bgEpochCounter)")
+    }
+
+    @objc private func handleWillEnterForeground() {
+        // Cancel any in-flight --bg-guard waves within <= 1s
+        bgEpochCounter &+= 1
+        writeBgEpoch(bgEpochCounter)
+        syncGlobalLockdownPolicy()
+        startForegroundIdleTimer()
+        restoreBgTerminatedActiveTabIfNeeded()
+        if currentTab?.isStartPage == true {
+            startPageView.refreshClipboardHint()
+            startPageView.refreshDefaultBrowserBanner()
+        }
+        applyForegroundJetsamProtectionSoon()
+    }
+
+    @objc private func handleDidBecomeActive() {
+        restoreBgTerminatedActiveTabIfNeeded()
+    }
+
+    private func restoreBgTerminatedActiveTabIfNeeded() {
+        guard let tab = currentTab,
+              !tab.isStartPage,
+              webViews[tab.id] == nil else {
+            if let curId = currentTab?.id, bgTerminatedActiveTabId == curId {
+                bgTerminatedActiveTabId = nil
+            }
+            return
+        }
+        let hitBgTerminated = (bgTerminatedActiveTabId == tab.id)
+        let hasValidURL = !tab.urlString.isEmpty && URL(string: tab.urlString) != nil
+        guard hitBgTerminated || hasValidURL else {
+            return
+        }
+        bgTerminatedActiveTabId = nil
+        crashedReloadOnceSet.remove(tab.id)
+        let host = JBURLHelper.hostKey(tab.urlString)
+        let logHost = host.isEmpty ? "-" : host
+        JBLog("FG", "Restoring active tab host=\(logHost) reason=bg_terminated")
+        renderActiveTab(keepHibernatedStandby: false)
+        refreshAddressBarState()
+    }
+}

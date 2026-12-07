@@ -2,10 +2,21 @@ import UIKit
 
 // MARK: - Safari-Interactive Specular Frosted Glass Dock Bar (Expandable & Ultra-Slim Mini Domain Strip)
 
+enum BottomBarMenuTarget {
+    case back
+    case forward
+    case address
+    case translate
+    case reloadStop
+    case tabs
+}
+
 final class BottomBarView: UIView {
     var onTapBack: (() -> Void)?
     var onTapForward: (() -> Void)?
     var onTapAddress: (() -> Void)?
+    var onTapSiteSettings: (() -> Void)?
+    var onLongPressSiteSettings: (() -> Void)?
     var onTapTranslate: (() -> Void)?
     var onSelectTranslateMode: ((TranslateDisplayMode) -> Void)?
     var onRestoreOriginal: (() -> Void)?
@@ -17,6 +28,7 @@ final class BottomBarView: UIView {
     var onQuickDehydrateCurrentTab: (() -> Void)?
     var onQuickCloseCurrentTab: (() -> Void)?
     var onTapMore: (() -> Void)?
+    var onLongPressMore: (() -> Void)?
     var onRequestMinimize: (() -> Void)?
     var onRequestExpand: (() -> Void)?
     /// direction: -1 = swipe right (previous tab), +1 = swipe left (next tab or create new at rightmost)
@@ -35,6 +47,7 @@ final class BottomBarView: UIView {
     private let forwardButton = UIButton(type: .system)
 
     private let addressCapsule = UIControl()
+    private let siteSettingsButton = UIButton(type: .system)
     private let securityIcon = UIImageView()
     private let domainLabel = UILabel()
     private let translateButton = UIButton(type: .system)
@@ -193,9 +206,23 @@ final class BottomBarView: UIView {
         addressCapsule.addTarget(self, action: #selector(addressTapped), for: .touchUpInside)
         barRow.addSubview(addressCapsule)
 
+        siteSettingsButton.translatesAutoresizingMaskIntoConstraints = false
+        siteSettingsButton.tintColor = .secondaryLabel
+        siteSettingsButton.setImage(
+            UIImage(
+                systemName: "slider.horizontal.3",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)
+            ),
+            for: .normal
+        )
+        siteSettingsButton.isHidden = true
+        siteSettingsButton.addTarget(self, action: #selector(siteSettingsTapped), for: .touchUpInside)
+        addressCapsule.addSubview(siteSettingsButton)
+
         securityIcon.translatesAutoresizingMaskIntoConstraints = false
         securityIcon.contentMode = .scaleAspectFit
         securityIcon.tintColor = .secondaryLabel
+        securityIcon.isUserInteractionEnabled = false
         securityIcon.setContentHuggingPriority(.required, for: .horizontal)
         addressCapsule.addSubview(securityIcon)
 
@@ -241,21 +268,6 @@ final class BottomBarView: UIView {
 
         tabCountButton.translatesAutoresizingMaskIntoConstraints = false
         tabCountButton.addTarget(self, action: #selector(tabsTapped), for: .touchUpInside)
-        tabCountButton.showsMenuAsPrimaryAction = false
-        tabCountButton.menu = UIMenu(title: "标签快捷操作", children: [
-            UIAction(title: "新建标签页", image: UIImage(systemName: "plus")) { [weak self] _ in
-                self?.onQuickNewTab?()
-            },
-            UIAction(title: "新建无痕标签", image: UIImage(systemName: "eye.slash")) { [weak self] _ in
-                self?.onQuickNewIncognitoTab?()
-            },
-            UIAction(title: "立即脱水当前页（释放内存）", image: UIImage(systemName: "moon.zzz.fill")) { [weak self] _ in
-                self?.onQuickDehydrateCurrentTab?()
-            },
-            UIAction(title: "关闭当前标签", image: UIImage(systemName: "xmark"), attributes: .destructive) { [weak self] _ in
-                self?.onQuickCloseCurrentTab?()
-            }
-        ])
 
         let badgeBox = UIView()
         badgeBox.translatesAutoresizingMaskIntoConstraints = false
@@ -313,12 +325,17 @@ final class BottomBarView: UIView {
             addressCapsule.centerYAnchor.constraint(equalTo: barRow.centerYAnchor),
             addressCapsule.heightAnchor.constraint(equalToConstant: 38),
 
-            securityIcon.leadingAnchor.constraint(equalTo: addressCapsule.leadingAnchor, constant: 11),
+            siteSettingsButton.leadingAnchor.constraint(equalTo: addressCapsule.leadingAnchor, constant: 2),
+            siteSettingsButton.centerYAnchor.constraint(equalTo: addressCapsule.centerYAnchor),
+            siteSettingsButton.widthAnchor.constraint(equalToConstant: 34),
+            siteSettingsButton.heightAnchor.constraint(equalToConstant: 36),
+
+            securityIcon.centerXAnchor.constraint(equalTo: siteSettingsButton.centerXAnchor),
             securityIcon.centerYAnchor.constraint(equalTo: addressCapsule.centerYAnchor),
             securityIcon.widthAnchor.constraint(equalToConstant: 13),
             securityIcon.heightAnchor.constraint(equalToConstant: 13),
 
-            domainLabel.leadingAnchor.constraint(equalTo: securityIcon.trailingAnchor, constant: 5),
+            domainLabel.leadingAnchor.constraint(equalTo: siteSettingsButton.trailingAnchor, constant: 1),
             domainLabel.trailingAnchor.constraint(equalTo: capsuleTrailingStack.leadingAnchor, constant: -3),
             domainLabel.centerYAnchor.constraint(equalTo: addressCapsule.centerYAnchor),
 
@@ -450,41 +467,6 @@ final class BottomBarView: UIView {
         let cfg = UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
         translateButton.setImage(UIImage(systemName: sym, withConfiguration: cfg), for: .normal)
         translateButton.tintColor = isTranslated ? .systemBlue : .secondaryLabel
-
-        var actions: [UIMenuElement] = [
-            UIAction(
-                title: "双语对照翻译",
-                image: UIImage(systemName: "text.bubble"),
-                state: (isTranslated && mode == .bilingual) ? .on : .off
-            ) { [weak self] _ in
-                self?.onSelectTranslateMode?(.bilingual)
-            },
-            UIAction(
-                title: "仅显示译文",
-                image: UIImage(systemName: "doc.plaintext"),
-                state: (isTranslated && mode == .targetOnly) ? .on : .off
-            ) { [weak self] _ in
-                self?.onSelectTranslateMode?(.targetOnly)
-            },
-            UIAction(
-                title: "切换通道：当前为\(provider.shortTitle)",
-                image: UIImage(systemName: "bolt.horizontal.circle")
-            ) { [weak self] _ in
-                self?.onToggleTranslateProvider?()
-            }
-        ]
-        if isTranslated {
-            actions.append(
-                UIAction(
-                    title: "还原网页原文",
-                    image: UIImage(systemName: "arrow.uturn.backward"),
-                    attributes: .destructive
-                ) { [weak self] _ in
-                    self?.onRestoreOriginal?()
-                }
-            )
-        }
-        translateButton.menu = UIMenu(title: "网页翻译（点按快捷开关）", children: actions)
     }
 
     func updateState(
@@ -498,7 +480,8 @@ final class BottomBarView: UIView {
         isPageTranslated: Bool = false,
         translateMode: TranslateDisplayMode = .bilingual,
         translateProvider: TranslateProvider = .freeAggregator,
-        isLockdownActive: Bool = true
+        isLockdownActive: Bool = true,
+        hasCustomSitePolicy: Bool = false
     ) {
         backButton.isEnabled = canGoBack
         backButton.alpha = canGoBack ? 1.0 : 0.34
@@ -512,8 +495,16 @@ final class BottomBarView: UIView {
         )
 
         let isStart = urlString.isEmpty
+        let lowerURL = urlString.lowercased()
+        let isHTTPPage = !isStart && (lowerURL.hasPrefix("https://") || lowerURL.hasPrefix("http://"))
         translateButton.isHidden = isStart
         reloadStopButton.isHidden = isStart
+        siteSettingsButton.isHidden = !isHTTPPage
+        securityIcon.isHidden = isHTTPPage
+        if isHTTPPage {
+            siteSettingsButton.tintColor = hasCustomSitePolicy ? .systemBlue : .secondaryLabel
+        }
+
         let domain = isStart ? "搜索或输入网址" : JBURLHelper.displayDomain(urlString)
         domainLabel.text = domain
         domainLabel.textColor = isStart ? .secondaryLabel : .label
@@ -531,7 +522,7 @@ final class BottomBarView: UIView {
             securityIcon.tintColor = .secondaryLabel
             miniSecurityIcon.image = UIImage(systemName: "magnifyingglass", withConfiguration: miniIconCfg)
             miniSecurityIcon.tintColor = .secondaryLabel
-        } else if urlString.lowercased().hasPrefix("https://") {
+        } else if lowerURL.hasPrefix("https://") {
             let sym = isLockdownActive ? "lock.shield.fill" : "lock.fill"
             let fg = JBGlassPalette.foreground(for: isLockdownActive ? .cobalt : .emerald)
             securityIcon.image = UIImage(systemName: sym, withConfiguration: iconCfg)
@@ -598,9 +589,57 @@ final class BottomBarView: UIView {
         onRequestExpand?()
     }
 
+    func attachContextMenus(delegate: UIContextMenuInteractionDelegate) {
+        let targets: [UIView] = [backButton, forwardButton, addressCapsule, translateButton, reloadStopButton, tabCountButton]
+        for target in targets {
+            target.interactions.filter { $0 is UIContextMenuInteraction }.forEach { target.removeInteraction($0) }
+            target.addInteraction(UIContextMenuInteraction(delegate: delegate))
+        }
+        let hasMoreLP = moreButton.gestureRecognizers?.contains(where: { $0 is UILongPressGestureRecognizer }) ?? false
+        if !hasMoreLP {
+            let lp = UILongPressGestureRecognizer(target: self, action: #selector(handleMoreLongPress(_:)))
+            lp.minimumPressDuration = 0.35
+            moreButton.addGestureRecognizer(lp)
+        }
+        let hasSiteLP = siteSettingsButton.gestureRecognizers?.contains(where: { $0 is UILongPressGestureRecognizer }) ?? false
+        if !hasSiteLP {
+            let lp = UILongPressGestureRecognizer(target: self, action: #selector(handleSiteSettingsLongPress(_:)))
+            lp.minimumPressDuration = 0.35
+            siteSettingsButton.addGestureRecognizer(lp)
+        }
+    }
+
+    func contextMenuTarget(for interaction: UIContextMenuInteraction) -> BottomBarMenuTarget? {
+        guard let v = interaction.view else { return nil }
+        if v === backButton { return .back }
+        if v === forwardButton { return .forward }
+        if v === addressCapsule { return .address }
+        if v === translateButton { return .translate }
+        if v === reloadStopButton { return .reloadStop }
+        if v === tabCountButton { return .tabs }
+        return nil
+    }
+
+    @objc private func handleMoreLongPress(_ lp: UILongPressGestureRecognizer) {
+        guard lp.state == .began else { return }
+        moreButton.cancelTracking(with: nil)
+        onLongPressMore?()
+    }
+
+    @objc private func handleSiteSettingsLongPress(_ lp: UILongPressGestureRecognizer) {
+        guard lp.state == .began else { return }
+        siteSettingsButton.cancelTracking(with: nil)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        onLongPressSiteSettings?()
+    }
+
     @objc private func backTapped() { onTapBack?() }
     @objc private func forwardTapped() { onTapForward?() }
     @objc private func addressTapped() { onTapAddress?() }
+    @objc private func siteSettingsTapped() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        onTapSiteSettings?()
+    }
     @objc private func translateTapped() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         onTapTranslate?()

@@ -477,6 +477,7 @@ final class BrowserViewController: UIViewController,
 
     private func setupViewHierarchy() {
         webContainerView.translatesAutoresizingMaskIntoConstraints = false
+        webContainerView.clipsToBounds = true
         webContainerView.backgroundColor = .systemBackground
         webContainerView.onNativeTouchHit = { [weak self] in
             self?.lastUserTouchTime = Date().timeIntervalSince1970
@@ -563,9 +564,10 @@ final class BrowserViewController: UIViewController,
     }
 
     @objc private func handleWebViewportPan(_ pan: UIPanGestureRecognizer) {
-        guard config.isAutoHideBarEnabled,
-              !isAddressBarManuallyLockedMinimized,
-              config.addressBarPosition == .bottom,
+        guard config.autoMinimizeBarOnScroll && !isAddressBarManuallyLockedMinimized else {
+            return
+        }
+        guard config.addressBarPosition == .bottom,
               currentTab?.isStartPage == false,
               omnibarOverlay.isHidden,
               findBar.isHidden,
@@ -606,6 +608,20 @@ final class BrowserViewController: UIViewController,
         }
     }
 
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        syncActiveWebViewGeometry()
+    }
+
+    func syncActiveWebViewGeometry() {
+        webContainerView.layoutIfNeeded()
+        guard let wv = currentWebView, wv.superview === webContainerView else { return }
+        wv.setNeedsLayout()
+        wv.layoutIfNeeded()
+        wv.scrollView.setNeedsLayout()
+        wv.scrollView.layoutIfNeeded()
+    }
+
     private func rebuildDynamicViewportConstraints(animated: Bool) {
         NSLayoutConstraint.deactivate(dynamicLayoutConstraints)
 
@@ -640,10 +656,14 @@ final class BrowserViewController: UIViewController,
         dynamicLayoutConstraints = next
         NSLayoutConstraint.activate(next)
 
+        let syncLayout = {
+            self.view.layoutIfNeeded()
+            self.syncActiveWebViewGeometry()
+        }
         if animated {
-            UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]) {
-                self.view.layoutIfNeeded()
-            }
+            UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction], animations: syncLayout)
+        } else {
+            syncLayout()
         }
     }
 
@@ -661,10 +681,14 @@ final class BrowserViewController: UIViewController,
             minimized: targetMin,
             safeAreaGuide: view.safeAreaLayoutGuide
         )
+        let syncLayout = {
+            self.view.layoutIfNeeded()
+            self.syncActiveWebViewGeometry()
+        }
         if animated {
-            UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]) {
-                self.view.layoutIfNeeded()
-            }
+            UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction], animations: syncLayout)
+        } else {
+            syncLayout()
         }
     }
 
@@ -1090,16 +1114,21 @@ final class BrowserViewController: UIViewController,
     }
 
     private func attachWebViewIfNeeded(_ wv: WKWebView) {
-        guard wv.superview !== webContainerView else { return }
-        wv.removeFromSuperview()
-        wv.translatesAutoresizingMaskIntoConstraints = false
-        webContainerView.addSubview(wv)
-        NSLayoutConstraint.activate([
-            wv.topAnchor.constraint(equalTo: webContainerView.topAnchor),
-            wv.leadingAnchor.constraint(equalTo: webContainerView.leadingAnchor),
-            wv.trailingAnchor.constraint(equalTo: webContainerView.trailingAnchor),
-            wv.bottomAnchor.constraint(equalTo: webContainerView.bottomAnchor)
-        ])
+        if wv.superview !== webContainerView {
+            wv.removeFromSuperview()
+            wv.translatesAutoresizingMaskIntoConstraints = false
+            webContainerView.addSubview(wv)
+            NSLayoutConstraint.activate([
+                wv.topAnchor.constraint(equalTo: webContainerView.topAnchor),
+                wv.leadingAnchor.constraint(equalTo: webContainerView.leadingAnchor),
+                wv.trailingAnchor.constraint(equalTo: webContainerView.trailingAnchor),
+                wv.bottomAnchor.constraint(equalTo: webContainerView.bottomAnchor)
+            ])
+        }
+        view.layoutIfNeeded()
+        webContainerView.layoutIfNeeded()
+        wv.setNeedsLayout()
+        wv.layoutIfNeeded()
     }
 
     private static var didLogUnlockedWebKitFeatures = false
@@ -1159,7 +1188,6 @@ final class BrowserViewController: UIViewController,
             siteOverrides: config.siteOverrides
         )
         wv.customUserAgent = WebCompatEngine.customUserAgentString(for: uaMode)
-        applyPageZoom(to: wv, url: URL(string: tab.urlString))
 
         let obsTitle = wv.observe(\.title, options: [.new]) { [weak self, weak wv] _, _ in
             guard let self = self, let wv = wv else { return }
@@ -1998,8 +2026,10 @@ final class BrowserViewController: UIViewController,
             JBLogger.shared.setLevel(updated.effectiveLogLevel)
             self.applyAppearanceStyle()
             self.syncGlobalLockdownPolicy()
-            if !updated.isAutoHideBarEnabled || updated.addressBarPosition != .bottom {
+            if updated.addressBarPosition != .bottom {
                 self.isAddressBarManuallyLockedMinimized = false
+                self.setAddressBarMinimized(false, animated: true)
+            } else if !updated.autoMinimizeBarOnScroll && !self.isAddressBarManuallyLockedMinimized {
                 self.setAddressBarMinimized(false, animated: true)
             }
             if barChanged {

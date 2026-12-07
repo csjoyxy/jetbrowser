@@ -1430,6 +1430,12 @@ void JBWebViewSetViewScale(WKWebView *webView, CGFloat scale) {
     if ([webView respondsToSelector:setSel]) {
         @try {
             ((void (*)(id, SEL, CGFloat))objc_msgSend)(webView, setSel, scale);
+            if (webView.superview != nil) {
+                [webView setNeedsLayout];
+                [webView layoutIfNeeded];
+                [webView.scrollView setNeedsLayout];
+                [webView.scrollView layoutIfNeeded];
+            }
             return;
         } @catch (__unused NSException *ex) {}
     }

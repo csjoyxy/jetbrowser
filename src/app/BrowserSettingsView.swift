@@ -270,7 +270,7 @@ struct BrowserSettingsSheetView: View {
 
                 Section(
                     header: Text("单手交互与搜索引擎"),
-                    footer: Text("对齐原生 iOS Safari 交互：向下滚动网页（或向下轻扫地址栏）时底栏平滑下沉为贴底极窄域名条，往回上滑网页或轻点底边即可展开完整地址栏，无任何遮挡视野的悬浮球。")
+                    footer: Text("可在长按地址栏菜单随时手动「收缩为极窄底栏」并锁定；开启随滚动收缩时，下滑网页自动收窄，点按极窄条即可恢复。")
                 ) {
                     Picker("地址栏布局", selection: $model.config.addressBarPosition) {
                         ForEach(AddressBarPosition.allCases, id: \.self) { pos in
@@ -280,8 +280,15 @@ struct BrowserSettingsSheetView: View {
                     .onChange(of: model.config.addressBarPosition) { _ in model.commitChange() }
 
                     if model.config.addressBarPosition == .bottom {
-                        Toggle("下滑网页自动收缩底栏（Safari 交互）", isOn: $model.config.isAutoHideBarEnabled)
-                            .onChange(of: model.config.isAutoHideBarEnabled) { _ in model.commitChange() }
+                        Toggle(isOn: $model.config.autoMinimizeBarOnScroll) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("随网页滚动自动收缩底栏")
+                                Text("默认关闭，避免网页反复重排跳动与额外耗电")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .onChange(of: model.config.autoMinimizeBarOnScroll) { _ in model.commitChange() }
                     }
 
                     Picker("默认搜索引擎", selection: $model.config.searchEngine) {

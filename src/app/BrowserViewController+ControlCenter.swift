@@ -465,22 +465,6 @@ extension BrowserViewController {
         )
     }
 
-    private func setSiteLockdown(host: String, policy: String) {
-        guard !host.isEmpty else { return }
-        var ov = config.siteOverrides[host] ?? SitePolicyOverride()
-        ov.lockdownMode = policy
-        config.siteOverrides[host] = ov.isDefault ? nil : ov
-        config.save()
-        refreshAddressBarState()
-        currentWebView?.reload()
-        JBToastBanner.show(
-            in: view,
-            message: "\(host)：\(JBLockdownPolicy.siteTitle(for: policy))",
-            symbol: "lock.shield.fill",
-            tint: .systemOrange
-        )
-    }
-
     func setSiteAllowPopups(host: String, allow: Bool) {
         guard !host.isEmpty else { return }
         var ov = config.siteOverrides[host] ?? SitePolicyOverride()
@@ -518,8 +502,18 @@ extension BrowserViewController {
     func applyPageZoom(to webView: WKWebView, url: URL?) {
         let percent = sitePageZoomPercent(for: url)
         let target = CGFloat(percent) / 100.0
+        if webView.superview === webContainerView {
+            view.layoutIfNeeded()
+            webContainerView.layoutIfNeeded()
+        }
         if abs(JBWebViewGetViewScale(webView) - target) > 0.001 {
             JBWebViewSetViewScale(webView, target)
+        }
+        if webView.superview != nil {
+            webView.setNeedsLayout()
+            webView.layoutIfNeeded()
+            webView.scrollView.setNeedsLayout()
+            webView.scrollView.layoutIfNeeded()
         }
     }
 

@@ -250,23 +250,6 @@ enum JBLockdownPolicy {
         }
     }
 
-    static func globalTitle(for mode: String) -> String {
-        switch normalizeGlobal(mode) {
-        case auto: return "默认全部锁定 · 仅白名单例外满血"
-        case enforce: return "无视白名单 · 强制全部网页锁定"
-        case exempt: return "全局关闭锁定（全部满血 JIT）"
-        default: return "默认全部锁定 · 仅白名单例外满血"
-        }
-    }
-
-    static func siteTitle(for mode: String) -> String {
-        switch normalizeSite(mode) {
-        case exempt: return "信任豁免（满血运行）"
-        case enforce: return "强制锁定（高危站点隔离）"
-        default: return "跟随全局策略"
-        }
-    }
-
     static func normalizeDomainEntry(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -577,7 +560,7 @@ struct BrowserConfig: Codable {
     static let allowedDehydrateMinutes = [0, 10, 20, 30, 60]
 
     var addressBarPosition: AddressBarPosition = .bottom
-    var autoHideAddressBar: Bool? = true
+    var autoMinimizeOnScroll: Bool? = nil
     var searchEngine: SearchEngine = .google
     var customSearchTemplate: String = "https://www.google.com/search?q=%s"
     var defaultUAMode: UAMode = .safari18Mobile
@@ -632,9 +615,9 @@ struct BrowserConfig: Codable {
         }
     }
 
-    var isAutoHideBarEnabled: Bool {
-        get { autoHideAddressBar ?? true }
-        set { autoHideAddressBar = newValue }
+    var autoMinimizeBarOnScroll: Bool {
+        get { autoMinimizeOnScroll ?? false }
+        set { autoMinimizeOnScroll = newValue }
     }
 
     var effectivePopupPolicy: PopupPolicy {

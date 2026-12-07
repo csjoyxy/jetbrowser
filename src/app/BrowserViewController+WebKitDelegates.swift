@@ -76,9 +76,10 @@ extension BrowserViewController:
                 lastUserTouchTime = now
                 return
             }
-            guard config.isAutoHideBarEnabled,
-                  !isAddressBarManuallyLockedMinimized,
-                  config.addressBarPosition == .bottom,
+            guard config.autoMinimizeBarOnScroll && !isAddressBarManuallyLockedMinimized else {
+                return
+            }
+            guard config.addressBarPosition == .bottom,
                   currentTab?.isStartPage == false,
                   omnibarOverlay.isHidden,
                   findBar.isHidden,

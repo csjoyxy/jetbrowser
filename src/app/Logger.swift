@@ -144,10 +144,6 @@ final class JBLogger {
         }
     }
 
-    func setEnabled(_ enabled: Bool) {
-        setLevel(enabled ? .verbose : .off)
-    }
-
     private func ensureLogFileReadyOnQueue() {
         let path = JBLogger.logFilePath
         let fm = FileManager.default

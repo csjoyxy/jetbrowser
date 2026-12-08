@@ -264,6 +264,15 @@ extension BrowserViewController {
                     self?.toggleSiteWebCompat(host: host)
                 },
                 JBGlassRowItem(
+                    symbol: "bandage.fill",
+                    tint: .systemGreen,
+                    title: "修复白屏/卡死（清缓存保登录）",
+                    trailingText: "仅清缓存与 SW",
+                    dismissesSheet: true
+                ) { [weak self] in
+                    self?.repairCurrentSitePreservingLogin()
+                },
+                JBGlassRowItem(
                     symbol: "moon.zzz.fill",
                     tint: .systemOrange,
                     title: "立即强制脱水当前标签",
@@ -502,19 +511,14 @@ extension BrowserViewController {
     func applyPageZoom(to webView: WKWebView, url: URL?) {
         let percent = sitePageZoomPercent(for: url)
         let target = CGFloat(percent) / 100.0
+        guard abs(JBWebViewGetViewScale(webView) - target) > 0.001 else {
+            return
+        }
         if let container = webView.superview {
             view.layoutIfNeeded()
             container.layoutIfNeeded()
         }
-        if abs(JBWebViewGetViewScale(webView) - target) > 0.001 {
-            JBWebViewSetViewScale(webView, target)
-        }
-        if webView.superview != nil {
-            webView.setNeedsLayout()
-            webView.layoutIfNeeded()
-            webView.scrollView.setNeedsLayout()
-            webView.scrollView.layoutIfNeeded()
-        }
+        JBWebViewSetViewScale(webView, target)
     }
 
     @discardableResult
@@ -561,6 +565,90 @@ extension BrowserViewController {
     @discardableResult
     func resetCurrentSitePageZoom() -> Int {
         return updateCurrentSitePageZoom(to: 100)
+    }
+
+    private static func rootDomain(forHost host: String) -> String {
+        let lower = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.isEmpty || lower == "localhost" || !lower.contains(".") {
+            return lower
+        }
+        let parts = lower.split(separator: ".").map(String.init)
+        if parts.count == 4 && parts.allSatisfy({ Int($0) != nil }) {
+            return lower
+        }
+        if parts.count <= 2 {
+            return lower
+        }
+        let secondLevelSuffixes: Set<String> = ["co", "com", "org", "net", "gov", "edu", "ac"]
+        if parts.count >= 3,
+           let last = parts.last, last.count == 2,
+           secondLevelSuffixes.contains(parts[parts.count - 2]) {
+            return parts.suffix(3).joined(separator: ".")
+        }
+        return parts.suffix(2).joined(separator: ".")
+    }
+
+    func repairCurrentSitePreservingLogin() {
+        guard let tab = currentTab,
+              !tab.isStartPage,
+              let idx = config.tabs.firstIndex(where: { $0.id == tab.id }) else {
+            return
+        }
+        let rawURL = currentWebView?.url?.absoluteString ?? tab.urlString
+        let liveURLStr = JBURLHelper.sanitizePersistedURL(rawURL)
+        let host = JBURLHelper.hostKey(liveURLStr)
+        guard !liveURLStr.isEmpty, !host.isEmpty else {
+            JBToastBanner.show(in: view, message: "仅支持修复已加载的网页站点", symbol: "bandage.fill", tint: .systemOrange)
+            return
+        }
+        let root = Self.rootDomain(forHost: host)
+
+        config.tabs[idx].urlString = liveURLStr
+        config.tabs[idx].isHibernated = false
+        config.save()
+
+        recentCrashByTabId.removeValue(forKey: tab.id)
+        crashedReloadOnceSet.remove(tab.id)
+        _ = destroyWebView(forTabId: tab.id, reapProcess: true, flushPool: false)
+
+        let store = dataStore(for: tab.space)
+        let cacheTypes: Set<String> = [
+            WKWebsiteDataTypeDiskCache,
+            WKWebsiteDataTypeMemoryCache,
+            WKWebsiteDataTypeOfflineWebApplicationCache,
+            WKWebsiteDataTypeFetchCache,
+            WKWebsiteDataTypeServiceWorkerRegistrations
+        ]
+
+        let finishRepair: (Int) -> Void = { [weak self] clearedCount in
+            guard let self = self else { return }
+            JBBridgeReleaseHostMemory()
+            JBLog("REPAIR", "Cache-cleared login-preserving repair host=\(host) root=\(root) records=\(clearedCount)")
+            self.renderActiveTab(keepHibernatedStandby: false)
+            self.refreshAddressBarState()
+            JBToastBanner.show(
+                in: self.view,
+                message: "已清理 \(host) 缓存与 SW（登录态已保留）",
+                symbol: "checkmark.shield.fill",
+                tint: .systemGreen
+            )
+        }
+
+        store.fetchDataRecords(ofTypes: cacheTypes) { records in
+            let matched = records.filter { rec in
+                let dn = rec.displayName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !dn.isEmpty else { return false }
+                return dn == host || dn == root || dn.hasSuffix("." + root) || host.hasSuffix("." + dn)
+            }
+            let matchedCount = matched.count
+            guard !matched.isEmpty else {
+                DispatchQueue.main.async { finishRepair(0) }
+                return
+            }
+            store.removeData(ofTypes: cacheTypes, for: matched) {
+                DispatchQueue.main.async { finishRepair(matchedCount) }
+            }
+        }
     }
 }
 

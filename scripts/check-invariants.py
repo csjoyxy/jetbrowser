@@ -116,8 +116,16 @@ def main() -> None:
         if rel not in wf_text:
             fail(f"{rel} is missing from .github/workflows/build-jetbrowser.yml swiftc file list")
 
+    # 8. Anti-dual-JS-world & anti-full-DOM-monkeypatch regression in WebCompatEngine
+    wc_text = (APP_DIR / "WebCompatEngine.swift").read_text(encoding="utf-8")
+    if re.search(r"in:\s*\.defaultClient\b", wc_text):
+        fail("WebCompatEngine.swift must not inject scripts into .defaultClient world (causes dual JSC DOMWrapperWorld heat/RAM)")
+    for forbidden_hook in ("Element.prototype.attachShadow", "Node.prototype.appendChild"):
+        if forbidden_hook in wc_text:
+            fail(f"WebCompatEngine.swift must not monkey-patch '{forbidden_hook}' (causes SPA scroll jank/heat)")
+
     print(
-        f"INVARIANTS_OK: {len(swift_files)} Swift files, version={jb_ver} (build {plist.get('CFBundleVersion')}), all 6+1 CI gates passed"
+        f"INVARIANTS_OK: {len(swift_files)} Swift files, version={jb_ver} (build {plist.get('CFBundleVersion')}), all 8 CI gates passed"
     )
 
 

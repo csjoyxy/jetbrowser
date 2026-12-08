@@ -328,14 +328,23 @@ extension BrowserViewController {
 
     func applyForegroundJetsamProtectionSoon() {
         guard config.jetsamBgGuardEnabled || hasLiveBackgroundLockedTabs() else { return }
-        let specs = collectActivePIDSpecs()
+        let fgEpoch = bgEpochCounter
         let band = config.targetJetsamBand
         let maxMB = config.maxWebContentMB
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.6) {
-            var args = ["--apply", "\(band)", "\(maxMB)"]
-            args.append(contentsOf: specs)
-            var rc: Int32 = -1
-            _ = JBBridgeRunJetBrowserCtl(args, &rc)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self = self,
+                  self.bgEpochCounter == fgEpoch,
+                  UIApplication.shared.applicationState == .active,
+                  (self.config.jetsamBgGuardEnabled || self.hasLiveBackgroundLockedTabs()) else {
+                return
+            }
+            let specs = self.collectActivePIDSpecs()
+            DispatchQueue.global(qos: .utility).async {
+                var args = ["--apply", "\(band)", "\(maxMB)"]
+                args.append(contentsOf: specs)
+                var rc: Int32 = -1
+                _ = JBBridgeRunJetBrowserCtl(args, &rc)
+            }
         }
     }
 
@@ -393,6 +402,13 @@ extension BrowserViewController {
         )
     }
 
+    private func trimJSRetainedMemory(on targetWebViews: [WKWebView]) {
+        let js = "try{if(window.performance){if(performance.clearResourceTimings)performance.clearResourceTimings();if(performance.clearMarks)performance.clearMarks();if(performance.clearMeasures)performance.clearMeasures();}}catch(_){}"
+        for wv in targetWebViews {
+            wv.evaluateJavaScript(js, in: nil, in: .page, completionHandler: nil)
+        }
+    }
+
     @objc private func handleMemoryWarning() {
         let activeId = currentTab?.id
         // Sort background non-pinned, non-locked live tabs oldest-first (LRU eviction)
@@ -406,6 +422,7 @@ extension BrowserViewController {
                 count += 1
             }
         }
+        trimJSRetainedMemory(on: Array(webViews.values))
         TabSnapshotStore.shared.purgeMemoryCache()
         JBBridgeReleaseHostMemory()
         JBBridgeReleaseMallocPressure()
@@ -435,6 +452,8 @@ extension BrowserViewController {
             captureSnapshotForTab(id: activeId)
         }
         config.save()
+
+        trimJSRetainedMemory(on: Array(webViews.values))
 
         // Detach off-screen webViews from window layer tree
         let activeId = currentTab?.id
@@ -488,9 +507,7 @@ extension BrowserViewController {
             }
             return
         }
-        let hitBgTerminated = (bgTerminatedActiveTabId == tab.id)
-        let hasValidURL = !tab.urlString.isEmpty && URL(string: tab.urlString) != nil
-        guard hitBgTerminated || hasValidURL else {
+        guard bgTerminatedActiveTabId == tab.id else {
             return
         }
         bgTerminatedActiveTabId = nil

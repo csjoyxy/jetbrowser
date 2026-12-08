@@ -535,6 +535,16 @@ final class BottomBarView: UIView {
             miniSecurityIcon.tintColor = .systemOrange
         }
 
+        updateProgress(isLoading: isLoading, progress: progress)
+
+        tabCountLabel.text = tabCount > 99 ? "99" : "\(max(1, tabCount))"
+        if let badgeBox = tabCountLabel.superview {
+            badgeBox.layer.borderColor = (space.isIncognito ? UIColor.systemPurple : UIColor.label).cgColor
+        }
+        tabCountLabel.textColor = space.isIncognito ? .systemPurple : .label
+    }
+
+    func updateProgress(isLoading: Bool, progress: Double) {
         if isLoading && progress < 0.99 {
             let p = Float(max(0.06, progress))
             progressView.isHidden = false
@@ -547,12 +557,6 @@ final class BottomBarView: UIView {
             miniProgressView.isHidden = true
             miniProgressView.setProgress(0, animated: false)
         }
-
-        tabCountLabel.text = tabCount > 99 ? "99" : "\(max(1, tabCount))"
-        if let badgeBox = tabCountLabel.superview {
-            badgeBox.layer.borderColor = (space.isIncognito ? UIColor.systemPurple : UIColor.label).cgColor
-        }
-        tabCountLabel.textColor = space.isIncognito ? .systemPurple : .label
     }
 
     @objc private func handleCapsulePan(_ pan: UIPanGestureRecognizer) {

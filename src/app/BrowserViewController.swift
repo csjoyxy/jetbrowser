@@ -395,6 +395,7 @@ final class BrowserViewController: UIViewController,
     }
 
     var crashedReloadOnceSet: Set<String> = []
+    var recentCrashByTabId: [String: (count: Int, lastAt: TimeInterval)] = [:]
     var bgTerminatedActiveTabId: String? = nil
     var lastWebErrorRecord: WebErrorDedupRecord? = nil
     var warmedStoreNetPIDs: [ObjectIdentifier: pid_t] = [:]
@@ -491,6 +492,7 @@ final class BrowserViewController: UIViewController,
         panObs.delaysTouchesBegan = false
         panObs.delaysTouchesEnded = false
         panObs.delegate = self
+        panObs.isEnabled = config.autoMinimizeBarOnScroll
         webContainerView.addGestureRecognizer(panObs)
         webScrollPanObserver = panObs
 
@@ -608,20 +610,6 @@ final class BrowserViewController: UIViewController,
         }
     }
 
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        syncActiveWebViewGeometry()
-    }
-
-    func syncActiveWebViewGeometry() {
-        webContainerView.layoutIfNeeded()
-        guard let wv = currentWebView, wv.superview === webContainerView else { return }
-        wv.setNeedsLayout()
-        wv.layoutIfNeeded()
-        wv.scrollView.setNeedsLayout()
-        wv.scrollView.layoutIfNeeded()
-    }
-
     private func rebuildDynamicViewportConstraints(animated: Bool) {
         NSLayoutConstraint.deactivate(dynamicLayoutConstraints)
 
@@ -658,7 +646,6 @@ final class BrowserViewController: UIViewController,
 
         let syncLayout = {
             self.view.layoutIfNeeded()
-            self.syncActiveWebViewGeometry()
         }
         if animated {
             UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction], animations: syncLayout)
@@ -683,7 +670,6 @@ final class BrowserViewController: UIViewController,
         )
         let syncLayout = {
             self.view.layoutIfNeeded()
-            self.syncActiveWebViewGeometry()
         }
         if animated {
             UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction], animations: syncLayout)
@@ -1088,7 +1074,7 @@ final class BrowserViewController: UIViewController,
 
     // MARK: - DataStore Resolution & WebView Factory
 
-    private func dataStore(for space: BrowserSpace) -> WKWebsiteDataStore {
+    func dataStore(for space: BrowserSpace) -> WKWebsiteDataStore {
         switch space {
         case .standard:
             return standardDataStore
@@ -1116,6 +1102,9 @@ final class BrowserViewController: UIViewController,
     private func attachWebViewIfNeeded(_ wv: WKWebView) {
         if wv.superview !== webContainerView {
             wv.removeFromSuperview()
+            if webContainerView.bounds.width > 0 && webContainerView.bounds.height > 0 {
+                wv.frame = webContainerView.bounds
+            }
             wv.translatesAutoresizingMaskIntoConstraints = false
             webContainerView.addSubview(wv)
             NSLayoutConstraint.activate([
@@ -1124,11 +1113,8 @@ final class BrowserViewController: UIViewController,
                 wv.trailingAnchor.constraint(equalTo: webContainerView.trailingAnchor),
                 wv.bottomAnchor.constraint(equalTo: webContainerView.bottomAnchor)
             ])
+            webContainerView.layoutIfNeeded()
         }
-        view.layoutIfNeeded()
-        webContainerView.layoutIfNeeded()
-        wv.setNeedsLayout()
-        wv.layoutIfNeeded()
     }
 
     private static var didLogUnlockedWebKitFeatures = false
@@ -1148,7 +1134,7 @@ final class BrowserViewController: UIViewController,
         let enforceLockdown = shouldEnforceLockdown(forURL: tab.urlString)
         JBBridgeApplyWebpageLockdownPreference(wkConfig.defaultWebpagePreferences, enforceLockdown)
 
-        if config.unlockExperimentalWebKit {
+        if config.unlockExperimentalWebKit && !enforceLockdown {
             let count = Int(JBBridgeUnlockExperimentalWebKitFeatures(wkConfig.preferences))
             if count > unlockedWebKitFeaturesCount {
                 unlockedWebKitFeaturesCount = count
@@ -1197,11 +1183,13 @@ final class BrowserViewController: UIViewController,
             guard let self = self, let wv = wv else { return }
             self.syncTabMetadata(from: wv)
         }
-        let obsProgress = wv.observe(\.estimatedProgress, options: [.new]) { [weak self] _, _ in
-            self?.refreshAddressBarState()
+        let obsProgress = wv.observe(\.estimatedProgress, options: [.new]) { [weak self, weak wv] _, _ in
+            guard let self = self, let wv = wv, wv === self.currentWebView else { return }
+            self.addressBar.updateProgress(isLoading: wv.isLoading, progress: wv.estimatedProgress)
         }
-        let obsLoading = wv.observe(\.isLoading, options: [.new]) { [weak self] _, _ in
-            self?.refreshAddressBarState()
+        let obsLoading = wv.observe(\.isLoading, options: [.new]) { [weak self, weak wv] _, _ in
+            guard let self = self, let wv = wv, wv === self.currentWebView else { return }
+            self.refreshAddressBarState()
         }
         kvoTokens[tab.id] = [obsTitle, obsURL, obsProgress, obsLoading]
         webViews[tab.id] = wv
@@ -1221,9 +1209,9 @@ final class BrowserViewController: UIViewController,
         if config.webCompatEnabled && !compatDisabledForSite {
             ucc.addUserScript(WebCompatEngine.makeCompatUserScript())
             ucc.addUserScript(WebCompatEngine.makeCSSCompatUserScript())
+            ucc.addUserScript(WebCompatEngine.makeInputContrastFixUserScript())
         }
         ucc.addUserScript(WebCompatEngine.makeInteractionHelperUserScript())
-        ucc.addUserScript(WebCompatEngine.makeInputContrastFixUserScript())
 
         for us in UserscriptManager.shared.buildUserScripts(globalEnabled: config.userscriptsEnabled) {
             ucc.addUserScript(us)
@@ -2020,6 +2008,7 @@ final class BrowserViewController: UIViewController,
             let transModeChanged = (self.config.effectiveTranslateDisplayMode != updated.effectiveTranslateDisplayMode)
             let bgGuardDisabledNow = (self.config.jetsamBgGuardEnabled && !updated.jetsamBgGuardEnabled)
             self.config = updated
+            self.webScrollPanObserver?.isEnabled = updated.autoMinimizeBarOnScroll
             if bgGuardDisabledNow {
                 self.releaseJetsamFloorAsync()
             }

@@ -603,7 +603,6 @@ NSInteger JBBridgeUnlockExperimentalWebKitFeatures(WKPreferences *prefs) {
             @"WebCodecs",
             @"ImportMaps",
             @"ConstructableStylesheets",
-            @"CSSRelativeColorSyntax",
             @"LazyImageLoading",
             @"StorageAccessAPI",
             @"UserActivationAPI"
@@ -1433,8 +1432,6 @@ void JBWebViewSetViewScale(WKWebView *webView, CGFloat scale) {
             if (webView.superview != nil) {
                 [webView setNeedsLayout];
                 [webView layoutIfNeeded];
-                [webView.scrollView setNeedsLayout];
-                [webView.scrollView layoutIfNeeded];
             }
             return;
         } @catch (__unused NSException *ex) {}

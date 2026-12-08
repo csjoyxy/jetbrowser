@@ -592,7 +592,7 @@ struct BrowserConfig: Codable {
     var translateOpenAIBaseURL: String? = nil
     var translateOpenAIKey: String? = nil
     var translateOpenAIModel: String? = nil
-    var logLevel: String? = JBLogLevel.verbose.rawValue
+    var logLevel: String? = JBLogLevel.standard.rawValue
 
     var effectiveLogLevel: JBLogLevel {
         get { JBLogLevel.normalize(logLevel) }

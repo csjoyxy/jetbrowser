@@ -528,6 +528,11 @@ final class BottomBarView: UIView {
             securityIcon.tintColor = fg
             miniSecurityIcon.image = UIImage(systemName: sym, withConfiguration: miniIconCfg)
             miniSecurityIcon.tintColor = .secondaryLabel
+        } else if lowerURL.hasPrefix("file://") {
+            securityIcon.image = UIImage(systemName: "doc.text.fill", withConfiguration: iconCfg)
+            securityIcon.tintColor = .systemBlue
+            miniSecurityIcon.image = UIImage(systemName: "doc.text.fill", withConfiguration: miniIconCfg)
+            miniSecurityIcon.tintColor = .secondaryLabel
         } else {
             securityIcon.image = UIImage(systemName: "exclamationmark.triangle.fill", withConfiguration: iconCfg)
             securityIcon.tintColor = .systemOrange

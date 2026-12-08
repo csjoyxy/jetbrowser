@@ -135,7 +135,16 @@ extension BrowserViewController {
                     showsChevron: true,
                     isEnabled: isHTTPPage,
                     opensSecondaryPage: true
-                ) {}
+                ) {},
+                JBGlassRowItem(
+                    symbol: "leaf.fill",
+                    tint: .systemGreen,
+                    title: "一键无损内存瘦身",
+                    trailingText: "不重载降内存",
+                    dismissesSheet: true
+                ) { [weak self] in
+                    self?.performLosslessMemoryTrim(deep: true, reason: "manual_cc", showToast: true)
+                }
             ]]
         }
 

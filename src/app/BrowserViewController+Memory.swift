@@ -415,6 +415,91 @@ extension BrowserViewController {
         }
     }
 
+    private func collectAllLivePIDSpecs() -> [String] {
+        var specs: [String] = ["\(getpid()):\(config.targetJetsamBand)"]
+        var seen: Set<pid_t> = [getpid()]
+        for wv in webViews.values {
+            for p in [
+                JBBridgeWebViewContentPID(wv),
+                JBBridgeWebViewNetworkingPID(wv),
+                JBBridgeWebViewGPUPID(wv)
+            ] where p > 0 && seen.insert(p).inserted {
+                specs.append("\(p):\(config.targetJetsamBand)")
+            }
+        }
+        return specs
+    }
+
+    private func currentTotalFootprintMB() -> Int {
+        var total = 0
+        let appMB = JBBridgeCurrentProcessFootprintMB()
+        if appMB > 0 { total += appMB }
+        var seen: Set<pid_t> = [getpid()]
+        for wv in webViews.values {
+            for p in [
+                JBBridgeWebViewContentPID(wv),
+                JBBridgeWebViewNetworkingPID(wv),
+                JBBridgeWebViewGPUPID(wv)
+            ] where p > 0 && seen.insert(p).inserted {
+                let mb = JBBridgeProcessFootprintMB(p)
+                if mb > 0 { total += mb }
+            }
+        }
+        return total
+    }
+
+    func performLosslessMemoryTrim(deep: Bool, reason: String, showToast: Bool) {
+        let beforeMB = currentTotalFootprintMB()
+        let liveWebViews = Array(webViews.values)
+        let activeWV = currentWebView
+
+        trimJSRetainedMemory(on: liveWebViews)
+        for wv in liveWebViews {
+            JBBridgeTrimWebViewMemory(wv, deep, deep && (wv !== activeWV))
+        }
+        TabSnapshotStore.shared.purgeMemoryCache()
+        JBBridgeReleaseHostMemory()
+        JBBridgeReleaseMallocPressure()
+
+        let now = Date().timeIntervalSince1970
+        let isManual = showToast || reason == "manual_cc"
+        let cooldownPassed = (now - lastAutoTrimAt) >= 180.0
+        let mode = deep ? "deep" : "gentle"
+        let specs = collectAllLivePIDSpecs()
+
+        if isManual || deep || cooldownPassed {
+            if !isManual {
+                lastAutoTrimAt = now
+            }
+            DispatchQueue.global(qos: .utility).async {
+                var args = ["--trim", mode]
+                args.append(contentsOf: specs)
+                var rc: Int32 = -1
+                _ = JBBridgeRunJetBrowserCtl(args, &rc)
+            }
+        }
+
+        JBLog("MEMORY", "Lossless trim mode=\(mode) reason=\(reason) beforeMB=\(beforeMB) liveWV=\(liveWebViews.count)")
+
+        if showToast {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self = self else { return }
+                let afterMB = self.currentTotalFootprintMB()
+                let saved = max(0, beforeMB - afterMB)
+                let msg = saved > 0
+                    ? "无损内存瘦身完成：释放 \(saved) MB（当前 \(afterMB) MB · 网页零重载）"
+                    : "内存已整理紧致 · 当前 \(afterMB) MB（网页零重载）"
+                JBLog("MEMORY", "Lossless trim result reason=\(reason) beforeMB=\(beforeMB) afterMB=\(afterMB) savedMB=\(saved)")
+                JBToastBanner.show(
+                    in: self.view,
+                    message: msg,
+                    symbol: "leaf.fill",
+                    tint: .systemGreen
+                )
+            }
+        }
+    }
+
     @objc private func handleMemoryWarning() {
         let activeId = currentTab?.id
         // Sort background non-pinned, non-locked live tabs oldest-first (LRU eviction)
@@ -428,17 +513,7 @@ extension BrowserViewController {
                 count += 1
             }
         }
-        trimJSRetainedMemory(on: Array(webViews.values))
-        TabSnapshotStore.shared.purgeMemoryCache()
-        JBBridgeReleaseHostMemory()
-        JBBridgeReleaseMallocPressure()
-        let specs = collectActivePIDSpecs()
-        DispatchQueue.global(qos: .utility).async {
-            var args = ["--trim", "deep"]
-            args.append(contentsOf: specs)
-            var rc: Int32 = -1
-            _ = JBBridgeRunJetBrowserCtl(args, &rc)
-        }
+        performLosslessMemoryTrim(deep: true, reason: "mem_warning", showToast: false)
         let activeHost = JBURLHelper.hostKey(currentTab?.urlString)
         let logActiveHost = activeHost.isEmpty ? "-" : activeHost
         let appMBVal = JBBridgeCurrentProcessFootprintMB()
@@ -460,14 +535,20 @@ extension BrowserViewController {
         config.save()
 
         reconcileAutoLowPowerMode()
-        trimJSRetainedMemory(on: Array(webViews.values))
 
         // Detach off-screen webViews from window layer tree
         let activeId = currentTab?.id
         for (tid, wv) in webViews where tid != activeId {
             wv.removeFromSuperview()
         }
-        JBBridgeReleaseMallocPressure()
+
+        let now = Date().timeIntervalSince1970
+        if !webViews.isEmpty && (now - lastAutoTrimAt) >= 180.0 {
+            performLosslessMemoryTrim(deep: false, reason: "enter_bg", showToast: false)
+        } else {
+            trimJSRetainedMemory(on: Array(webViews.values))
+            JBBridgeReleaseMallocPressure()
+        }
 
         guard config.jetsamBgGuardEnabled else {
             releaseJetsamFloorAsync()

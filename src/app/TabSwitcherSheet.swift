@@ -176,7 +176,7 @@ private final class TabDockActionPill: UIControl {
 
 // MARK: - Safari-Style Portrait Webpage Preview Tab Card Cell
 
-final class TabCardCell: UICollectionViewCell {
+final class TabCardCell: UICollectionViewCell, UIGestureRecognizerDelegate {
     static let reuseID = "TabCardCell"
 
     var onTapClose: (() -> Void)?
@@ -212,6 +212,9 @@ final class TabCardCell: UICollectionViewCell {
 
     private var lastIsSelected = false
     private var lastIsIncognito = false
+    private var isPinnedCard = false
+    private var isDismissingBySwipe = false
+    private var swipePanRecognizer: UIPanGestureRecognizer!
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -229,6 +232,12 @@ final class TabCardCell: UICollectionViewCell {
         shadowContainer.layer.shadowRadius = 11
         shadowContainer.layer.shadowOffset = CGSize(width: 0, height: 4)
         contentView.addSubview(shadowContainer)
+
+        let swipePan = UIPanGestureRecognizer(target: self, action: #selector(handleSwipePan(_:)))
+        swipePan.delegate = self
+        swipePan.cancelsTouchesInView = true
+        contentView.addGestureRecognizer(swipePan)
+        swipePanRecognizer = swipePan
 
         cardView.translatesAutoresizingMaskIntoConstraints = false
         cardView.backgroundColor = UIColor { tc in
@@ -442,6 +451,14 @@ final class TabCardCell: UICollectionViewCell {
         ])
     }
 
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        isDismissingBySwipe = false
+        shadowContainer.layer.removeAllAnimations()
+        shadowContainer.transform = .identity
+        shadowContainer.alpha = 1.0
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         if shadowContainer.bounds.width > 0 {
@@ -455,6 +472,10 @@ final class TabCardCell: UICollectionViewCell {
     func configure(tab: TabItem, isSelected: Bool, isLiveLoaded: Bool, snapshot: UIImage?) {
         self.lastIsSelected = isSelected
         self.lastIsIncognito = tab.space.isIncognito
+        self.isPinnedCard = tab.isPinned
+        self.isDismissingBySwipe = false
+        shadowContainer.transform = .identity
+        shadowContainer.alpha = 1.0
 
         let domain = tab.isStartPage ? "起始页" : JBURLHelper.displayDomain(tab.urlString)
         let displayTitle = tab.title.isEmpty ? domain : tab.title
@@ -523,6 +544,81 @@ final class TabCardCell: UICollectionViewCell {
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
         updateCardBorderAndShadow()
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === swipePanRecognizer else {
+            return super.gestureRecognizerShouldBegin(gestureRecognizer)
+        }
+        guard !isDismissingBySwipe else { return false }
+        let vel = swipePanRecognizer.velocity(in: contentView)
+        return vel.x < 0 && abs(vel.x) > abs(vel.y) * 1.25
+    }
+
+    @objc private func handleSwipePan(_ pan: UIPanGestureRecognizer) {
+        guard !isDismissingBySwipe else { return }
+        let rawDx = pan.translation(in: contentView).x
+        let dx = min(0.0, rawDx)
+        let cardWidth = max(120.0, contentView.bounds.width)
+
+        switch pan.state {
+        case .began, .changed:
+            if isPinnedCard {
+                let damped = dx * 0.25
+                shadowContainer.transform = CGAffineTransform(translationX: damped, y: 0)
+            } else {
+                shadowContainer.transform = CGAffineTransform(translationX: dx, y: 0)
+                let progress = min(1.0, abs(dx) / cardWidth)
+                shadowContainer.alpha = max(0.32, 1.0 - progress * 0.65)
+            }
+        case .ended, .cancelled, .failed:
+            if isPinnedCard {
+                if pan.state == .ended && abs(dx) > 24 {
+                    UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+                }
+                UIView.animate(
+                    withDuration: 0.24,
+                    delay: 0,
+                    usingSpringWithDamping: 0.78,
+                    initialSpringVelocity: 0.4,
+                    options: [.allowUserInteraction, .beginFromCurrentState]
+                ) {
+                    self.shadowContainer.transform = .identity
+                    self.shadowContainer.alpha = 1.0
+                }
+                return
+            }
+
+            let vx = pan.velocity(in: contentView).x
+            let shouldClose = (pan.state == .ended) && (dx < -cardWidth * 0.32 || vx < -550)
+            if shouldClose {
+                isDismissingBySwipe = true
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                UIView.animate(
+                    withDuration: 0.18,
+                    delay: 0,
+                    options: [.curveEaseOut]
+                ) {
+                    self.shadowContainer.transform = CGAffineTransform(translationX: -cardWidth * 1.15, y: 0)
+                    self.shadowContainer.alpha = 0.0
+                } completion: { _ in
+                    self.onTapClose?()
+                }
+            } else {
+                UIView.animate(
+                    withDuration: 0.24,
+                    delay: 0,
+                    usingSpringWithDamping: 0.82,
+                    initialSpringVelocity: 0.4,
+                    options: [.allowUserInteraction, .beginFromCurrentState]
+                ) {
+                    self.shadowContainer.transform = .identity
+                    self.shadowContainer.alpha = 1.0
+                }
+            }
+        default:
+            break
+        }
     }
 
     private func updateCardBorderAndShadow() {

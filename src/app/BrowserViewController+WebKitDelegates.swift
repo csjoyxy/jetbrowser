@@ -366,6 +366,12 @@ extension BrowserViewController:
             preferredStyle: .alert
         )
         alert.addAction(UIAlertAction(title: "稍后查看", style: .cancel))
+        let ext = destURL.pathExtension.lowercased()
+        if ext == "html" || ext == "htm" || ext == "xhtml" {
+            alert.addAction(UIAlertAction(title: "在浏览器中预览", style: .default) { [weak self] _ in
+                self?.previewLocalHTMLFile(destURL)
+            })
+        }
         alert.addAction(UIAlertAction(title: "导出 / 分享文件", style: .default) { [weak self] _ in
             self?.presentSystemShare(items: [destURL])
         })

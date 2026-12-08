@@ -413,6 +413,7 @@ final class BrowserViewController: UIViewController,
     private var panAnchorY: CGFloat = 0
     var bgEpochCounter: UInt = 1
     var lastDidFinishJetsamApplyAt: TimeInterval = 0
+    var lastAutoTrimAt: TimeInterval = 0
     var idleDehydrateTimer: Timer?
     var didBrowserEnableLowPowerMode: Bool = false
     var pendingLowPowerRestoreWorkItem: DispatchWorkItem?
@@ -933,17 +934,78 @@ final class BrowserViewController: UIViewController,
         handleIncomingExternalURL(incomingURL)
     }
 
+    private func stageLocalFileForPreviewIfNeeded(_ incomingURL: URL) -> URL? {
+        guard incomingURL.isFileURL else { return incomingURL }
+        let fm = FileManager.default
+        let stdPath = incomingURL.standardizedFileURL.path
+        let downloadsPrefix = URL(fileURLWithPath: JBStoragePaths.downloadsDir).standardizedFileURL.path
+        let previewRootURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("HTMLPreview", isDirectory: true)
+        let previewPrefix = previewRootURL.standardizedFileURL.path
+
+        if (stdPath.hasPrefix(downloadsPrefix) || stdPath.hasPrefix(previewPrefix)),
+           fm.fileExists(atPath: stdPath) {
+            return incomingURL
+        }
+
+        let didAccess = incomingURL.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess {
+                incomingURL.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let targetDir = previewRootURL.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        do {
+            try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+            let rawName = incomingURL.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fileName = rawName.isEmpty ? "preview.html" : rawName
+            let destURL = targetDir.appendingPathComponent(fileName)
+            if fm.fileExists(atPath: destURL.path) {
+                try fm.removeItem(at: destURL)
+            }
+            do {
+                try fm.copyItem(at: incomingURL, to: destURL)
+            } catch {
+                let data = try Data(contentsOf: incomingURL)
+                try data.write(to: destURL, options: .atomic)
+            }
+            return destURL
+        } catch {
+            JBLog("PREVIEW", "Failed staging local HTML file: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    func previewLocalHTMLFile(_ fileURL: URL) {
+        guard let staged = stageLocalFileForPreviewIfNeeded(fileURL) else {
+            JBToastBanner.show(in: view, message: "无法读取本地 HTML 文件", symbol: "exclamationmark.triangle.fill", tint: .systemOrange)
+            return
+        }
+        if config.activeSpace.isIncognito {
+            switchSpace(to: .standard)
+        }
+        createNewTab(in: config.activeSpace, urlString: staged.absoluteString, selectImmediately: true)
+    }
+
     private func handleIncomingExternalURL(_ incomingURL: URL) {
         if UserscriptManager.isUserscriptURL(incomingURL) {
             promptAndInstallUserscript(from: incomingURL)
             return
         }
-        guard let resolved = JBURLHelper.resolveIncomingExternalURL(
+        guard var resolved = JBURLHelper.resolveIncomingExternalURL(
             incomingURL,
             engine: config.searchEngine,
             customTemplate: config.customSearchTemplate
         ) else {
             return
+        }
+        if resolved.isFileURL {
+            guard let staged = stageLocalFileForPreviewIfNeeded(resolved) else {
+                JBToastBanner.show(in: view, message: "无法读取本地 HTML 文件", symbol: "exclamationmark.triangle.fill", tint: .systemOrange)
+                return
+            }
+            resolved = staged
         }
         if config.activeSpace.isIncognito {
             switchSpace(to: .standard)
@@ -1360,6 +1422,12 @@ final class BrowserViewController: UIViewController,
     }
 
     private func performCookieSafeLoad(_ url: URL, forTabId tid: String, on wv: WKWebView) {
+        if url.isFileURL {
+            tabLoadGeneration[tid] = (tabLoadGeneration[tid] ?? 0) &+ 1
+            wv.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
+            return
+        }
+
         let gen = (tabLoadGeneration[tid] ?? 0) &+ 1
         tabLoadGeneration[tid] = gen
 
@@ -1992,6 +2060,11 @@ final class BrowserViewController: UIViewController,
             onOpenHistoryURL: { [weak self] urlStr in
                 self?.dismiss(animated: true) {
                     self?.navigateCurrentTab(userInput: urlStr)
+                }
+            },
+            onPreviewHTMLFile: { [weak self] fileURL in
+                self?.dismiss(animated: true) {
+                    self?.previewLocalHTMLFile(fileURL)
                 }
             },
             onShareDownloadedFile: { [weak self] fileURL in

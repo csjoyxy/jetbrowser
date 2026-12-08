@@ -1276,6 +1276,7 @@ struct DownloadedFileEntry: Identifiable {
 struct HistoryAndDownloadsSheetView: View {
     var initialTab: Int = 0
     var onOpenHistoryURL: (String) -> Void
+    var onPreviewHTMLFile: ((URL) -> Void)? = nil
     var onShareDownloadedFile: (URL) -> Void
     var onDismiss: () -> Void
 
@@ -1283,15 +1284,24 @@ struct HistoryAndDownloadsSheetView: View {
     @State private var searchQuery: String = ""
     @State private var historyItems: [HistoryEntry] = HistoryStore.shared.entries
     @State private var downloads: [DownloadedFileEntry] = []
+    @State private var selectedHTMLFile: DownloadedFileEntry? = nil
+    @State private var showHTMLActionSheet: Bool = false
+
+    private static func isPreviewableHTML(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        return ext == "html" || ext == "htm" || ext == "xhtml"
+    }
 
     init(
         initialTab: Int = 0,
         onOpenHistoryURL: @escaping (String) -> Void,
+        onPreviewHTMLFile: ((URL) -> Void)? = nil,
         onShareDownloadedFile: @escaping (URL) -> Void,
         onDismiss: @escaping () -> Void
     ) {
         self.initialTab = initialTab
         self.onOpenHistoryURL = onOpenHistoryURL
+        self.onPreviewHTMLFile = onPreviewHTMLFile
         self.onShareDownloadedFile = onShareDownloadedFile
         self.onDismiss = onDismiss
         _selectedSegment = State(initialValue: initialTab)
@@ -1336,6 +1346,20 @@ struct HistoryAndDownloadsSheetView: View {
             }
         }
         .navigationViewStyle(.stack)
+        .confirmationDialog(
+            selectedHTMLFile?.name ?? "本地 HTML 文件",
+            isPresented: $showHTMLActionSheet,
+            titleVisibility: .visible,
+            presenting: selectedHTMLFile
+        ) { file in
+            Button("在浏览器中预览") {
+                onPreviewHTMLFile?(file.url)
+            }
+            Button("导出 / 分享文件") {
+                onShareDownloadedFile(file.url)
+            }
+            Button("取消", role: .cancel) {}
+        }
     }
 
     private var filteredHistory: [HistoryEntry] {
@@ -1386,15 +1410,23 @@ struct HistoryAndDownloadsSheetView: View {
 
     private var downloadsListView: some View {
         List {
-            Section(footer: Text("下载文件同时保存在「文件 App → 我的 iPhone → JetBrowser → Downloads」，点击任意文件可调用系统分享或转存。")) {
+            Section(footer: Text("下载文件同时保存在「文件 App → 我的 iPhone → JetBrowser → Downloads」，支持点击 HTML 文件直接预览或调用系统分享。")) {
                 if downloads.isEmpty {
                     Text("暂无已下载文件")
                         .foregroundColor(.secondary)
                 } else {
                     ForEach(downloads) { file in
-                        Button(action: { onShareDownloadedFile(file.url) }) {
+                        let isHTML = Self.isPreviewableHTML(file.url)
+                        Button(action: {
+                            if isHTML, onPreviewHTMLFile != nil {
+                                selectedHTMLFile = file
+                                showHTMLActionSheet = true
+                            } else {
+                                onShareDownloadedFile(file.url)
+                            }
+                        }) {
                             HStack {
-                                Image(systemName: "doc.fill").foregroundColor(.blue)
+                                Image(systemName: isHTML ? "doc.richtext" : "doc.fill").foregroundColor(.blue)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(file.name)
                                         .font(.system(size: 14, weight: .semibold))
@@ -1405,7 +1437,7 @@ struct HistoryAndDownloadsSheetView: View {
                                         .foregroundColor(.secondary)
                                 }
                                 Spacer()
-                                Image(systemName: "square.and.arrow.up")
+                                Image(systemName: isHTML ? "safari" : "square.and.arrow.up")
                                     .foregroundColor(.blue)
                             }
                         }

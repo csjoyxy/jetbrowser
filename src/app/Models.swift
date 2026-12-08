@@ -313,12 +313,17 @@ enum JBURLHelper {
               !trimmed.isEmpty,
               trimmed != "about:blank",
               let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              (scheme == "http" || scheme == "https"),
-              let host = url.host, !host.isEmpty else {
+              let scheme = url.scheme?.lowercased() else {
             return ""
         }
-        return trimmed
+        if scheme == "http" || scheme == "https" {
+            guard let host = url.host, !host.isEmpty else { return "" }
+            return trimmed
+        }
+        if scheme == "file", !url.path.isEmpty {
+            return trimmed
+        }
+        return ""
     }
 
     static func hostKey(_ rawURL: String?) -> String {
@@ -335,7 +340,16 @@ enum JBURLHelper {
     }
 
     static func displayDomain(_ rawURL: String?) -> String {
-        let host = hostKey(rawURL)
+        guard let trimmed = rawURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              let url = URL(string: trimmed) else {
+            return "起始页"
+        }
+        if url.isFileURL {
+            let name = url.lastPathComponent
+            return name.isEmpty ? "本地文件" : name
+        }
+        let host = hostKey(trimmed)
         return host.isEmpty ? "起始页" : host
     }
 
@@ -389,6 +403,9 @@ enum JBURLHelper {
     }
 
     static func resolveIncomingExternalURL(_ incoming: URL, engine: SearchEngine, customTemplate: String) -> URL? {
+        if incoming.isFileURL {
+            return incoming
+        }
         guard let scheme = incoming.scheme?.lowercased() else { return nil }
         if scheme == "http" || scheme == "https" {
             return incoming

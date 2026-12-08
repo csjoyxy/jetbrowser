@@ -250,23 +250,6 @@ enum JBLockdownPolicy {
         }
     }
 
-    static func globalTitle(for mode: String) -> String {
-        switch normalizeGlobal(mode) {
-        case auto: return "默认全部锁定 · 仅白名单例外满血"
-        case enforce: return "无视白名单 · 强制全部网页锁定"
-        case exempt: return "全局关闭锁定（全部满血 JIT）"
-        default: return "默认全部锁定 · 仅白名单例外满血"
-        }
-    }
-
-    static func siteTitle(for mode: String) -> String {
-        switch normalizeSite(mode) {
-        case exempt: return "信任豁免（满血运行）"
-        case enforce: return "强制锁定（高危站点隔离）"
-        default: return "跟随全局策略"
-        }
-    }
-
     static func normalizeDomainEntry(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -330,12 +313,17 @@ enum JBURLHelper {
               !trimmed.isEmpty,
               trimmed != "about:blank",
               let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              (scheme == "http" || scheme == "https"),
-              let host = url.host, !host.isEmpty else {
+              let scheme = url.scheme?.lowercased() else {
             return ""
         }
-        return trimmed
+        if scheme == "http" || scheme == "https" {
+            guard let host = url.host, !host.isEmpty else { return "" }
+            return trimmed
+        }
+        if scheme == "file", !url.path.isEmpty {
+            return trimmed
+        }
+        return ""
     }
 
     static func hostKey(_ rawURL: String?) -> String {
@@ -352,7 +340,16 @@ enum JBURLHelper {
     }
 
     static func displayDomain(_ rawURL: String?) -> String {
-        let host = hostKey(rawURL)
+        guard let trimmed = rawURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              let url = URL(string: trimmed) else {
+            return "起始页"
+        }
+        if url.isFileURL {
+            let name = url.lastPathComponent
+            return name.isEmpty ? "本地文件" : name
+        }
+        let host = hostKey(trimmed)
         return host.isEmpty ? "起始页" : host
     }
 
@@ -406,6 +403,9 @@ enum JBURLHelper {
     }
 
     static func resolveIncomingExternalURL(_ incoming: URL, engine: SearchEngine, customTemplate: String) -> URL? {
+        if incoming.isFileURL {
+            return incoming
+        }
         guard let scheme = incoming.scheme?.lowercased() else { return nil }
         if scheme == "http" || scheme == "https" {
             return incoming
@@ -518,6 +518,7 @@ struct SitePolicyOverride: Codable, Equatable {
     var allowPopups: Bool? = nil
     var autoTranslate: Bool? = nil
     var pageZoomPercent: Int? = nil
+    var autoLowPowerMode: Bool? = nil
 
     var isDefault: Bool {
         uaMode == "inherit"
@@ -527,6 +528,7 @@ struct SitePolicyOverride: Codable, Equatable {
             && (allowPopups ?? false) == false
             && (autoTranslate ?? false) == false
             && (pageZoomPercent == nil || pageZoomPercent == 100)
+            && (autoLowPowerMode ?? false) == false
     }
 }
 
@@ -577,7 +579,7 @@ struct BrowserConfig: Codable {
     static let allowedDehydrateMinutes = [0, 10, 20, 30, 60]
 
     var addressBarPosition: AddressBarPosition = .bottom
-    var autoHideAddressBar: Bool? = true
+    var autoMinimizeOnScroll: Bool? = nil
     var searchEngine: SearchEngine = .google
     var customSearchTemplate: String = "https://www.google.com/search?q=%s"
     var defaultUAMode: UAMode = .safari18Mobile
@@ -609,7 +611,7 @@ struct BrowserConfig: Codable {
     var translateOpenAIBaseURL: String? = nil
     var translateOpenAIKey: String? = nil
     var translateOpenAIModel: String? = nil
-    var logLevel: String? = JBLogLevel.verbose.rawValue
+    var logLevel: String? = JBLogLevel.standard.rawValue
 
     var effectiveLogLevel: JBLogLevel {
         get { JBLogLevel.normalize(logLevel) }
@@ -632,9 +634,9 @@ struct BrowserConfig: Codable {
         }
     }
 
-    var isAutoHideBarEnabled: Bool {
-        get { autoHideAddressBar ?? true }
-        set { autoHideAddressBar = newValue }
+    var autoMinimizeBarOnScroll: Bool {
+        get { autoMinimizeOnScroll ?? false }
+        set { autoMinimizeOnScroll = newValue }
     }
 
     var effectivePopupPolicy: PopupPolicy {

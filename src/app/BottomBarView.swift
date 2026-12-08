@@ -358,8 +358,8 @@ final class BottomBarView: UIView {
 
     override func safeAreaInsetsDidChange() {
         super.safeAreaInsetsDidChange()
-        if let guide = currentSafeAreaGuide, isMinimized {
-            configureLayout(position: currentPosition, minimized: true, safeAreaGuide: guide)
+        if let guide = currentSafeAreaGuide, currentPosition == .bottom {
+            configureLayout(position: currentPosition, minimized: isMinimized, safeAreaGuide: guide)
         }
     }
 
@@ -372,17 +372,14 @@ final class BottomBarView: UIView {
         NSLayoutConstraint.deactivate(rowPinConstraints)
 
         if position == .bottom {
-            // On Face ID iPhones (bottom safeArea ~34pt), tuck the 20pt Safari mini domain strip
-            // right into the upper portion of the Home Indicator zone (topAnchor only 4pt above safeAreaGuide.bottomAnchor -> 38pt total vs 85pt expanded!).
-            // On Touch ID iPhones (bottom safeArea == 0pt), keep 24pt above bottom edge.
-            let bottomSafe = window?.safeAreaInsets.bottom ?? superview?.safeAreaInsets.bottom ?? safeAreaInsets.bottom
-            let minHeightAboveSafeArea: CGFloat = (bottomSafe >= 20) ? max(4, 38 - bottomSafe) : 24
-            let targetHeightAboveSafeArea: CGFloat = effectiveMin ? minHeightAboveSafeArea : 51
+            // Keep the 20pt mini strip (topAnchor + 2 ... +22) strictly above safeAreaGuide.bottomAnchor
+            // so webContainerView.bottomAnchor == addressBar.topAnchor never overlaps page bottom fixed inputs.
+            let targetHeightAboveSafeArea: CGFloat = effectiveMin ? 24 : 51
 
             rowPinConstraints = [
                 edgeHighlight.topAnchor.constraint(equalTo: topAnchor),
                 topAnchor.constraint(equalTo: safeAreaGuide.bottomAnchor, constant: -targetHeightAboveSafeArea),
-                barRow.topAnchor.constraint(equalTo: topAnchor, constant: effectiveMin ? 14 : 5)
+                barRow.topAnchor.constraint(equalTo: topAnchor, constant: effectiveMin ? 0 : 5)
             ]
         } else {
             rowPinConstraints = [
@@ -393,8 +390,10 @@ final class BottomBarView: UIView {
         }
         NSLayoutConstraint.activate(rowPinConstraints)
 
+        barRow.isHidden = effectiveMin
         barRow.alpha = effectiveMin ? 0.0 : 1.0
         barRow.isUserInteractionEnabled = !effectiveMin
+        miniStripControl.isHidden = !effectiveMin
         miniStripControl.alpha = effectiveMin ? 1.0 : 0.0
         miniStripControl.isUserInteractionEnabled = effectiveMin
         minimizedTapGesture.isEnabled = effectiveMin
@@ -529,6 +528,11 @@ final class BottomBarView: UIView {
             securityIcon.tintColor = fg
             miniSecurityIcon.image = UIImage(systemName: sym, withConfiguration: miniIconCfg)
             miniSecurityIcon.tintColor = .secondaryLabel
+        } else if lowerURL.hasPrefix("file://") {
+            securityIcon.image = UIImage(systemName: "doc.text.fill", withConfiguration: iconCfg)
+            securityIcon.tintColor = .systemBlue
+            miniSecurityIcon.image = UIImage(systemName: "doc.text.fill", withConfiguration: miniIconCfg)
+            miniSecurityIcon.tintColor = .secondaryLabel
         } else {
             securityIcon.image = UIImage(systemName: "exclamationmark.triangle.fill", withConfiguration: iconCfg)
             securityIcon.tintColor = .systemOrange
@@ -536,6 +540,16 @@ final class BottomBarView: UIView {
             miniSecurityIcon.tintColor = .systemOrange
         }
 
+        updateProgress(isLoading: isLoading, progress: progress)
+
+        tabCountLabel.text = tabCount > 99 ? "99" : "\(max(1, tabCount))"
+        if let badgeBox = tabCountLabel.superview {
+            badgeBox.layer.borderColor = (space.isIncognito ? UIColor.systemPurple : UIColor.label).cgColor
+        }
+        tabCountLabel.textColor = space.isIncognito ? .systemPurple : .label
+    }
+
+    func updateProgress(isLoading: Bool, progress: Double) {
         if isLoading && progress < 0.99 {
             let p = Float(max(0.06, progress))
             progressView.isHidden = false
@@ -548,12 +562,6 @@ final class BottomBarView: UIView {
             miniProgressView.isHidden = true
             miniProgressView.setProgress(0, animated: false)
         }
-
-        tabCountLabel.text = tabCount > 99 ? "99" : "\(max(1, tabCount))"
-        if let badgeBox = tabCountLabel.superview {
-            badgeBox.layer.borderColor = (space.isIncognito ? UIColor.systemPurple : UIColor.label).cgColor
-        }
-        tabCountLabel.textColor = space.isIncognito ? .systemPurple : .label
     }
 
     @objc private func handleCapsulePan(_ pan: UIPanGestureRecognizer) {

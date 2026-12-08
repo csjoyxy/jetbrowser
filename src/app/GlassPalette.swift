@@ -321,6 +321,7 @@ struct JBGlassRowItem {
     let symbol: String
     var tint: UIColor = .systemBlue
     let title: String
+    var subtitle: String = ""
     var trailingText: String = ""
     var isSelected: Bool = false
     var isDestructive: Bool = false
@@ -494,7 +495,6 @@ private final class JBGlassRowControl: UIControl {
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.isUserInteractionEnabled = false
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        addSubview(titleLabel)
 
         let rightStack = UIStackView()
         rightStack.translatesAutoresizingMaskIntoConstraints = false
@@ -554,8 +554,40 @@ private final class JBGlassRowControl: UIControl {
             rightStack.addArrangedSubview(chev)
         }
 
+        let textLeadAnchor: NSLayoutXAxisAnchor
+        if item.subtitle.isEmpty {
+            addSubview(titleLabel)
+            textLeadAnchor = titleLabel.leadingAnchor
+        } else {
+            let subtitleLabel = UILabel()
+            subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+            subtitleLabel.text = item.subtitle
+            subtitleLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
+            subtitleLabel.textColor = .secondaryLabel
+            subtitleLabel.numberOfLines = 1
+            subtitleLabel.lineBreakMode = .byTruncatingTail
+            subtitleLabel.isUserInteractionEnabled = false
+            subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+            let textStack = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel])
+            textStack.translatesAutoresizingMaskIntoConstraints = false
+            textStack.axis = .vertical
+            textStack.alignment = .leading
+            textStack.spacing = 1.5
+            textStack.isUserInteractionEnabled = false
+            textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            addSubview(textStack)
+            textLeadAnchor = textStack.leadingAnchor
+
+            NSLayoutConstraint.activate([
+                textStack.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 11),
+                textStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+                textStack.trailingAnchor.constraint(lessThanOrEqualTo: rightStack.leadingAnchor, constant: -8)
+            ])
+        }
+
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 46),
+            heightAnchor.constraint(equalToConstant: item.subtitle.isEmpty ? 46 : 54),
             badge.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 13),
             badge.centerYAnchor.constraint(equalTo: centerYAnchor),
             badge.widthAnchor.constraint(equalToConstant: 29),
@@ -564,13 +596,17 @@ private final class JBGlassRowControl: UIControl {
             iconView.centerXAnchor.constraint(equalTo: badge.centerXAnchor),
             iconView.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
 
-            titleLabel.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 11),
-            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: rightStack.leadingAnchor, constant: -8),
-
             rightStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
             rightStack.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
+
+        if item.subtitle.isEmpty {
+            NSLayoutConstraint.activate([
+                titleLabel.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 11),
+                titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+                titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: rightStack.leadingAnchor, constant: -8)
+            ])
+        }
 
         if showBottomSeparator {
             let sep = UIView()
@@ -579,7 +615,7 @@ private final class JBGlassRowControl: UIControl {
             sep.isUserInteractionEnabled = false
             addSubview(sep)
             NSLayoutConstraint.activate([
-                sep.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+                sep.leadingAnchor.constraint(equalTo: textLeadAnchor),
                 sep.trailingAnchor.constraint(equalTo: trailingAnchor),
                 sep.bottomAnchor.constraint(equalTo: bottomAnchor),
                 sep.heightAnchor.constraint(equalToConstant: 1.0 / UIScreen.main.scale)

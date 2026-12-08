@@ -395,6 +395,7 @@ final class BrowserViewController: UIViewController,
     }
 
     var crashedReloadOnceSet: Set<String> = []
+    var recentCrashByTabId: [String: (count: Int, lastAt: TimeInterval)] = [:]
     var bgTerminatedActiveTabId: String? = nil
     var lastWebErrorRecord: WebErrorDedupRecord? = nil
     var warmedStoreNetPIDs: [ObjectIdentifier: pid_t] = [:]
@@ -412,7 +413,11 @@ final class BrowserViewController: UIViewController,
     private var panAnchorY: CGFloat = 0
     var bgEpochCounter: UInt = 1
     var lastDidFinishJetsamApplyAt: TimeInterval = 0
+    var lastAutoTrimAt: TimeInterval = 0
     var idleDehydrateTimer: Timer?
+    var didBrowserEnableLowPowerMode: Bool = false
+    var pendingLowPowerRestoreWorkItem: DispatchWorkItem?
+    var lowPowerRestoreBgTask: UIBackgroundTaskIdentifier = .invalid
 
     // UI Hierarchy (JetWeb-aligned non-overlapping viewport + Safari-interactive specular dock)
     private let webContainerView = WebViewportContainerView()
@@ -470,6 +475,12 @@ final class BrowserViewController: UIViewController,
 
     deinit {
         idleDehydrateTimer?.invalidate()
+        pendingLowPowerRestoreWorkItem?.cancel()
+        pendingLowPowerRestoreWorkItem = nil
+        if lowPowerRestoreBgTask != .invalid {
+            UIApplication.shared.endBackgroundTask(lowPowerRestoreBgTask)
+            lowPowerRestoreBgTask = .invalid
+        }
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -477,6 +488,7 @@ final class BrowserViewController: UIViewController,
 
     private func setupViewHierarchy() {
         webContainerView.translatesAutoresizingMaskIntoConstraints = false
+        webContainerView.clipsToBounds = true
         webContainerView.backgroundColor = .systemBackground
         webContainerView.onNativeTouchHit = { [weak self] in
             self?.lastUserTouchTime = Date().timeIntervalSince1970
@@ -490,6 +502,7 @@ final class BrowserViewController: UIViewController,
         panObs.delaysTouchesBegan = false
         panObs.delaysTouchesEnded = false
         panObs.delegate = self
+        panObs.isEnabled = config.autoMinimizeBarOnScroll
         webContainerView.addGestureRecognizer(panObs)
         webScrollPanObserver = panObs
 
@@ -563,9 +576,10 @@ final class BrowserViewController: UIViewController,
     }
 
     @objc private func handleWebViewportPan(_ pan: UIPanGestureRecognizer) {
-        guard config.isAutoHideBarEnabled,
-              !isAddressBarManuallyLockedMinimized,
-              config.addressBarPosition == .bottom,
+        guard config.autoMinimizeBarOnScroll && !isAddressBarManuallyLockedMinimized else {
+            return
+        }
+        guard config.addressBarPosition == .bottom,
               currentTab?.isStartPage == false,
               omnibarOverlay.isHidden,
               findBar.isHidden,
@@ -640,10 +654,13 @@ final class BrowserViewController: UIViewController,
         dynamicLayoutConstraints = next
         NSLayoutConstraint.activate(next)
 
+        let syncLayout = {
+            self.view.layoutIfNeeded()
+        }
         if animated {
-            UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]) {
-                self.view.layoutIfNeeded()
-            }
+            UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction], animations: syncLayout)
+        } else {
+            syncLayout()
         }
     }
 
@@ -661,10 +678,13 @@ final class BrowserViewController: UIViewController,
             minimized: targetMin,
             safeAreaGuide: view.safeAreaLayoutGuide
         )
+        let syncLayout = {
+            self.view.layoutIfNeeded()
+        }
         if animated {
-            UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]) {
-                self.view.layoutIfNeeded()
-            }
+            UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction], animations: syncLayout)
+        } else {
+            syncLayout()
         }
     }
 
@@ -914,17 +934,78 @@ final class BrowserViewController: UIViewController,
         handleIncomingExternalURL(incomingURL)
     }
 
+    private func stageLocalFileForPreviewIfNeeded(_ incomingURL: URL) -> URL? {
+        guard incomingURL.isFileURL else { return incomingURL }
+        let fm = FileManager.default
+        let stdPath = incomingURL.standardizedFileURL.path
+        let downloadsPrefix = URL(fileURLWithPath: JBStoragePaths.downloadsDir).standardizedFileURL.path
+        let previewRootURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("HTMLPreview", isDirectory: true)
+        let previewPrefix = previewRootURL.standardizedFileURL.path
+
+        if (stdPath.hasPrefix(downloadsPrefix) || stdPath.hasPrefix(previewPrefix)),
+           fm.fileExists(atPath: stdPath) {
+            return incomingURL
+        }
+
+        let didAccess = incomingURL.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess {
+                incomingURL.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let targetDir = previewRootURL.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        do {
+            try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+            let rawName = incomingURL.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fileName = rawName.isEmpty ? "preview.html" : rawName
+            let destURL = targetDir.appendingPathComponent(fileName)
+            if fm.fileExists(atPath: destURL.path) {
+                try fm.removeItem(at: destURL)
+            }
+            do {
+                try fm.copyItem(at: incomingURL, to: destURL)
+            } catch {
+                let data = try Data(contentsOf: incomingURL)
+                try data.write(to: destURL, options: .atomic)
+            }
+            return destURL
+        } catch {
+            JBLog("PREVIEW", "Failed staging local HTML file: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    func previewLocalHTMLFile(_ fileURL: URL) {
+        guard let staged = stageLocalFileForPreviewIfNeeded(fileURL) else {
+            JBToastBanner.show(in: view, message: "无法读取本地 HTML 文件", symbol: "exclamationmark.triangle.fill", tint: .systemOrange)
+            return
+        }
+        if config.activeSpace.isIncognito {
+            switchSpace(to: .standard)
+        }
+        createNewTab(in: config.activeSpace, urlString: staged.absoluteString, selectImmediately: true)
+    }
+
     private func handleIncomingExternalURL(_ incomingURL: URL) {
         if UserscriptManager.isUserscriptURL(incomingURL) {
             promptAndInstallUserscript(from: incomingURL)
             return
         }
-        guard let resolved = JBURLHelper.resolveIncomingExternalURL(
+        guard var resolved = JBURLHelper.resolveIncomingExternalURL(
             incomingURL,
             engine: config.searchEngine,
             customTemplate: config.customSearchTemplate
         ) else {
             return
+        }
+        if resolved.isFileURL {
+            guard let staged = stageLocalFileForPreviewIfNeeded(resolved) else {
+                JBToastBanner.show(in: view, message: "无法读取本地 HTML 文件", symbol: "exclamationmark.triangle.fill", tint: .systemOrange)
+                return
+            }
+            resolved = staged
         }
         if config.activeSpace.isIncognito {
             switchSpace(to: .standard)
@@ -1064,7 +1145,7 @@ final class BrowserViewController: UIViewController,
 
     // MARK: - DataStore Resolution & WebView Factory
 
-    private func dataStore(for space: BrowserSpace) -> WKWebsiteDataStore {
+    func dataStore(for space: BrowserSpace) -> WKWebsiteDataStore {
         switch space {
         case .standard:
             return standardDataStore
@@ -1090,16 +1171,21 @@ final class BrowserViewController: UIViewController,
     }
 
     private func attachWebViewIfNeeded(_ wv: WKWebView) {
-        guard wv.superview !== webContainerView else { return }
-        wv.removeFromSuperview()
-        wv.translatesAutoresizingMaskIntoConstraints = false
-        webContainerView.addSubview(wv)
-        NSLayoutConstraint.activate([
-            wv.topAnchor.constraint(equalTo: webContainerView.topAnchor),
-            wv.leadingAnchor.constraint(equalTo: webContainerView.leadingAnchor),
-            wv.trailingAnchor.constraint(equalTo: webContainerView.trailingAnchor),
-            wv.bottomAnchor.constraint(equalTo: webContainerView.bottomAnchor)
-        ])
+        if wv.superview !== webContainerView {
+            wv.removeFromSuperview()
+            if webContainerView.bounds.width > 0 && webContainerView.bounds.height > 0 {
+                wv.frame = webContainerView.bounds
+            }
+            wv.translatesAutoresizingMaskIntoConstraints = false
+            webContainerView.addSubview(wv)
+            NSLayoutConstraint.activate([
+                wv.topAnchor.constraint(equalTo: webContainerView.topAnchor),
+                wv.leadingAnchor.constraint(equalTo: webContainerView.leadingAnchor),
+                wv.trailingAnchor.constraint(equalTo: webContainerView.trailingAnchor),
+                wv.bottomAnchor.constraint(equalTo: webContainerView.bottomAnchor)
+            ])
+            webContainerView.layoutIfNeeded()
+        }
     }
 
     private static var didLogUnlockedWebKitFeatures = false
@@ -1119,7 +1205,7 @@ final class BrowserViewController: UIViewController,
         let enforceLockdown = shouldEnforceLockdown(forURL: tab.urlString)
         JBBridgeApplyWebpageLockdownPreference(wkConfig.defaultWebpagePreferences, enforceLockdown)
 
-        if config.unlockExperimentalWebKit {
+        if config.unlockExperimentalWebKit && !enforceLockdown {
             let count = Int(JBBridgeUnlockExperimentalWebKitFeatures(wkConfig.preferences))
             if count > unlockedWebKitFeaturesCount {
                 unlockedWebKitFeaturesCount = count
@@ -1159,7 +1245,6 @@ final class BrowserViewController: UIViewController,
             siteOverrides: config.siteOverrides
         )
         wv.customUserAgent = WebCompatEngine.customUserAgentString(for: uaMode)
-        applyPageZoom(to: wv, url: URL(string: tab.urlString))
 
         let obsTitle = wv.observe(\.title, options: [.new]) { [weak self, weak wv] _, _ in
             guard let self = self, let wv = wv else { return }
@@ -1169,11 +1254,13 @@ final class BrowserViewController: UIViewController,
             guard let self = self, let wv = wv else { return }
             self.syncTabMetadata(from: wv)
         }
-        let obsProgress = wv.observe(\.estimatedProgress, options: [.new]) { [weak self] _, _ in
-            self?.refreshAddressBarState()
+        let obsProgress = wv.observe(\.estimatedProgress, options: [.new]) { [weak self, weak wv] _, _ in
+            guard let self = self, let wv = wv, wv === self.currentWebView else { return }
+            self.addressBar.updateProgress(isLoading: wv.isLoading, progress: wv.estimatedProgress)
         }
-        let obsLoading = wv.observe(\.isLoading, options: [.new]) { [weak self] _, _ in
-            self?.refreshAddressBarState()
+        let obsLoading = wv.observe(\.isLoading, options: [.new]) { [weak self, weak wv] _, _ in
+            guard let self = self, let wv = wv, wv === self.currentWebView else { return }
+            self.refreshAddressBarState()
         }
         kvoTokens[tab.id] = [obsTitle, obsURL, obsProgress, obsLoading]
         webViews[tab.id] = wv
@@ -1193,9 +1280,9 @@ final class BrowserViewController: UIViewController,
         if config.webCompatEnabled && !compatDisabledForSite {
             ucc.addUserScript(WebCompatEngine.makeCompatUserScript())
             ucc.addUserScript(WebCompatEngine.makeCSSCompatUserScript())
+            ucc.addUserScript(WebCompatEngine.makeInputContrastFixUserScript())
         }
         ucc.addUserScript(WebCompatEngine.makeInteractionHelperUserScript())
-        ucc.addUserScript(WebCompatEngine.makeInputContrastFixUserScript())
 
         for us in UserscriptManager.shared.buildUserScripts(globalEnabled: config.userscriptsEnabled) {
             ucc.addUserScript(us)
@@ -1273,6 +1360,7 @@ final class BrowserViewController: UIViewController,
         dismissFloatingZoomPill(animated: false)
         ensureValidSelection(in: config.activeSpace)
         guard let idx = currentTabIndex else { return }
+        defer { reconcileAutoLowPowerMode() }
         config.tabs[idx].lastActiveAt = Date().timeIntervalSince1970
         let tab = config.tabs[idx]
 
@@ -1334,6 +1422,12 @@ final class BrowserViewController: UIViewController,
     }
 
     private func performCookieSafeLoad(_ url: URL, forTabId tid: String, on wv: WKWebView) {
+        if url.isFileURL {
+            tabLoadGeneration[tid] = (tabLoadGeneration[tid] ?? 0) &+ 1
+            wv.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
+            return
+        }
+
         let gen = (tabLoadGeneration[tid] ?? 0) &+ 1
         tabLoadGeneration[tid] = gen
 
@@ -1968,6 +2062,11 @@ final class BrowserViewController: UIViewController,
                     self?.navigateCurrentTab(userInput: urlStr)
                 }
             },
+            onPreviewHTMLFile: { [weak self] fileURL in
+                self?.dismiss(animated: true) {
+                    self?.previewLocalHTMLFile(fileURL)
+                }
+            },
             onShareDownloadedFile: { [weak self] fileURL in
                 self?.dismiss(animated: true) {
                     self?.presentSystemShare(items: [fileURL])
@@ -1992,14 +2091,17 @@ final class BrowserViewController: UIViewController,
             let transModeChanged = (self.config.effectiveTranslateDisplayMode != updated.effectiveTranslateDisplayMode)
             let bgGuardDisabledNow = (self.config.jetsamBgGuardEnabled && !updated.jetsamBgGuardEnabled)
             self.config = updated
+            self.webScrollPanObserver?.isEnabled = updated.autoMinimizeBarOnScroll
             if bgGuardDisabledNow {
                 self.releaseJetsamFloorAsync()
             }
             JBLogger.shared.setLevel(updated.effectiveLogLevel)
             self.applyAppearanceStyle()
             self.syncGlobalLockdownPolicy()
-            if !updated.isAutoHideBarEnabled || updated.addressBarPosition != .bottom {
+            if updated.addressBarPosition != .bottom {
                 self.isAddressBarManuallyLockedMinimized = false
+                self.setAddressBarMinimized(false, animated: true)
+            } else if !updated.autoMinimizeBarOnScroll && !self.isAddressBarManuallyLockedMinimized {
                 self.setAddressBarMinimized(false, animated: true)
             }
             if barChanged {

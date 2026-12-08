@@ -22,8 +22,10 @@ jobs:
       - name: Install ldid
         run: brew install ldid
 
-      - name: Regression test (JBLockdownPolicy.isHostWhitelisted)
-        run: bash scripts/test-lockdown-whitelist.sh
+      - name: Regression test & CI invariant gates
+        run: |
+          bash scripts/test-lockdown-whitelist.sh
+          python3 scripts/check-invariants.py
 
       - name: Inject git commit into Info.plist
         run: |

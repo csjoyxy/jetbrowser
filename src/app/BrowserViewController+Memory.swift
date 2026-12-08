@@ -328,14 +328,23 @@ extension BrowserViewController {
 
     func applyForegroundJetsamProtectionSoon() {
         guard config.jetsamBgGuardEnabled || hasLiveBackgroundLockedTabs() else { return }
-        let specs = collectActivePIDSpecs()
+        let fgEpoch = bgEpochCounter
         let band = config.targetJetsamBand
         let maxMB = config.maxWebContentMB
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.6) {
-            var args = ["--apply", "\(band)", "\(maxMB)"]
-            args.append(contentsOf: specs)
-            var rc: Int32 = -1
-            _ = JBBridgeRunJetBrowserCtl(args, &rc)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self = self,
+                  self.bgEpochCounter == fgEpoch,
+                  UIApplication.shared.applicationState == .active,
+                  (self.config.jetsamBgGuardEnabled || self.hasLiveBackgroundLockedTabs()) else {
+                return
+            }
+            let specs = self.collectActivePIDSpecs()
+            DispatchQueue.global(qos: .utility).async {
+                var args = ["--apply", "\(band)", "\(maxMB)"]
+                args.append(contentsOf: specs)
+                var rc: Int32 = -1
+                _ = JBBridgeRunJetBrowserCtl(args, &rc)
+            }
         }
     }
 
@@ -391,6 +400,104 @@ extension BrowserViewController {
             name: UIApplication.didBecomeActiveNotification,
             object: nil
         )
+        nc.addObserver(
+            self,
+            selector: #selector(handleWillTerminate),
+            name: UIApplication.willTerminateNotification,
+            object: nil
+        )
+    }
+
+    private func trimJSRetainedMemory(on targetWebViews: [WKWebView]) {
+        let js = "try{if(window.performance){if(performance.clearResourceTimings)performance.clearResourceTimings();if(performance.clearMarks)performance.clearMarks();if(performance.clearMeasures)performance.clearMeasures();}}catch(_){}"
+        for wv in targetWebViews {
+            wv.evaluateJavaScript(js, in: nil, in: .page, completionHandler: nil)
+        }
+    }
+
+    private func collectAllLivePIDSpecs() -> [String] {
+        var specs: [String] = ["\(getpid()):\(config.targetJetsamBand)"]
+        var seen: Set<pid_t> = [getpid()]
+        for wv in webViews.values {
+            for p in [
+                JBBridgeWebViewContentPID(wv),
+                JBBridgeWebViewNetworkingPID(wv),
+                JBBridgeWebViewGPUPID(wv)
+            ] where p > 0 && seen.insert(p).inserted {
+                specs.append("\(p):\(config.targetJetsamBand)")
+            }
+        }
+        return specs
+    }
+
+    private func currentTotalFootprintMB() -> Int {
+        var total = 0
+        let appMB = JBBridgeCurrentProcessFootprintMB()
+        if appMB > 0 { total += appMB }
+        var seen: Set<pid_t> = [getpid()]
+        for wv in webViews.values {
+            for p in [
+                JBBridgeWebViewContentPID(wv),
+                JBBridgeWebViewNetworkingPID(wv),
+                JBBridgeWebViewGPUPID(wv)
+            ] where p > 0 && seen.insert(p).inserted {
+                let mb = JBBridgeProcessFootprintMB(p)
+                if mb > 0 { total += mb }
+            }
+        }
+        return total
+    }
+
+    func performLosslessMemoryTrim(deep: Bool, reason: String, showToast: Bool) {
+        let beforeMB = currentTotalFootprintMB()
+        let liveWebViews = Array(webViews.values)
+        let activeWV = currentWebView
+
+        trimJSRetainedMemory(on: liveWebViews)
+        for wv in liveWebViews {
+            JBBridgeTrimWebViewMemory(wv, deep, deep && (wv !== activeWV))
+        }
+        TabSnapshotStore.shared.purgeMemoryCache()
+        JBBridgeReleaseHostMemory()
+        JBBridgeReleaseMallocPressure()
+
+        let now = Date().timeIntervalSince1970
+        let isManual = showToast || reason == "manual_cc"
+        let cooldownPassed = (now - lastAutoTrimAt) >= 180.0
+        let mode = deep ? "deep" : "gentle"
+        let specs = collectAllLivePIDSpecs()
+
+        if isManual || deep || cooldownPassed {
+            if !isManual {
+                lastAutoTrimAt = now
+            }
+            DispatchQueue.global(qos: .utility).async {
+                var args = ["--trim", mode]
+                args.append(contentsOf: specs)
+                var rc: Int32 = -1
+                _ = JBBridgeRunJetBrowserCtl(args, &rc)
+            }
+        }
+
+        JBLog("MEMORY", "Lossless trim mode=\(mode) reason=\(reason) beforeMB=\(beforeMB) liveWV=\(liveWebViews.count)")
+
+        if showToast {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self = self else { return }
+                let afterMB = self.currentTotalFootprintMB()
+                let saved = max(0, beforeMB - afterMB)
+                let msg = saved > 0
+                    ? "无损内存瘦身完成：释放 \(saved) MB（当前 \(afterMB) MB · 网页零重载）"
+                    : "内存已整理紧致 · 当前 \(afterMB) MB（网页零重载）"
+                JBLog("MEMORY", "Lossless trim result reason=\(reason) beforeMB=\(beforeMB) afterMB=\(afterMB) savedMB=\(saved)")
+                JBToastBanner.show(
+                    in: self.view,
+                    message: msg,
+                    symbol: "leaf.fill",
+                    tint: .systemGreen
+                )
+            }
+        }
     }
 
     @objc private func handleMemoryWarning() {
@@ -406,16 +513,7 @@ extension BrowserViewController {
                 count += 1
             }
         }
-        TabSnapshotStore.shared.purgeMemoryCache()
-        JBBridgeReleaseHostMemory()
-        JBBridgeReleaseMallocPressure()
-        let specs = collectActivePIDSpecs()
-        DispatchQueue.global(qos: .utility).async {
-            var args = ["--trim", "deep"]
-            args.append(contentsOf: specs)
-            var rc: Int32 = -1
-            _ = JBBridgeRunJetBrowserCtl(args, &rc)
-        }
+        performLosslessMemoryTrim(deep: true, reason: "mem_warning", showToast: false)
         let activeHost = JBURLHelper.hostKey(currentTab?.urlString)
         let logActiveHost = activeHost.isEmpty ? "-" : activeHost
         let appMBVal = JBBridgeCurrentProcessFootprintMB()
@@ -436,12 +534,21 @@ extension BrowserViewController {
         }
         config.save()
 
+        reconcileAutoLowPowerMode()
+
         // Detach off-screen webViews from window layer tree
         let activeId = currentTab?.id
         for (tid, wv) in webViews where tid != activeId {
             wv.removeFromSuperview()
         }
-        JBBridgeReleaseMallocPressure()
+
+        let now = Date().timeIntervalSince1970
+        if !webViews.isEmpty && (now - lastAutoTrimAt) >= 180.0 {
+            performLosslessMemoryTrim(deep: false, reason: "enter_bg", showToast: false)
+        } else {
+            trimJSRetainedMemory(on: Array(webViews.values))
+            JBBridgeReleaseMallocPressure()
+        }
 
         guard config.jetsamBgGuardEnabled else {
             releaseJetsamFloorAsync()
@@ -477,6 +584,112 @@ extension BrowserViewController {
 
     @objc private func handleDidBecomeActive() {
         restoreBgTerminatedActiveTabIfNeeded()
+        reconcileAutoLowPowerMode()
+    }
+
+    @objc private func handleWillTerminate() {
+        reconcileAutoLowPowerMode(immediateRestore: true, forceRestore: true)
+    }
+
+    private func cancelPendingLowPowerRestore() {
+        pendingLowPowerRestoreWorkItem?.cancel()
+        pendingLowPowerRestoreWorkItem = nil
+        if lowPowerRestoreBgTask != .invalid {
+            UIApplication.shared.endBackgroundTask(lowPowerRestoreBgTask)
+            lowPowerRestoreBgTask = .invalid
+        }
+    }
+
+    private func shouldEnableAutoLowPowerModeNow() -> (needed: Bool, host: String) {
+        guard UIApplication.shared.applicationState == .active,
+              let tab = currentTab,
+              !tab.isStartPage else {
+            return (false, "")
+        }
+        if tab.isHibernated && webViews[tab.id] == nil {
+            return (false, "")
+        }
+        let liveURLStr = currentWebView?.url?.absoluteString ?? tab.urlString
+        let host = JBURLHelper.hostKey(liveURLStr)
+        guard !host.isEmpty else { return (false, "") }
+        let enabledForSite = (config.siteOverrides[host]?.autoLowPowerMode == true)
+        return (enabledForSite, host)
+    }
+
+    private func setLowPowerModeWithLog(_ enabled: Bool, context: String) -> Bool {
+        var detail: NSString? = nil
+        let ok = JBSetLowPowerModeEnabledWithDetail(enabled, &detail)
+        let action = enabled ? "ON" : "OFF"
+        if ok {
+            JBLog("POWER", "Auto-LPM -> \(action) \(context) ok=true")
+        } else {
+            let errText = ((detail as String?) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            JBLog("POWER", "Auto-LPM -> \(action) \(context) ok=false err=\(errText.isEmpty ? "unknown" : errText)")
+        }
+        return ok
+    }
+
+    func reconcileAutoLowPowerMode(immediateRestore: Bool = false, forceRestore: Bool = false) {
+        let check = shouldEnableAutoLowPowerModeNow()
+        if !forceRestore && check.needed {
+            cancelPendingLowPowerRestore()
+            if !ProcessInfo.processInfo.isLowPowerModeEnabled {
+                let ok = setLowPowerModeWithLog(true, context: "host=\(check.host)")
+                if ok {
+                    didBrowserEnableLowPowerMode = true
+                }
+            }
+            return
+        }
+
+        guard didBrowserEnableLowPowerMode else {
+            cancelPendingLowPowerRestore()
+            return
+        }
+
+        if immediateRestore {
+            cancelPendingLowPowerRestore()
+            _ = setLowPowerModeWithLog(false, context: "(immediate)")
+            didBrowserEnableLowPowerMode = false
+            return
+        }
+
+        // 8-second debounce before restoring LPM off (zero flicker when briefly switching tabs/apps)
+        cancelPendingLowPowerRestore()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.pendingLowPowerRestoreWorkItem = nil
+            defer {
+                if self.lowPowerRestoreBgTask != .invalid {
+                    UIApplication.shared.endBackgroundTask(self.lowPowerRestoreBgTask)
+                    self.lowPowerRestoreBgTask = .invalid
+                }
+            }
+            guard self.didBrowserEnableLowPowerMode,
+                  !self.shouldEnableAutoLowPowerModeNow().needed else {
+                return
+            }
+            _ = self.setLowPowerModeWithLog(false, context: "(restored)")
+            self.didBrowserEnableLowPowerMode = false
+        }
+        pendingLowPowerRestoreWorkItem = work
+
+        if UIApplication.shared.applicationState != .active {
+            lowPowerRestoreBgTask = UIApplication.shared.beginBackgroundTask(withName: "JBAutoLPMRestore") { [weak self] in
+                guard let self = self else { return }
+                self.pendingLowPowerRestoreWorkItem?.cancel()
+                self.pendingLowPowerRestoreWorkItem = nil
+                if self.didBrowserEnableLowPowerMode && !self.shouldEnableAutoLowPowerModeNow().needed {
+                    _ = self.setLowPowerModeWithLog(false, context: "(bg_expire)")
+                    self.didBrowserEnableLowPowerMode = false
+                }
+                if self.lowPowerRestoreBgTask != .invalid {
+                    UIApplication.shared.endBackgroundTask(self.lowPowerRestoreBgTask)
+                    self.lowPowerRestoreBgTask = .invalid
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0, execute: work)
     }
 
     private func restoreBgTerminatedActiveTabIfNeeded() {
@@ -488,9 +701,7 @@ extension BrowserViewController {
             }
             return
         }
-        let hitBgTerminated = (bgTerminatedActiveTabId == tab.id)
-        let hasValidURL = !tab.urlString.isEmpty && URL(string: tab.urlString) != nil
-        guard hitBgTerminated || hasValidURL else {
+        guard bgTerminatedActiveTabId == tab.id else {
             return
         }
         bgTerminatedActiveTabId = nil

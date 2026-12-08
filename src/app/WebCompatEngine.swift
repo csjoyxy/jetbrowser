@@ -54,7 +54,7 @@ enum WebCompatEngine {
         return WKUserScript(
             source: cssCompatJavaScript,
             injectionTime: .atDocumentStart,
-            forMainFrameOnly: false,
+            forMainFrameOnly: true,
             in: .page
         )
     }
@@ -72,8 +72,8 @@ enum WebCompatEngine {
         return WKUserScript(
             source: inputContrastFixJavaScript,
             injectionTime: .atDocumentEnd,
-            forMainFrameOnly: false,
-            in: .defaultClient
+            forMainFrameOnly: true,
+            in: .page
         )
     }
 
@@ -849,39 +849,22 @@ enum WebCompatEngine {
   'use strict';
   if (window.__jbInteractionReady) return;
   window.__jbInteractionReady = true;
-  window.__jbLastUserGestureAt = 0;
   window.__jbContextImgSrc = '';
-  var lastGesturePostAt = 0;
 
-  function recordGesture(e) {
-    var now = Date.now();
-    window.__jbLastUserGestureAt = now;
-    if (e && e.target && (e.type === 'touchstart' || e.type === 'contextmenu' || e.type === 'mousedown')) {
-      var el = e.target;
-      var found = '';
-      for (var depth = 0; el && depth < 4; depth++, el = el.parentElement) {
-        if (el.tagName === 'IMG') {
-          found = el.currentSrc || el.src || '';
-          if (found) break;
-        }
+  function recordImageContext(e) {
+    var el = e && e.target;
+    var found = '';
+    for (var depth = 0; el && depth < 4; depth++, el = el.parentElement) {
+      if (el.tagName === 'IMG') {
+        found = el.currentSrc || el.src || '';
+        if (found) break;
       }
-      window.__jbContextImgSrc = found;
     }
-    if (now - lastGesturePostAt >= 60) {
-      lastGesturePostAt = now;
-      try {
-        if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.jbInteraction) {
-          window.webkit.messageHandlers.jbInteraction.postMessage('gesture');
-        }
-      } catch (_) {}
-    }
+    window.__jbContextImgSrc = found;
   }
 
-  document.addEventListener('touchstart', recordGesture, { capture: true, passive: true });
-  document.addEventListener('touchend', recordGesture, { capture: true, passive: true });
-  document.addEventListener('mousedown', recordGesture, { capture: true, passive: true });
-  document.addEventListener('click', recordGesture, { capture: true, passive: true });
-  document.addEventListener('contextmenu', recordGesture, { capture: true, passive: true });
+  document.addEventListener('touchstart', recordImageContext, { capture: true, passive: true });
+  document.addEventListener('contextmenu', recordImageContext, { capture: true, passive: true });
 })();
 """#
 
@@ -892,6 +875,7 @@ enum WebCompatEngine {
   window.__jbContrastFixInstalled=true;
   var SKIP_TYPES={hidden:1,checkbox:1,radio:1,button:1,submit:1,reset:1,image:1,file:1,range:1,color:1};
   var patched=new WeakMap();
+  var patchedRefs=[];
   function isTextInput(el){
     if(!el||el.nodeType!==1)return false;
     var tag=el.tagName;
@@ -923,6 +907,12 @@ enum WebCompatEngine {
       if(isNaN(r)||isNaN(g)||isNaN(b)||isNaN(alpha))return null;
       return{r:Math.max(0,Math.min(255,r)),g:Math.max(0,Math.min(255,g)),b:Math.max(0,Math.min(255,b)),a:Math.max(0,Math.min(1,alpha))};
     }
+    var srgb=str.match(/^color\(\s*srgb\s+([\d.e+-]+)\s+([\d.e+-]+)\s+([\d.e+-]+)(?:\s*\/\s*([\d.e+%-]+))?\s*\)$/);
+    if(srgb){
+      var a=1;
+      if(srgb[4]!==undefined){a=srgb[4].endsWith('%')?parseFloat(srgb[4])/100:parseFloat(srgb[4]);}
+      return{r:Math.max(0,Math.min(255,parseFloat(srgb[1])*255)),g:Math.max(0,Math.min(255,parseFloat(srgb[2])*255)),b:Math.max(0,Math.min(255,parseFloat(srgb[3])*255)),a:isNaN(a)?1:Math.max(0,Math.min(1,a))};
+    }
     return null;
   }
   function compositeOver(fg,bg){
@@ -941,7 +931,7 @@ enum WebCompatEngine {
   }
   function effectiveBackground(el){
     var layers=[],node=el,depth=0;
-    while(node&&node.nodeType===1&&depth<40){
+    while(node&&node.nodeType===1&&depth<32){
       var bg=parseColor(getComputedStyle(node).backgroundColor);
       if(bg&&bg.a>0.01){
         layers.push(bg);
@@ -964,34 +954,96 @@ enum WebCompatEngine {
     var l1=luminance(c1),l2=luminance(c2);
     return(Math.max(l1,l2)+0.05)/(Math.min(l1,l2)+0.05);
   }
+  function restoreOriginal(el){
+    var orig=patched.get(el);
+    if(!orig)return;
+    if(orig.color)el.style.setProperty('color',orig.color,orig.colorPrio);
+    else el.style.removeProperty('color');
+    if(orig.fill)el.style.setProperty('-webkit-text-fill-color',orig.fill,orig.fillPrio);
+    else el.style.removeProperty('-webkit-text-fill-color');
+    if(orig.caret)el.style.setProperty('caret-color',orig.caret,orig.caretPrio);
+    else el.style.removeProperty('caret-color');
+  }
+  function saveOriginal(el){
+    if(patched.has(el))return;
+    patched.set(el,{
+      color:el.style.getPropertyValue('color'),
+      colorPrio:el.style.getPropertyPriority('color'),
+      fill:el.style.getPropertyValue('-webkit-text-fill-color'),
+      fillPrio:el.style.getPropertyPriority('-webkit-text-fill-color'),
+      caret:el.style.getPropertyValue('caret-color'),
+      caretPrio:el.style.getPropertyPriority('caret-color')
+    });
+    if(patchedRefs.length<16&&patchedRefs.indexOf(el)===-1){
+      patchedRefs.push(el);
+    }
+  }
   function checkAndFix(el){
     try{
       if(!isTextInput(el))return;
+      var wasPatched=patched.has(el);
+      if(wasPatched)restoreOriginal(el);
       var cs=getComputedStyle(el);
-      if(!cs||cs.display==='none'||cs.visibility==='hidden')return;
+      if(!cs||cs.display==='none'||cs.visibility==='hidden'){if(wasPatched)patched.delete(el);return;}
+      var op=parseFloat(cs.opacity);
+      if(!isNaN(op)&&op<0.05){if(wasPatched)patched.delete(el);return;}
+      var fs=parseFloat(cs.fontSize);
+      if(!isNaN(fs)&&fs<1){if(wasPatched)patched.delete(el);return;}
       var rect=el.getBoundingClientRect();
-      if(rect.width<=2||rect.height<=2)return;
+      if(rect.width<=2||rect.height<=2){if(wasPatched)patched.delete(el);return;}
       var rawColor=parseColor(cs.color);
       var rawFill=parseColor(cs.getPropertyValue('-webkit-text-fill-color'));
+      if((rawColor&&rawColor.a<0.05)||(rawFill&&rawFill.a<0.05)){if(wasPatched)patched.delete(el);return;}
+      var selfBg=parseColor(cs.backgroundColor);
+      if((!selfBg||selfBg.a<0.05)&&cs.backgroundImage&&cs.backgroundImage!=='none'){if(wasPatched)patched.delete(el);return;}
       var fg=rawFill||rawColor;
-      if(!fg||fg.a<0.05)return;
+      if(!fg){if(wasPatched)patched.delete(el);return;}
       var bg=effectiveBackground(el);
       var effFg=(fg.a<0.99)?compositeOver(fg,bg):fg;
-      if(contrastRatio(effFg,bg)<2.6){
-        if(!patched.has(el))patched.set(el,true);
+      var ratio=contrastRatio(effFg,bg);
+      if(ratio<2.6){
+        saveOriginal(el);
         var target=luminance(bg)>0.35?'#111827':'#f8fafc';
         el.style.setProperty('color',target,'important');
         el.style.setProperty('-webkit-text-fill-color',target,'important');
         el.style.setProperty('caret-color',target,'important');
+      }else if(wasPatched){
+        patched.delete(el);
       }
     }catch(_){}
   }
+  function eventTarget(ev){
+    if(ev&&typeof ev.composedPath==='function'){var p=ev.composedPath();if(p&&p.length)return p[0];}
+    return ev?ev.target:null;
+  }
   document.addEventListener('focusin',function(ev){
-    var t=ev?ev.target:null;
+    var t=eventTarget(ev);
     if(!isTextInput(t))return;
     checkAndFix(t);
-    setTimeout(function(){checkAndFix(t);},80);
+    requestAnimationFrame(function(){checkAndFix(t);});
   },true);
+  document.addEventListener('input',function(ev){checkAndFix(eventTarget(ev));},true);
+  document.addEventListener('change',function(ev){checkAndFix(eventTarget(ev));},true);
+  document.addEventListener('blur',function(ev){
+    var t=eventTarget(ev);
+    if(isTextInput(t)&&patched.has(t)){checkAndFix(t);}
+  },true);
+  window.__jbRecheckInputs=function(){
+    try{
+      if(document.activeElement&&isTextInput(document.activeElement)){
+        checkAndFix(document.activeElement);
+      }
+      for(var i=patchedRefs.length-1;i>=0;i--){
+        var el=patchedRefs[i];
+        if(!el||!el.isConnected){patchedRefs.splice(i,1);continue;}
+        checkAndFix(el);
+      }
+    }catch(_){}
+  };
+  try{
+    var mq=window.matchMedia('(prefers-color-scheme: dark)');
+    if(mq&&mq.addEventListener)mq.addEventListener('change',function(){setTimeout(window.__jbRecheckInputs,60);});
+  }catch(_){}
 })();
 """#
 
@@ -1522,41 +1574,31 @@ enum WebCompatEngine {
   }
 
   function ensureLightDarkVars() {
-    if (varsInjected || !hasColorMix) return;
-    var target = document.head || document.documentElement;
-    if (!target) return;
-    varsInjected = true;
-    try {
-      var st = document.createElement('style');
-      st.setAttribute('data-jb-compat-vars', '1');
-      var n = findPageNonce();
-      if (n) st.nonce = n;
-      st.textContent = LD_VARS_CSS;
-      target.insertBefore(st, target.firstChild);
-    } catch (_) {}
+    if (!hasColorMix) return;
+    if (!varsInjected) {
+      var target = document.head || document.documentElement;
+      if (!target) return;
+      varsInjected = true;
+      try {
+        var st = document.createElement('style');
+        st.setAttribute('data-jb-compat-vars', '1');
+        var n = findPageNonce();
+        if (n) st.nonce = n;
+        st.textContent = LD_VARS_CSS;
+        target.insertBefore(st, target.firstChild);
+      } catch (_) {}
+    }
     syncExplicitColorScheme();
+    observeThemeTargets();
   }
 
-  // 3. Process <style> and <link="stylesheet"> elements (with zero-overhead WeakSet dedup)
+  // 3. Process <style> and <link rel="stylesheet"> elements (head-only, zero DOM monkey-patches)
   var rewrittenTextByStyle = new WeakMap();
-  var observedStyles = new WeakSet();
   var processedLinks = new WeakSet();
-  var scannedNodes = new WeakSet();
-
-  function observeStyleMutations(styleEl) {
-    if (!styleEl || observedStyles.has(styleEl) || typeof MutationObserver === 'undefined') return;
-    observedStyles.add(styleEl);
-    try {
-      var smo = new MutationObserver(function() {
-        processStyleElement(styleEl);
-      });
-      smo.observe(styleEl, { childList: true, characterData: true });
-    } catch (_) {}
-  }
+  var fetchedHrefs = Object.create(null);
 
   function processStyleElement(styleEl) {
     if (!styleEl || styleEl.hasAttribute('data-jb-compat-vars') || styleEl.hasAttribute('data-jb-compat-link')) return;
-    observeStyleMutations(styleEl);
     var raw = styleEl.textContent;
     if (!raw || rewrittenTextByStyle.get(styleEl) === raw) return;
     var transpiled = transpileCSS(raw);
@@ -1625,6 +1667,8 @@ enum WebCompatEngine {
     if (!href || !/^https?:\/\//i.test(href)) return;
     // Skip pure Google/Adobe webfont CSS endpoints that never use CSS Nesting or light-dark()
     if (/^https:\/\/fonts\.googleapis\.com\//i.test(href) || /^https:\/\/use\.typekit\.net\//i.test(href)) return;
+    if (fetchedHrefs[href]) return;
+    fetchedHrefs[href] = 1;
 
     processedLinks.add(linkEl);
     fetchExternalStylesheet(href, function(rawCSS) {
@@ -1650,94 +1694,25 @@ enum WebCompatEngine {
     });
   }
 
-  function scanSubtree(node) {
-    if (!node) return;
-    var nt = node.nodeType;
-    if (nt !== 1 && nt !== 11) return;
-    if (nt === 1) {
-      var tag = node.tagName;
-      if (tag === 'STYLE') {
-        processStyleElement(node);
-        return;
-      }
-      if (tag === 'LINK') {
-        processLinkElement(node);
-        return;
-      }
-      if (scannedNodes.has(node)) return;
-      scannedNodes.add(node);
-      if (node.childElementCount > 0 && node.getElementsByTagName) {
-        var styles = node.getElementsByTagName('style');
-        for (var i = 0; i < styles.length; i++) processStyleElement(styles[i]);
-        var links = node.getElementsByTagName('link');
-        for (var j = 0; j < links.length; j++) processLinkElement(links[j]);
-      }
-    } else if (nt === 11 && node.querySelectorAll) {
-      var fragNodes = node.querySelectorAll('style, link[rel*="stylesheet" i]');
-      for (var k = 0; k < fragNodes.length; k++) {
-        if (fragNodes[k].tagName === 'STYLE') processStyleElement(fragNodes[k]);
-        else processLinkElement(fragNodes[k]);
-      }
+  function processHeadChild(node) {
+    if (!node || node.nodeType !== 1) return;
+    var tag = node.tagName;
+    if (tag === 'STYLE') {
+      processStyleElement(node);
+    } else if (tag === 'LINK') {
+      processLinkElement(node);
     }
   }
 
-  function shouldFastScanInsert(parent, child) {
-    if (!child || typeof child !== 'object') return false;
-    var cnt = child.nodeType;
-    if (cnt === 1) {
-      var tag = child.tagName;
-      if (tag === 'STYLE' || tag === 'LINK') return true;
-      if (parent && (parent.nodeType === 11 || parent.tagName === 'HEAD')) return true;
-      return false;
+  function scanHead(head) {
+    if (!head || !head.children) return;
+    var children = head.children;
+    for (var i = 0; i < children.length; i++) {
+      processHeadChild(children[i]);
     }
-    return cnt === 11;
   }
 
-  // 4. Synchronous pre-insertion DOM hooks (scoped to STYLE/LINK/DocumentFragment or HEAD/ShadowRoot parents)
-  try {
-    var origAppendChild = Node.prototype.appendChild;
-    Node.prototype.appendChild = function(child) {
-      try {
-        if (shouldFastScanInsert(this, child)) scanSubtree(child);
-      } catch (_) {}
-      return origAppendChild.call(this, child);
-    };
-    var origInsertBefore = Node.prototype.insertBefore;
-    Node.prototype.insertBefore = function(newNode, refNode) {
-      try {
-        if (shouldFastScanInsert(this, newNode)) scanSubtree(newNode);
-      } catch (_) {}
-      return origInsertBefore.call(this, newNode, refNode);
-    };
-    var origReplaceChild = Node.prototype.replaceChild;
-    Node.prototype.replaceChild = function(newChild, oldChild) {
-      try {
-        if (shouldFastScanInsert(this, newChild)) scanSubtree(newChild);
-      } catch (_) {}
-      return origReplaceChild.call(this, newChild, oldChild);
-    };
-    var hookVariadicInsert = function(proto, method) {
-      if (!proto || typeof proto[method] !== 'function') return;
-      var orig = proto[method];
-      proto[method] = function() {
-        try {
-          for (var i = 0; i < arguments.length; i++) {
-            var arg = arguments[i];
-            if (shouldFastScanInsert(this, arg)) scanSubtree(arg);
-          }
-        } catch (_) {}
-        return orig.apply(this, arguments);
-      };
-    };
-    hookVariadicInsert(Element.prototype, 'append');
-    hookVariadicInsert(Element.prototype, 'prepend');
-    if (typeof DocumentFragment !== 'undefined') {
-      hookVariadicInsert(DocumentFragment.prototype, 'append');
-      hookVariadicInsert(DocumentFragment.prototype, 'prepend');
-    }
-  } catch (_) {}
-
-  // 5. Constructable Stylesheets (Lit / Web Components) & CSSOM insertRule (Emotion / Styled-Components)
+  // 4. Constructable Stylesheets (Lit / Web Components) & CSSOM insertRule (Emotion / Styled-Components)
   if (typeof CSSStyleSheet !== 'undefined' && CSSStyleSheet.prototype) {
     var sp = CSSStyleSheet.prototype;
     if (typeof sp.replaceSync === 'function') {
@@ -1769,7 +1744,9 @@ enum WebCompatEngine {
     if (typeof sp.insertRule === 'function') {
       var origInsertRule = sp.insertRule;
       sp.insertRule = function(rule, index) {
-        if (typeof rule === 'string' && quickNeedsTranspile(rule)) {
+        if (typeof rule === 'string' &&
+            (rule.indexOf('{') !== -1 || rule.indexOf('light-dark(') !== -1 || rule.indexOf('from ') !== -1) &&
+            quickNeedsTranspile(rule)) {
           try {
             var out = [];
             emitRuleList(rule, null, [], out);
@@ -1787,7 +1764,7 @@ enum WebCompatEngine {
     }
   }
 
-  // 6. Lightweight childList-only subtree observer + isolated theme-root attribute observer
+  // 5. Head-only direct-child observer (0 fires on <body> streaming/scroll) + lazy theme observer
   var themeObservedTargets = new WeakSet();
   var themeSyncTimer = 0;
 
@@ -1800,7 +1777,7 @@ enum WebCompatEngine {
   }
 
   function observeThemeTargets() {
-    if (typeof MutationObserver === 'undefined') return;
+    if (!didEmitLightDark || typeof MutationObserver === 'undefined') return;
     var targets = [document.documentElement, document.body];
     for (var i = 0; i < targets.length; i++) {
       var target = targets[i];
@@ -1819,65 +1796,56 @@ enum WebCompatEngine {
     }
   }
 
-  function observeRoot(root) {
-    if (!root || typeof MutationObserver === 'undefined') return;
-    var mo = new MutationObserver(function(mutations) {
+  var headObserved = false;
+  function observeHead(head) {
+    if (headObserved || !head || typeof MutationObserver === 'undefined') return;
+    headObserved = true;
+    var hmo = new MutationObserver(function(mutations) {
       for (var i = 0; i < mutations.length; i++) {
-        var m = mutations[i];
-        if (m.type !== 'childList') continue;
-        var added = m.addedNodes;
+        var added = mutations[i].addedNodes;
         for (var j = 0; j < added.length; j++) {
-          var node = added[j];
-          if (node && node.nodeType === 1 && node.tagName === 'BODY') {
-            observeThemeTargets();
-          }
-          scanSubtree(node);
+          processHeadChild(added[j]);
         }
       }
     });
     try {
-      mo.observe(root, {
+      hmo.observe(head, {
         childList: true,
-        subtree: true
+        subtree: false
       });
     } catch (_) {}
   }
 
-  if (typeof Element !== 'undefined' && Element.prototype && typeof Element.prototype.attachShadow === 'function') {
-    var origAttachShadow = Element.prototype.attachShadow;
-    Element.prototype.attachShadow = function(init) {
-      var sr = origAttachShadow.call(this, init);
-      try { observeRoot(sr); } catch (_) {}
-      return sr;
-    };
+  function tryBindHead() {
+    if (document.head) {
+      scanHead(document.head);
+      observeHead(document.head);
+      return true;
+    }
+    return false;
   }
 
-  if (document.documentElement) {
-    if (didEmitLightDark) ensureLightDarkVars();
-    scanSubtree(document.documentElement);
-    observeRoot(document.documentElement);
-    observeThemeTargets();
-  } else {
+  if (!tryBindHead() && typeof MutationObserver !== 'undefined') {
+    var bootTarget = document.documentElement || document;
     var bootMo = new MutationObserver(function() {
-      if (document.documentElement) {
+      if (tryBindHead()) {
         bootMo.disconnect();
-        if (didEmitLightDark) ensureLightDarkVars();
-        scanSubtree(document.documentElement);
-        observeRoot(document.documentElement);
-        observeThemeTargets();
+      } else if (document.documentElement && bootTarget !== document.documentElement) {
+        bootMo.disconnect();
+        bootTarget = document.documentElement;
+        try { bootMo.observe(bootTarget, { childList: true, subtree: false }); } catch (_) {}
       }
     });
-    bootMo.observe(document, { childList: true });
+    try { bootMo.observe(bootTarget, { childList: true, subtree: false }); } catch (_) {}
   }
 
   document.addEventListener('DOMContentLoaded', function() {
-    if (didEmitLightDark) ensureLightDarkVars();
-    if (document.documentElement) {
-      scannedNodes.delete(document.documentElement);
-      scanSubtree(document.documentElement);
+    tryBindHead();
+    if (didEmitLightDark) {
+      ensureLightDarkVars();
+      observeThemeTargets();
+      syncExplicitColorScheme();
     }
-    observeThemeTargets();
-    syncExplicitColorScheme();
   }, { once: true });
 })();
 """#

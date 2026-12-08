@@ -135,7 +135,16 @@ extension BrowserViewController {
                     showsChevron: true,
                     isEnabled: isHTTPPage,
                     opensSecondaryPage: true
-                ) {}
+                ) {},
+                JBGlassRowItem(
+                    symbol: "leaf.fill",
+                    tint: .systemGreen,
+                    title: "一键无损内存瘦身",
+                    trailingText: "不重载降内存",
+                    dismissesSheet: true
+                ) { [weak self] in
+                    self?.performLosslessMemoryTrim(deep: true, reason: "manual_cc", showToast: true)
+                }
             ]]
         }
 
@@ -191,6 +200,7 @@ extension BrowserViewController {
             let siteAllowsPopups = (self.config.siteOverrides[host]?.allowPopups == true)
             let enforceLockdown = self.shouldEnforceLockdown(forURL: liveURLStr)
             let compatEnabled = (self.config.siteOverrides[host]?.webCompatDisabled != true)
+            let siteAutoLPM = (self.config.siteOverrides[host]?.autoLowPowerMode == true)
 
             let displayAndPerfGroup: [JBGlassRowItem] = [
                 JBGlassRowItem(
@@ -201,6 +211,16 @@ extension BrowserViewController {
                     dismissesSheet: false
                 ) { [weak self] in
                     self?.setSiteUAMode(host: host, mode: isDesktop ? .safari18Mobile : .desktopMac)
+                },
+                JBGlassRowItem(
+                    symbol: "battery.25",
+                    tint: .systemYellow,
+                    title: "自动低电量模式（防发烫）",
+                    subtitle: "访问此站点时自动省电，切走后自动恢复",
+                    toggleState: siteAutoLPM,
+                    dismissesSheet: false
+                ) { [weak self] in
+                    self?.setSiteAutoLowPowerMode(host: host, enabled: !siteAutoLPM)
                 }
             ]
 
@@ -262,6 +282,15 @@ extension BrowserViewController {
                     dismissesSheet: false
                 ) { [weak self] in
                     self?.toggleSiteWebCompat(host: host)
+                },
+                JBGlassRowItem(
+                    symbol: "bandage.fill",
+                    tint: .systemGreen,
+                    title: "修复白屏/卡死（清缓存保登录）",
+                    trailingText: "仅清缓存与 SW",
+                    dismissesSheet: true
+                ) { [weak self] in
+                    self?.repairCurrentSitePreservingLogin()
                 },
                 JBGlassRowItem(
                     symbol: "moon.zzz.fill",
@@ -465,22 +494,6 @@ extension BrowserViewController {
         )
     }
 
-    private func setSiteLockdown(host: String, policy: String) {
-        guard !host.isEmpty else { return }
-        var ov = config.siteOverrides[host] ?? SitePolicyOverride()
-        ov.lockdownMode = policy
-        config.siteOverrides[host] = ov.isDefault ? nil : ov
-        config.save()
-        refreshAddressBarState()
-        currentWebView?.reload()
-        JBToastBanner.show(
-            in: view,
-            message: "\(host)：\(JBLockdownPolicy.siteTitle(for: policy))",
-            symbol: "lock.shield.fill",
-            tint: .systemOrange
-        )
-    }
-
     func setSiteAllowPopups(host: String, allow: Bool) {
         guard !host.isEmpty else { return }
         var ov = config.siteOverrides[host] ?? SitePolicyOverride()
@@ -493,6 +506,22 @@ extension BrowserViewController {
             message: allow ? "已始终允许 \(host) 打开新窗口" : "\(host) 已恢复默认弹窗策略",
             symbol: allow ? "checkmark.shield.fill" : "hand.raised.fill",
             tint: allow ? .systemGreen : .systemBlue
+        )
+    }
+
+    private func setSiteAutoLowPowerMode(host: String, enabled: Bool) {
+        guard !host.isEmpty else { return }
+        var ov = config.siteOverrides[host] ?? SitePolicyOverride()
+        ov.autoLowPowerMode = enabled ? true : nil
+        config.siteOverrides[host] = ov.isDefault ? nil : ov
+        config.save()
+        refreshAddressBarState()
+        reconcileAutoLowPowerMode(immediateRestore: !enabled)
+        JBToastBanner.show(
+            in: view,
+            message: enabled ? "已为 \(host) 开启自动低电量模式" : "已关闭 \(host) 自动低电量模式",
+            symbol: "battery.25",
+            tint: enabled ? .systemYellow : .secondaryLabel
         )
     }
 
@@ -518,9 +547,14 @@ extension BrowserViewController {
     func applyPageZoom(to webView: WKWebView, url: URL?) {
         let percent = sitePageZoomPercent(for: url)
         let target = CGFloat(percent) / 100.0
-        if abs(JBWebViewGetViewScale(webView) - target) > 0.001 {
-            JBWebViewSetViewScale(webView, target)
+        guard abs(JBWebViewGetViewScale(webView) - target) > 0.001 else {
+            return
         }
+        if let container = webView.superview {
+            view.layoutIfNeeded()
+            container.layoutIfNeeded()
+        }
+        JBWebViewSetViewScale(webView, target)
     }
 
     @discardableResult
@@ -567,6 +601,90 @@ extension BrowserViewController {
     @discardableResult
     func resetCurrentSitePageZoom() -> Int {
         return updateCurrentSitePageZoom(to: 100)
+    }
+
+    private static func rootDomain(forHost host: String) -> String {
+        let lower = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.isEmpty || lower == "localhost" || !lower.contains(".") {
+            return lower
+        }
+        let parts = lower.split(separator: ".").map(String.init)
+        if parts.count == 4 && parts.allSatisfy({ Int($0) != nil }) {
+            return lower
+        }
+        if parts.count <= 2 {
+            return lower
+        }
+        let secondLevelSuffixes: Set<String> = ["co", "com", "org", "net", "gov", "edu", "ac"]
+        if parts.count >= 3,
+           let last = parts.last, last.count == 2,
+           secondLevelSuffixes.contains(parts[parts.count - 2]) {
+            return parts.suffix(3).joined(separator: ".")
+        }
+        return parts.suffix(2).joined(separator: ".")
+    }
+
+    func repairCurrentSitePreservingLogin() {
+        guard let tab = currentTab,
+              !tab.isStartPage,
+              let idx = config.tabs.firstIndex(where: { $0.id == tab.id }) else {
+            return
+        }
+        let rawURL = currentWebView?.url?.absoluteString ?? tab.urlString
+        let liveURLStr = JBURLHelper.sanitizePersistedURL(rawURL)
+        let host = JBURLHelper.hostKey(liveURLStr)
+        guard !liveURLStr.isEmpty, !host.isEmpty else {
+            JBToastBanner.show(in: view, message: "仅支持修复已加载的网页站点", symbol: "bandage.fill", tint: .systemOrange)
+            return
+        }
+        let root = Self.rootDomain(forHost: host)
+
+        config.tabs[idx].urlString = liveURLStr
+        config.tabs[idx].isHibernated = false
+        config.save()
+
+        recentCrashByTabId.removeValue(forKey: tab.id)
+        crashedReloadOnceSet.remove(tab.id)
+        _ = destroyWebView(forTabId: tab.id, reapProcess: true, flushPool: false)
+
+        let store = dataStore(for: tab.space)
+        let cacheTypes: Set<String> = [
+            WKWebsiteDataTypeDiskCache,
+            WKWebsiteDataTypeMemoryCache,
+            WKWebsiteDataTypeOfflineWebApplicationCache,
+            WKWebsiteDataTypeFetchCache,
+            WKWebsiteDataTypeServiceWorkerRegistrations
+        ]
+
+        let finishRepair: (Int) -> Void = { [weak self] clearedCount in
+            guard let self = self else { return }
+            JBBridgeReleaseHostMemory()
+            JBLog("REPAIR", "Cache-cleared login-preserving repair host=\(host) root=\(root) records=\(clearedCount)")
+            self.renderActiveTab(keepHibernatedStandby: false)
+            self.refreshAddressBarState()
+            JBToastBanner.show(
+                in: self.view,
+                message: "已清理 \(host) 缓存与 SW（登录态已保留）",
+                symbol: "checkmark.shield.fill",
+                tint: .systemGreen
+            )
+        }
+
+        store.fetchDataRecords(ofTypes: cacheTypes) { records in
+            let matched = records.filter { rec in
+                let dn = rec.displayName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !dn.isEmpty else { return false }
+                return dn == host || dn == root || dn.hasSuffix("." + root) || host.hasSuffix("." + dn)
+            }
+            let matchedCount = matched.count
+            guard !matched.isEmpty else {
+                DispatchQueue.main.async { finishRepair(0) }
+                return
+            }
+            store.removeData(ofTypes: cacheTypes, for: matched) {
+                DispatchQueue.main.async { finishRepair(matchedCount) }
+            }
+        }
     }
 }
 

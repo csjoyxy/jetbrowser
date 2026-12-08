@@ -409,6 +409,14 @@ void JBBridgeTrimWebViewMemory(WKWebView *webView, BOOL clearBFCache, BOOL suspe
     if (suspendMedia) {
         JBInvokeVoidSelectorSafely(webView, @"_suspendAllMediaPlayback");
     }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    id pool = webView.configuration.processPool;
+#pragma clang diagnostic pop
+    if (pool) {
+        JBInvokeVoidSelectorSafely(pool, @"_clearWebProcessCache");
+        JBInvokeVoidSelectorSafely(pool, @"_garbageCollectJavaScriptObjectsForTesting");
+    }
 }
 
 NSInteger JBBridgeForceCloseAndReapWebView(WKWebView *webView,
@@ -603,7 +611,6 @@ NSInteger JBBridgeUnlockExperimentalWebKitFeatures(WKPreferences *prefs) {
             @"WebCodecs",
             @"ImportMaps",
             @"ConstructableStylesheets",
-            @"CSSRelativeColorSyntax",
             @"LazyImageLoading",
             @"StorageAccessAPI",
             @"UserActivationAPI"
@@ -1430,6 +1437,10 @@ void JBWebViewSetViewScale(WKWebView *webView, CGFloat scale) {
     if ([webView respondsToSelector:setSel]) {
         @try {
             ((void (*)(id, SEL, CGFloat))objc_msgSend)(webView, setSel, scale);
+            if (webView.superview != nil) {
+                [webView setNeedsLayout];
+                [webView layoutIfNeeded];
+            }
             return;
         } @catch (__unused NSException *ex) {}
     }
@@ -2236,5 +2247,181 @@ void JBBridgeSetDefaultBrowser(
             }
         });
     });
+}
+
+// MARK: - Auto Low Power Mode (_PMLowPowerMode iOS 16+ / _CDBatterySaver iOS 15 Runtime Bridge)
+
+BOOL JBSetLowPowerModeEnabledWithDetail(BOOL enabled, NSString * _Nullable * _Nullable outDetail) {
+    if (outDetail) {
+        *outDetail = nil;
+    }
+
+    static NSString *sLpmDlErr = nil;
+    static NSString *sCdDlErr = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        void *lpmHandle = dlopen("/System/Library/PrivateFrameworks/LowPowerMode.framework/LowPowerMode", RTLD_LAZY);
+        if (!lpmHandle) {
+            const char *e = dlerror();
+            sLpmDlErr = e ? [NSString stringWithUTF8String:e] : @"dlopen_failed";
+        } else {
+            sLpmDlErr = @"loaded";
+        }
+
+        void *cdHandle = dlopen("/System/Library/PrivateFrameworks/CoreDuet.framework/CoreDuet", RTLD_LAZY);
+        if (!cdHandle) {
+            const char *e = dlerror();
+            sCdDlErr = e ? [NSString stringWithUTF8String:e] : @"dlopen_failed";
+        } else {
+            sCdDlErr = @"loaded";
+        }
+    });
+
+    NSInteger targetMode = enabled ? 1 : 0;
+
+    // Primary path (iOS 16+): _PMLowPowerMode in LowPowerMode.framework
+    Class pmCls = NSClassFromString(@"_PMLowPowerMode");
+    if (pmCls) {
+        SEL sharedSel = NSSelectorFromString(@"sharedInstance");
+        if (![pmCls respondsToSelector:sharedSel]) {
+            if (outDetail) {
+                *outDetail = @"pm_selector_missing:sharedInstance";
+            }
+            return NO;
+        }
+
+        @try {
+            id pm = ((id (*)(id, SEL))objc_msgSend)(pmCls, sharedSel);
+            if (!pm) {
+                if (outDetail) {
+                    *outDetail = @"pm_sharedInstance_nil";
+                }
+                return NO;
+            }
+
+            SEL setSel = NSSelectorFromString(@"setPowerMode:fromSource:");
+            if (![pm respondsToSelector:setSel]) {
+                if (outDetail) {
+                    *outDetail = @"pm_selector_missing:setPowerMode:fromSource:";
+                }
+                return NO;
+            }
+
+            BOOL ok = ((BOOL (*)(id, SEL, NSInteger, id))objc_msgSend)(pm, setSel, targetMode, @"SpringBoard");
+            if (!ok) {
+                ok = ((BOOL (*)(id, SEL, NSInteger, id))objc_msgSend)(pm, setSel, targetMode, @"Settings");
+            }
+
+            NSInteger actualMode = -1;
+            SEL getSel = NSSelectorFromString(@"getPowerMode");
+            if ([pm respondsToSelector:getSel]) {
+                actualMode = ((NSInteger (*)(id, SEL))objc_msgSend)(pm, getSel);
+            }
+
+            if (ok || actualMode == targetMode) {
+                if (outDetail) {
+                    *outDetail = nil;
+                }
+                return YES;
+            }
+
+            if (outDetail) {
+                *outDetail = [NSString stringWithFormat:@"pm_setPowerMode_failed(ret=%d,actualMode=%ld)",
+                              ok ? 1 : 0,
+                              (long)actualMode];
+            }
+            return NO;
+        } @catch (NSException *ex) {
+            if (outDetail) {
+                *outDetail = [NSString stringWithFormat:@"pm_exception:%@", ex.name ?: @"unknown"];
+            }
+            return NO;
+        }
+    }
+
+    // Fallback path (iOS 15): _CDBatterySaver in CoreDuet.framework
+    Class cdCls = NSClassFromString(@"_CDBatterySaver");
+    if (!cdCls) {
+        if (outDetail) {
+            *outDetail = [NSString stringWithFormat:@"class_missing(lpm=%@,cd=%@)",
+                          sLpmDlErr ?: @"unknown",
+                          sCdDlErr ?: @"unknown"];
+        }
+        return NO;
+    }
+
+    SEL singletonSel = NSSelectorFromString(@"batterySaver");
+    if (![cdCls respondsToSelector:singletonSel]) {
+        SEL altSel = NSSelectorFromString(@"sharedInstance");
+        if ([cdCls respondsToSelector:altSel]) {
+            singletonSel = altSel;
+        } else {
+            if (outDetail) {
+                *outDetail = @"selector_missing:batterySaver";
+            }
+            return NO;
+        }
+    }
+
+    @try {
+        id saver = ((id (*)(id, SEL))objc_msgSend)(cdCls, singletonSel);
+        if (!saver) {
+            if (outDetail) {
+                *outDetail = @"singleton_nil";
+            }
+            return NO;
+        }
+
+        SEL setWithErrSel = NSSelectorFromString(@"setPowerMode:error:");
+        if ([saver respondsToSelector:setWithErrSel]) {
+            NSError *err = nil;
+            BOOL ok = ((BOOL (*)(id, SEL, NSInteger, NSError * __autoreleasing *))objc_msgSend)(
+                saver,
+                setWithErrSel,
+                targetMode,
+                &err
+            );
+            if (!ok && outDetail) {
+                if (err) {
+                    NSString *desc = err.localizedDescription ?: @"";
+                    NSString *raw = [NSString stringWithFormat:@"%@:%ld %@",
+                                     err.domain ?: @"unknown",
+                                     (long)err.code,
+                                     desc];
+                    *outDetail = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                } else {
+                    *outDetail = @"setPowerMode_returned_NO";
+                }
+            }
+            return ok;
+        }
+
+        SEL fallbackSel = NSSelectorFromString(@"setMode:");
+        if ([saver respondsToSelector:fallbackSel]) {
+            NSInteger ret = ((NSInteger (*)(id, SEL, NSInteger))objc_msgSend)(
+                saver,
+                fallbackSel,
+                targetMode
+            );
+            if (ret != 0 && outDetail) {
+                *outDetail = [NSString stringWithFormat:@"setMode_ret=%ld", (long)ret];
+            }
+            return (ret == 0);
+        }
+
+        if (outDetail) {
+            *outDetail = @"selector_missing:setPowerMode";
+        }
+    } @catch (NSException *ex) {
+        if (outDetail) {
+            *outDetail = [NSString stringWithFormat:@"exception:%@", ex.name ?: @"unknown"];
+        }
+        return NO;
+    }
+    return NO;
+}
+
+BOOL JBSetLowPowerModeEnabled(BOOL enabled) {
+    return JBSetLowPowerModeEnabledWithDetail(enabled, NULL);
 }
 

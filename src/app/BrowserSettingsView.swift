@@ -270,7 +270,7 @@ struct BrowserSettingsSheetView: View {
 
                 Section(
                     header: Text("单手交互与搜索引擎"),
-                    footer: Text("对齐原生 iOS Safari 交互：向下滚动网页（或向下轻扫地址栏）时底栏平滑下沉为贴底极窄域名条，往回上滑网页或轻点底边即可展开完整地址栏，无任何遮挡视野的悬浮球。")
+                    footer: Text("可在长按地址栏菜单随时手动「收缩为极窄底栏」并锁定；开启随滚动收缩时，下滑网页自动收窄，点按极窄条即可恢复。")
                 ) {
                     Picker("地址栏布局", selection: $model.config.addressBarPosition) {
                         ForEach(AddressBarPosition.allCases, id: \.self) { pos in
@@ -280,8 +280,15 @@ struct BrowserSettingsSheetView: View {
                     .onChange(of: model.config.addressBarPosition) { _ in model.commitChange() }
 
                     if model.config.addressBarPosition == .bottom {
-                        Toggle("下滑网页自动收缩底栏（Safari 交互）", isOn: $model.config.isAutoHideBarEnabled)
-                            .onChange(of: model.config.isAutoHideBarEnabled) { _ in model.commitChange() }
+                        Toggle(isOn: $model.config.autoMinimizeBarOnScroll) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("随网页滚动自动收缩底栏")
+                                Text("默认关闭，避免网页反复重排跳动与额外耗电")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .onChange(of: model.config.autoMinimizeBarOnScroll) { _ in model.commitChange() }
                     }
 
                     Picker("默认搜索引擎", selection: $model.config.searchEngine) {
@@ -1269,6 +1276,7 @@ struct DownloadedFileEntry: Identifiable {
 struct HistoryAndDownloadsSheetView: View {
     var initialTab: Int = 0
     var onOpenHistoryURL: (String) -> Void
+    var onPreviewHTMLFile: ((URL) -> Void)? = nil
     var onShareDownloadedFile: (URL) -> Void
     var onDismiss: () -> Void
 
@@ -1276,15 +1284,24 @@ struct HistoryAndDownloadsSheetView: View {
     @State private var searchQuery: String = ""
     @State private var historyItems: [HistoryEntry] = HistoryStore.shared.entries
     @State private var downloads: [DownloadedFileEntry] = []
+    @State private var selectedHTMLFile: DownloadedFileEntry? = nil
+    @State private var showHTMLActionSheet: Bool = false
+
+    private static func isPreviewableHTML(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        return ext == "html" || ext == "htm" || ext == "xhtml"
+    }
 
     init(
         initialTab: Int = 0,
         onOpenHistoryURL: @escaping (String) -> Void,
+        onPreviewHTMLFile: ((URL) -> Void)? = nil,
         onShareDownloadedFile: @escaping (URL) -> Void,
         onDismiss: @escaping () -> Void
     ) {
         self.initialTab = initialTab
         self.onOpenHistoryURL = onOpenHistoryURL
+        self.onPreviewHTMLFile = onPreviewHTMLFile
         self.onShareDownloadedFile = onShareDownloadedFile
         self.onDismiss = onDismiss
         _selectedSegment = State(initialValue: initialTab)
@@ -1329,6 +1346,20 @@ struct HistoryAndDownloadsSheetView: View {
             }
         }
         .navigationViewStyle(.stack)
+        .confirmationDialog(
+            selectedHTMLFile?.name ?? "本地 HTML 文件",
+            isPresented: $showHTMLActionSheet,
+            titleVisibility: .visible,
+            presenting: selectedHTMLFile
+        ) { file in
+            Button("在浏览器中预览") {
+                onPreviewHTMLFile?(file.url)
+            }
+            Button("导出 / 分享文件") {
+                onShareDownloadedFile(file.url)
+            }
+            Button("取消", role: .cancel) {}
+        }
     }
 
     private var filteredHistory: [HistoryEntry] {
@@ -1379,15 +1410,23 @@ struct HistoryAndDownloadsSheetView: View {
 
     private var downloadsListView: some View {
         List {
-            Section(footer: Text("下载文件同时保存在「文件 App → 我的 iPhone → JetBrowser → Downloads」，点击任意文件可调用系统分享或转存。")) {
+            Section(footer: Text("下载文件同时保存在「文件 App → 我的 iPhone → JetBrowser → Downloads」，支持点击 HTML 文件直接预览或调用系统分享。")) {
                 if downloads.isEmpty {
                     Text("暂无已下载文件")
                         .foregroundColor(.secondary)
                 } else {
                     ForEach(downloads) { file in
-                        Button(action: { onShareDownloadedFile(file.url) }) {
+                        let isHTML = Self.isPreviewableHTML(file.url)
+                        Button(action: {
+                            if isHTML, onPreviewHTMLFile != nil {
+                                selectedHTMLFile = file
+                                showHTMLActionSheet = true
+                            } else {
+                                onShareDownloadedFile(file.url)
+                            }
+                        }) {
                             HStack {
-                                Image(systemName: "doc.fill").foregroundColor(.blue)
+                                Image(systemName: isHTML ? "doc.richtext" : "doc.fill").foregroundColor(.blue)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(file.name)
                                         .font(.system(size: 14, weight: .semibold))
@@ -1398,7 +1437,7 @@ struct HistoryAndDownloadsSheetView: View {
                                         .foregroundColor(.secondary)
                                 }
                                 Spacer()
-                                Image(systemName: "square.and.arrow.up")
+                                Image(systemName: isHTML ? "safari" : "square.and.arrow.up")
                                     .foregroundColor(.blue)
                             }
                         }

@@ -76,9 +76,10 @@ extension BrowserViewController:
                 lastUserTouchTime = now
                 return
             }
-            guard config.isAutoHideBarEnabled,
-                  !isAddressBarManuallyLockedMinimized,
-                  config.addressBarPosition == .bottom,
+            guard config.autoMinimizeBarOnScroll && !isAddressBarManuallyLockedMinimized else {
+                return
+            }
+            guard config.addressBarPosition == .bottom,
                   currentTab?.isStartPage == false,
                   omnibarOverlay.isHidden,
                   findBar.isHidden,
@@ -365,6 +366,12 @@ extension BrowserViewController:
             preferredStyle: .alert
         )
         alert.addAction(UIAlertAction(title: "稍后查看", style: .cancel))
+        let ext = destURL.pathExtension.lowercased()
+        if ext == "html" || ext == "htm" || ext == "xhtml" {
+            alert.addAction(UIAlertAction(title: "在浏览器中预览", style: .default) { [weak self] _ in
+                self?.previewLocalHTMLFile(destURL)
+            })
+        }
         alert.addAction(UIAlertAction(title: "导出 / 分享文件", style: .default) { [weak self] _ in
             self?.presentSystemShare(items: [destURL])
         })
@@ -387,6 +394,9 @@ extension BrowserViewController:
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         applyPageZoom(to: webView, url: webView.url)
+        if webView === currentWebView {
+            reconcileAutoLowPowerMode()
+        }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -508,18 +518,34 @@ setTimeout(function() {
             return
         }
 
-        if crashedReloadOnceSet.insert(tid).inserted {
+        let now = Date().timeIntervalSince1970
+        let prev = recentCrashByTabId[tid]
+        let crashCount = (prev != nil && (now - prev!.lastAt) <= 90.0) ? (prev!.count + 1) : 1
+        recentCrashByTabId[tid] = (count: crashCount, lastAt: now)
+
+        if crashCount >= 2 {
+            crashedReloadOnceSet.remove(tid)
+            _ = dehydrateTab(id: tid, reason: "crash_circuit_breaker", allowActive: true)
+            JBBridgeReleaseHostMemory()
             JBLog(
                 "WEBKIT",
-                "WebContent terminated host=\(logHost) appState=\(stateLabel) activeTab=true -> auto_reload"
+                "WebContent terminated host=\(logHost) appState=\(stateLabel) activeTab=true crashes=\(crashCount)/90s -> circuit_break"
             )
-            webView.reload()
-        } else {
-            JBLog(
-                "WEBKIT",
-                "WebContent terminated host=\(logHost) appState=\(stateLabel) activeTab=true -> skip_repeat"
+            JBToastBanner.show(
+                in: view,
+                message: "页面短时连续崩溃，已自动休眠防发热",
+                symbol: "flame.fill",
+                tint: .systemOrange
             )
+            return
         }
+
+        crashedReloadOnceSet.insert(tid)
+        JBLog(
+            "WEBKIT",
+            "WebContent terminated host=\(logHost) appState=\(stateLabel) activeTab=true crashes=\(crashCount)/90s -> auto_reload"
+        )
+        webView.reload()
     }
 
     func webView(

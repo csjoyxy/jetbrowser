@@ -5,7 +5,7 @@
 #import <WebKit/WebKit.h>
 #import <Security/Security.h>
 
-#define JB_VERSION "0.1.5"
+#define JB_VERSION "0.1.6"
 #ifndef JB_COMMIT
 #define JB_COMMIT "dev"
 #endif
@@ -81,5 +81,9 @@ FOUNDATION_EXPORT void JBBridgeSetDefaultBrowser(
     NSString *bundleIdentifier,
     void (^completion)(BOOL success, NSString *activeBundleID, NSString *detail)
 );
+
+// Auto Low Power Mode via private _CDBatterySaver (runtime dlopen, zero static link)
+FOUNDATION_EXPORT BOOL JBSetLowPowerModeEnabled(BOOL enabled);
+FOUNDATION_EXPORT BOOL JBSetLowPowerModeEnabledWithDetail(BOOL enabled, NSString * _Nullable * _Nullable outDetail);
 
 NS_ASSUME_NONNULL_END

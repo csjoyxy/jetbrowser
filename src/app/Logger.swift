@@ -93,7 +93,7 @@ enum JBLogLevel: String, CaseIterable {
     case verbose = "verbose"
 
     static func normalize(_ raw: String?) -> JBLogLevel {
-        guard let raw = raw, let lv = JBLogLevel(rawValue: raw) else { return .verbose }
+        guard let raw = raw, let lv = JBLogLevel(rawValue: raw) else { return .standard }
         return lv
     }
 }
@@ -104,7 +104,7 @@ final class JBLogger {
     private let queue = DispatchQueue(label: "com.lili.jetbrowser.logger", qos: .utility)
     private let levelLock = NSLock()
     private let maxFileBytes: UInt64 = 256 * 1024
-    private var levelFlag: JBLogLevel = .verbose
+    private var levelFlag: JBLogLevel = .standard
     private var enabledFlag: Bool = true
     private let formatter: DateFormatter = {
         let df = DateFormatter()
@@ -142,10 +142,6 @@ final class JBLogger {
                 self.ensureLogFileReadyOnQueue()
             }
         }
-    }
-
-    func setEnabled(_ enabled: Bool) {
-        setLevel(enabled ? .verbose : .off)
     }
 
     private func ensureLogFileReadyOnQueue() {

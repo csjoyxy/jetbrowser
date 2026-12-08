@@ -400,6 +400,12 @@ extension BrowserViewController {
             name: UIApplication.didBecomeActiveNotification,
             object: nil
         )
+        nc.addObserver(
+            self,
+            selector: #selector(handleWillTerminate),
+            name: UIApplication.willTerminateNotification,
+            object: nil
+        )
     }
 
     private func trimJSRetainedMemory(on targetWebViews: [WKWebView]) {
@@ -453,6 +459,7 @@ extension BrowserViewController {
         }
         config.save()
 
+        reconcileAutoLowPowerMode()
         trimJSRetainedMemory(on: Array(webViews.values))
 
         // Detach off-screen webViews from window layer tree
@@ -496,6 +503,103 @@ extension BrowserViewController {
 
     @objc private func handleDidBecomeActive() {
         restoreBgTerminatedActiveTabIfNeeded()
+        reconcileAutoLowPowerMode()
+    }
+
+    @objc private func handleWillTerminate() {
+        reconcileAutoLowPowerMode(immediateRestore: true, forceRestore: true)
+    }
+
+    private func cancelPendingLowPowerRestore() {
+        pendingLowPowerRestoreWorkItem?.cancel()
+        pendingLowPowerRestoreWorkItem = nil
+        if lowPowerRestoreBgTask != .invalid {
+            UIApplication.shared.endBackgroundTask(lowPowerRestoreBgTask)
+            lowPowerRestoreBgTask = .invalid
+        }
+    }
+
+    private func shouldEnableAutoLowPowerModeNow() -> (needed: Bool, host: String) {
+        guard UIApplication.shared.applicationState == .active,
+              let tab = currentTab,
+              !tab.isStartPage else {
+            return (false, "")
+        }
+        if tab.isHibernated && webViews[tab.id] == nil {
+            return (false, "")
+        }
+        let liveURLStr = currentWebView?.url?.absoluteString ?? tab.urlString
+        let host = JBURLHelper.hostKey(liveURLStr)
+        guard !host.isEmpty else { return (false, "") }
+        let enabledForSite = (config.siteOverrides[host]?.autoLowPowerMode == true)
+        return (enabledForSite, host)
+    }
+
+    func reconcileAutoLowPowerMode(immediateRestore: Bool = false, forceRestore: Bool = false) {
+        let check = shouldEnableAutoLowPowerModeNow()
+        if !forceRestore && check.needed {
+            cancelPendingLowPowerRestore()
+            if !ProcessInfo.processInfo.isLowPowerModeEnabled {
+                let ok = JBSetLowPowerModeEnabled(true)
+                if ok {
+                    didBrowserEnableLowPowerMode = true
+                }
+                JBLog("POWER", "Auto-LPM -> ON host=\(check.host) ok=\(ok)")
+            }
+            return
+        }
+
+        guard didBrowserEnableLowPowerMode else {
+            cancelPendingLowPowerRestore()
+            return
+        }
+
+        if immediateRestore {
+            cancelPendingLowPowerRestore()
+            let ok = JBSetLowPowerModeEnabled(false)
+            didBrowserEnableLowPowerMode = false
+            JBLog("POWER", "Auto-LPM -> OFF (immediate) ok=\(ok)")
+            return
+        }
+
+        // 8-second debounce before restoring LPM off (zero flicker when briefly switching tabs/apps)
+        cancelPendingLowPowerRestore()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.pendingLowPowerRestoreWorkItem = nil
+            defer {
+                if self.lowPowerRestoreBgTask != .invalid {
+                    UIApplication.shared.endBackgroundTask(self.lowPowerRestoreBgTask)
+                    self.lowPowerRestoreBgTask = .invalid
+                }
+            }
+            guard self.didBrowserEnableLowPowerMode,
+                  !self.shouldEnableAutoLowPowerModeNow().needed else {
+                return
+            }
+            let ok = JBSetLowPowerModeEnabled(false)
+            self.didBrowserEnableLowPowerMode = false
+            JBLog("POWER", "Auto-LPM -> OFF (restored) ok=\(ok)")
+        }
+        pendingLowPowerRestoreWorkItem = work
+
+        if UIApplication.shared.applicationState != .active {
+            lowPowerRestoreBgTask = UIApplication.shared.beginBackgroundTask(withName: "JBAutoLPMRestore") { [weak self] in
+                guard let self = self else { return }
+                self.pendingLowPowerRestoreWorkItem?.cancel()
+                self.pendingLowPowerRestoreWorkItem = nil
+                if self.didBrowserEnableLowPowerMode && !self.shouldEnableAutoLowPowerModeNow().needed {
+                    let ok = JBSetLowPowerModeEnabled(false)
+                    self.didBrowserEnableLowPowerMode = false
+                    JBLog("POWER", "Auto-LPM -> OFF (bg_expire) ok=\(ok)")
+                }
+                if self.lowPowerRestoreBgTask != .invalid {
+                    UIApplication.shared.endBackgroundTask(self.lowPowerRestoreBgTask)
+                    self.lowPowerRestoreBgTask = .invalid
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0, execute: work)
     }
 
     private func restoreBgTerminatedActiveTabIfNeeded() {

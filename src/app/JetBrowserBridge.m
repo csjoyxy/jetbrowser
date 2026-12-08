@@ -2241,3 +2241,55 @@ void JBBridgeSetDefaultBrowser(
     });
 }
 
+// MARK: - Auto Low Power Mode (_CDBatterySaver Runtime Bridge)
+
+BOOL JBSetLowPowerModeEnabled(BOOL enabled) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dlopen("/System/Library/PrivateFrameworks/CoreDuet.framework/CoreDuet", RTLD_LAZY);
+    });
+
+    Class cls = NSClassFromString(@"_CDBatterySaver");
+    if (!cls) {
+        return NO;
+    }
+
+    SEL singletonSel = NSSelectorFromString(@"batterySaver");
+    if (![cls respondsToSelector:singletonSel]) {
+        return NO;
+    }
+
+    @try {
+        id saver = ((id (*)(id, SEL))objc_msgSend)(cls, singletonSel);
+        if (!saver) {
+            return NO;
+        }
+
+        NSInteger targetMode = enabled ? 1 : 0;
+        SEL setWithErrSel = NSSelectorFromString(@"setPowerMode:error:");
+        if ([saver respondsToSelector:setWithErrSel]) {
+            NSError *err = nil;
+            BOOL ok = ((BOOL (*)(id, SEL, NSInteger, NSError * __autoreleasing *))objc_msgSend)(
+                saver,
+                setWithErrSel,
+                targetMode,
+                &err
+            );
+            return ok;
+        }
+
+        SEL fallbackSel = NSSelectorFromString(@"setMode:");
+        if ([saver respondsToSelector:fallbackSel]) {
+            NSInteger ret = ((NSInteger (*)(id, SEL, NSInteger))objc_msgSend)(
+                saver,
+                fallbackSel,
+                targetMode
+            );
+            return (ret == 0);
+        }
+    } @catch (__unused NSException *ex) {
+        return NO;
+    }
+    return NO;
+}
+

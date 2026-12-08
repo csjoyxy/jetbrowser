@@ -191,6 +191,7 @@ extension BrowserViewController {
             let siteAllowsPopups = (self.config.siteOverrides[host]?.allowPopups == true)
             let enforceLockdown = self.shouldEnforceLockdown(forURL: liveURLStr)
             let compatEnabled = (self.config.siteOverrides[host]?.webCompatDisabled != true)
+            let siteAutoLPM = (self.config.siteOverrides[host]?.autoLowPowerMode == true)
 
             let displayAndPerfGroup: [JBGlassRowItem] = [
                 JBGlassRowItem(
@@ -201,6 +202,16 @@ extension BrowserViewController {
                     dismissesSheet: false
                 ) { [weak self] in
                     self?.setSiteUAMode(host: host, mode: isDesktop ? .safari18Mobile : .desktopMac)
+                },
+                JBGlassRowItem(
+                    symbol: "battery.25",
+                    tint: .systemYellow,
+                    title: "自动低电量模式（防发烫）",
+                    subtitle: "访问此站点时自动省电，切走后自动恢复",
+                    toggleState: siteAutoLPM,
+                    dismissesSheet: false
+                ) { [weak self] in
+                    self?.setSiteAutoLowPowerMode(host: host, enabled: !siteAutoLPM)
                 }
             ]
 
@@ -486,6 +497,22 @@ extension BrowserViewController {
             message: allow ? "已始终允许 \(host) 打开新窗口" : "\(host) 已恢复默认弹窗策略",
             symbol: allow ? "checkmark.shield.fill" : "hand.raised.fill",
             tint: allow ? .systemGreen : .systemBlue
+        )
+    }
+
+    private func setSiteAutoLowPowerMode(host: String, enabled: Bool) {
+        guard !host.isEmpty else { return }
+        var ov = config.siteOverrides[host] ?? SitePolicyOverride()
+        ov.autoLowPowerMode = enabled ? true : nil
+        config.siteOverrides[host] = ov.isDefault ? nil : ov
+        config.save()
+        refreshAddressBarState()
+        reconcileAutoLowPowerMode(immediateRestore: !enabled)
+        JBToastBanner.show(
+            in: view,
+            message: enabled ? "已为 \(host) 开启自动低电量模式" : "已关闭 \(host) 自动低电量模式",
+            symbol: "battery.25",
+            tint: enabled ? .systemYellow : .secondaryLabel
         )
     }
 

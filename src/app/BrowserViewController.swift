@@ -414,6 +414,9 @@ final class BrowserViewController: UIViewController,
     var bgEpochCounter: UInt = 1
     var lastDidFinishJetsamApplyAt: TimeInterval = 0
     var idleDehydrateTimer: Timer?
+    var didBrowserEnableLowPowerMode: Bool = false
+    var pendingLowPowerRestoreWorkItem: DispatchWorkItem?
+    var lowPowerRestoreBgTask: UIBackgroundTaskIdentifier = .invalid
 
     // UI Hierarchy (JetWeb-aligned non-overlapping viewport + Safari-interactive specular dock)
     private let webContainerView = WebViewportContainerView()
@@ -471,6 +474,12 @@ final class BrowserViewController: UIViewController,
 
     deinit {
         idleDehydrateTimer?.invalidate()
+        pendingLowPowerRestoreWorkItem?.cancel()
+        pendingLowPowerRestoreWorkItem = nil
+        if lowPowerRestoreBgTask != .invalid {
+            UIApplication.shared.endBackgroundTask(lowPowerRestoreBgTask)
+            lowPowerRestoreBgTask = .invalid
+        }
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -1289,6 +1298,7 @@ final class BrowserViewController: UIViewController,
         dismissFloatingZoomPill(animated: false)
         ensureValidSelection(in: config.activeSpace)
         guard let idx = currentTabIndex else { return }
+        defer { reconcileAutoLowPowerMode() }
         config.tabs[idx].lastActiveAt = Date().timeIntervalSince1970
         let tab = config.tabs[idx]
 

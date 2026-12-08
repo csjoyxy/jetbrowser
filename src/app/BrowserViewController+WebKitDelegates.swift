@@ -388,6 +388,9 @@ extension BrowserViewController:
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         applyPageZoom(to: webView, url: webView.url)
+        if webView === currentWebView {
+            reconcileAutoLowPowerMode()
+        }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

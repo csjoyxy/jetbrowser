@@ -321,6 +321,7 @@ struct JBGlassRowItem {
     let symbol: String
     var tint: UIColor = .systemBlue
     let title: String
+    var subtitle: String = ""
     var trailingText: String = ""
     var isSelected: Bool = false
     var isDestructive: Bool = false
@@ -494,68 +495,41 @@ private final class JBGlassRowControl: UIControl {
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.isUserInteractionEnabled = false
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        addSubview(titleLabel)
 
-        let rightStack = UIStackView()
-        rightStack.translatesAutoresizingMaskIntoConstraints = false
-        rightStack.axis = .horizontal
-        rightStack.alignment = .center
-        rightStack.spacing = 6
-        rightStack.isUserInteractionEnabled = (item.toggleState != nil)
-        addSubview(rightStack)
+        let textLeadAnchor: NSLayoutXAxisAnchor
+        if item.subtitle.isEmpty {
+            addSubview(titleLabel)
+            textLeadAnchor = titleLabel.leadingAnchor
+        } else {
+            let subtitleLabel = UILabel()
+            subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+            subtitleLabel.text = item.subtitle
+            subtitleLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
+            subtitleLabel.textColor = .secondaryLabel
+            subtitleLabel.numberOfLines = 1
+            subtitleLabel.lineBreakMode = .byTruncatingTail
+            subtitleLabel.isUserInteractionEnabled = false
+            subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        if !item.trailingText.isEmpty {
-            let trail = UILabel()
-            trail.text = item.trailingText
-            trail.font = .systemFont(ofSize: 12.5, weight: .medium)
-            trail.textColor = .secondaryLabel
-            trail.isUserInteractionEnabled = false
-            trail.setContentHuggingPriority(.required, for: .horizontal)
-            trail.setContentCompressionResistancePriority(.required, for: .horizontal)
-            rightStack.addArrangedSubview(trail)
-        }
+            let textStack = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel])
+            textStack.translatesAutoresizingMaskIntoConstraints = false
+            textStack.axis = .vertical
+            textStack.alignment = .leading
+            textStack.spacing = 1.5
+            textStack.isUserInteractionEnabled = false
+            textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            addSubview(textStack)
+            textLeadAnchor = textStack.leadingAnchor
 
-        if let toggleVal = item.toggleState {
-            let sw = UISwitch()
-            sw.isOn = toggleVal
-            sw.isEnabled = item.isEnabled
-            sw.onTintColor = item.tint
-            sw.transform = CGAffineTransform(scaleX: 0.82, y: 0.82)
-            sw.addTarget(self, action: #selector(handleSwitchChanged), for: .valueChanged)
-            sw.setContentHuggingPriority(.required, for: .horizontal)
-            sw.setContentCompressionResistancePriority(.required, for: .horizontal)
-            rightStack.addArrangedSubview(sw)
-            switchControl = sw
-        } else if item.isSelected {
-            let check = UIImageView(
-                image: UIImage(
-                    systemName: "checkmark.circle.fill",
-                    withConfiguration: UIImage.SymbolConfiguration(pointSize: 15.5, weight: .semibold)
-                )
-            )
-            check.tintColor = .systemBlue
-            check.contentMode = .scaleAspectFit
-            check.isUserInteractionEnabled = false
-            check.setContentHuggingPriority(.required, for: .horizontal)
-            check.setContentCompressionResistancePriority(.required, for: .horizontal)
-            rightStack.addArrangedSubview(check)
-        } else if item.showsChevron || item.opensSecondaryPage {
-            let chev = UIImageView(
-                image: UIImage(
-                    systemName: "chevron.right",
-                    withConfiguration: UIImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
-                )
-            )
-            chev.tintColor = .tertiaryLabel
-            chev.contentMode = .scaleAspectFit
-            chev.isUserInteractionEnabled = false
-            chev.setContentHuggingPriority(.required, for: .horizontal)
-            chev.setContentCompressionResistancePriority(.required, for: .horizontal)
-            rightStack.addArrangedSubview(chev)
+            NSLayoutConstraint.activate([
+                textStack.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 11),
+                textStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+                textStack.trailingAnchor.constraint(lessThanOrEqualTo: rightStack.leadingAnchor, constant: -8)
+            ])
         }
 
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 46),
+            heightAnchor.constraint(equalToConstant: item.subtitle.isEmpty ? 46 : 54),
             badge.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 13),
             badge.centerYAnchor.constraint(equalTo: centerYAnchor),
             badge.widthAnchor.constraint(equalToConstant: 29),
@@ -564,13 +538,17 @@ private final class JBGlassRowControl: UIControl {
             iconView.centerXAnchor.constraint(equalTo: badge.centerXAnchor),
             iconView.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
 
-            titleLabel.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 11),
-            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: rightStack.leadingAnchor, constant: -8),
-
             rightStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
             rightStack.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
+
+        if item.subtitle.isEmpty {
+            NSLayoutConstraint.activate([
+                titleLabel.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 11),
+                titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+                titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: rightStack.leadingAnchor, constant: -8)
+            ])
+        }
 
         if showBottomSeparator {
             let sep = UIView()
@@ -579,7 +557,7 @@ private final class JBGlassRowControl: UIControl {
             sep.isUserInteractionEnabled = false
             addSubview(sep)
             NSLayoutConstraint.activate([
-                sep.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+                sep.leadingAnchor.constraint(equalTo: textLeadAnchor),
                 sep.trailingAnchor.constraint(equalTo: trailingAnchor),
                 sep.bottomAnchor.constraint(equalTo: bottomAnchor),
                 sep.heightAnchor.constraint(equalToConstant: 1.0 / UIScreen.main.scale)

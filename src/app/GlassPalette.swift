@@ -496,6 +496,64 @@ private final class JBGlassRowControl: UIControl {
         titleLabel.isUserInteractionEnabled = false
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+        let rightStack = UIStackView()
+        rightStack.translatesAutoresizingMaskIntoConstraints = false
+        rightStack.axis = .horizontal
+        rightStack.alignment = .center
+        rightStack.spacing = 6
+        rightStack.isUserInteractionEnabled = (item.toggleState != nil)
+        addSubview(rightStack)
+
+        if !item.trailingText.isEmpty {
+            let trail = UILabel()
+            trail.text = item.trailingText
+            trail.font = .systemFont(ofSize: 12.5, weight: .medium)
+            trail.textColor = .secondaryLabel
+            trail.isUserInteractionEnabled = false
+            trail.setContentHuggingPriority(.required, for: .horizontal)
+            trail.setContentCompressionResistancePriority(.required, for: .horizontal)
+            rightStack.addArrangedSubview(trail)
+        }
+
+        if let toggleVal = item.toggleState {
+            let sw = UISwitch()
+            sw.isOn = toggleVal
+            sw.isEnabled = item.isEnabled
+            sw.onTintColor = item.tint
+            sw.transform = CGAffineTransform(scaleX: 0.82, y: 0.82)
+            sw.addTarget(self, action: #selector(handleSwitchChanged), for: .valueChanged)
+            sw.setContentHuggingPriority(.required, for: .horizontal)
+            sw.setContentCompressionResistancePriority(.required, for: .horizontal)
+            rightStack.addArrangedSubview(sw)
+            switchControl = sw
+        } else if item.isSelected {
+            let check = UIImageView(
+                image: UIImage(
+                    systemName: "checkmark.circle.fill",
+                    withConfiguration: UIImage.SymbolConfiguration(pointSize: 15.5, weight: .semibold)
+                )
+            )
+            check.tintColor = .systemBlue
+            check.contentMode = .scaleAspectFit
+            check.isUserInteractionEnabled = false
+            check.setContentHuggingPriority(.required, for: .horizontal)
+            check.setContentCompressionResistancePriority(.required, for: .horizontal)
+            rightStack.addArrangedSubview(check)
+        } else if item.showsChevron || item.opensSecondaryPage {
+            let chev = UIImageView(
+                image: UIImage(
+                    systemName: "chevron.right",
+                    withConfiguration: UIImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+                )
+            )
+            chev.tintColor = .tertiaryLabel
+            chev.contentMode = .scaleAspectFit
+            chev.isUserInteractionEnabled = false
+            chev.setContentHuggingPriority(.required, for: .horizontal)
+            chev.setContentCompressionResistancePriority(.required, for: .horizontal)
+            rightStack.addArrangedSubview(chev)
+        }
+
         let textLeadAnchor: NSLayoutXAxisAnchor
         if item.subtitle.isEmpty {
             addSubview(titleLabel)

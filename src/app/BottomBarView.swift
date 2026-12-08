@@ -1,3 +1,4 @@
+import Combine
 import UIKit
 
 // MARK: - Safari-Interactive Specular Frosted Glass Dock Bar (Expandable & Ultra-Slim Mini Domain Strip)
@@ -18,6 +19,7 @@ final class BottomBarView: UIView {
     var onTapSiteSettings: (() -> Void)?
     var onLongPressSiteSettings: (() -> Void)?
     var onTapTranslate: (() -> Void)?
+    var onTapDownloads: (() -> Void)?
     var onSelectTranslateMode: ((TranslateDisplayMode) -> Void)?
     var onRestoreOriginal: (() -> Void)?
     var onToggleTranslateProvider: (() -> Void)?
@@ -71,6 +73,10 @@ final class BottomBarView: UIView {
     private weak var currentSafeAreaGuide: UILayoutGuide?
     private var minimizedTapGesture: UITapGestureRecognizer!
     private var didTriggerSwipeInGesture: Bool = false
+    private var hasActiveDownloads: Bool = DownloadManager.shared.hasActiveDownloads
+    private var lastIsStartPage: Bool = true
+    private var lastIsTranslated: Bool = false
+    private var downloadStateCancellable: AnyCancellable?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -78,6 +84,18 @@ final class BottomBarView: UIView {
         clipsToBounds = true
         setupViews()
         updateSpecularMaterials()
+        bindDownloadState()
+    }
+
+    private func bindDownloadState() {
+        downloadStateCancellable = DownloadManager.shared.$hasActiveDownloads
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] active in
+                guard let self = self else { return }
+                self.hasActiveDownloads = active
+                self.applyTrailingButtonAppearance()
+            }
     }
 
     required init?(coder: NSCoder) {
@@ -353,7 +371,7 @@ final class BottomBarView: UIView {
         ])
 
         updateReloadIcon(loading: false)
-        updateTranslateAppearance(isTranslated: false, mode: .bilingual, provider: .freeAggregator)
+        applyTrailingButtonAppearance()
     }
 
     override func safeAreaInsetsDidChange() {
@@ -457,15 +475,21 @@ final class BottomBarView: UIView {
         reloadStopButton.setImage(UIImage(systemName: sym, withConfiguration: cfg), for: .normal)
     }
 
-    private func updateTranslateAppearance(
-        isTranslated: Bool,
-        mode: TranslateDisplayMode,
-        provider: TranslateProvider
-    ) {
-        let sym = isTranslated ? "character.bubble.fill" : "character.bubble"
-        let cfg = UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
-        translateButton.setImage(UIImage(systemName: sym, withConfiguration: cfg), for: .normal)
-        translateButton.tintColor = isTranslated ? .systemBlue : .secondaryLabel
+    private func applyTrailingButtonAppearance() {
+        if hasActiveDownloads {
+            let cfg = UIImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
+            translateButton.setImage(UIImage(systemName: "arrow.down.circle.fill", withConfiguration: cfg), for: .normal)
+            translateButton.tintColor = .systemBlue
+            translateButton.accessibilityLabel = "打开下载管理"
+            translateButton.isHidden = false
+        } else {
+            let sym = lastIsTranslated ? "character.bubble.fill" : "character.bubble"
+            let cfg = UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+            translateButton.setImage(UIImage(systemName: sym, withConfiguration: cfg), for: .normal)
+            translateButton.tintColor = lastIsTranslated ? .systemBlue : .secondaryLabel
+            translateButton.accessibilityLabel = "网页翻译"
+            translateButton.isHidden = lastIsStartPage
+        }
     }
 
     func updateState(
@@ -480,23 +504,23 @@ final class BottomBarView: UIView {
         translateMode: TranslateDisplayMode = .bilingual,
         translateProvider: TranslateProvider = .freeAggregator,
         isLockdownActive: Bool = true,
-        hasCustomSitePolicy: Bool = false
+        hasCustomSitePolicy: Bool = false,
+        hasActiveDownloads: Bool = DownloadManager.shared.hasActiveDownloads
     ) {
         backButton.isEnabled = canGoBack
         backButton.alpha = canGoBack ? 1.0 : 0.34
         forwardButton.isEnabled = canGoForward
         forwardButton.alpha = canGoForward ? 1.0 : 0.34
         updateReloadIcon(loading: isLoading)
-        updateTranslateAppearance(
-            isTranslated: isPageTranslated,
-            mode: translateMode,
-            provider: translateProvider
-        )
 
         let isStart = urlString.isEmpty
         let lowerURL = urlString.lowercased()
         let isHTTPPage = !isStart && (lowerURL.hasPrefix("https://") || lowerURL.hasPrefix("http://"))
-        translateButton.isHidden = isStart
+        lastIsStartPage = isStart
+        lastIsTranslated = isPageTranslated
+        self.hasActiveDownloads = hasActiveDownloads
+        applyTrailingButtonAppearance()
+
         reloadStopButton.isHidden = isStart
         siteSettingsButton.isHidden = !isHTTPPage
         securityIcon.isHidden = isHTTPPage
@@ -650,7 +674,11 @@ final class BottomBarView: UIView {
     }
     @objc private func translateTapped() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        onTapTranslate?()
+        if DownloadManager.shared.hasActiveDownloads {
+            onTapDownloads?()
+        } else {
+            onTapTranslate?()
+        }
     }
     @objc private func reloadStopTapped() { onTapReloadOrStop?() }
     @objc private func tabsTapped() { onTapTabs?() }

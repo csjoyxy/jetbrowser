@@ -60,6 +60,41 @@ private final class JSPromptGuard {
     deinit { invoke(nil) }
 }
 
+private final class DownloadDestinationGuard {
+    private let lock = NSLock()
+    private var isCompleted = false
+    private var handler: ((URL?) -> Void)?
+
+    init(_ handler: @escaping (URL?) -> Void) {
+        self.handler = handler
+    }
+
+    func invoke(_ url: URL?) {
+        lock.lock()
+        guard !isCompleted else {
+            lock.unlock()
+            return
+        }
+        isCompleted = true
+        let block = handler
+        handler = nil
+        lock.unlock()
+
+        guard let block = block else { return }
+        if Thread.isMainThread {
+            block(url)
+        } else {
+            DispatchQueue.main.async {
+                block(url)
+            }
+        }
+    }
+
+    deinit {
+        invoke(nil)
+    }
+}
+
 extension BrowserViewController:
     WKNavigationDelegate,
     WKUIDelegate,
@@ -331,19 +366,23 @@ extension BrowserViewController:
         download.delegate = self
     }
 
-    func download(
-        _ download: WKDownload,
-        decideDestinationUsing response: URLResponse,
-        suggestedFilename: String,
-        completionHandler: @escaping (URL?) -> Void
-    ) {
-        let baseName = suggestedFilename.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "download-\(Int(Date().timeIntervalSince1970))"
-            : suggestedFilename.replacingOccurrences(of: "/", with: "_")
+    private func makeUniqueDownloadDestinationURL(suggestedFilename: String) -> URL {
+        let rawSuggested = suggestedFilename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackName = "download-\(Int(Date().timeIntervalSince1970))"
+        var baseName = rawSuggested
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+        if baseName.isEmpty || baseName == "." || baseName == ".." {
+            baseName = fallbackName
+        }
+
         let dir = JBStoragePaths.downloadsDir
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: nil)
+
         var candidate = (dir as NSString).appendingPathComponent(baseName)
         var seq = 1
-        while FileManager.default.fileExists(atPath: candidate) {
+        while FileManager.default.fileExists(atPath: candidate)
+            || DownloadManager.shared.isDestinationPathReserved(candidate) {
             let ns = baseName as NSString
             let ext = ns.pathExtension
             let stem = ns.deletingPathExtension
@@ -351,36 +390,151 @@ extension BrowserViewController:
             candidate = (dir as NSString).appendingPathComponent(numbered)
             seq += 1
         }
-        let destURL = URL(fileURLWithPath: candidate)
-        downloadDestinations[ObjectIdentifier(download)] = destURL
-        JBToastBanner.show(in: view, message: "开始下载：\(destURL.lastPathComponent)", symbol: "arrow.down.circle.fill")
-        completionHandler(destURL)
+        return URL(fileURLWithPath: candidate)
+    }
+
+    private func enqueueDownloadConfirmation(_ presentWork: @escaping () -> Void) {
+        pendingDownloadConfirmations.append(presentWork)
+        drainPendingDownloadConfirmations()
+    }
+
+    private func drainPendingDownloadConfirmations() {
+        guard !isPresentingDownloadConfirmation else { return }
+        guard !pendingDownloadConfirmations.isEmpty else { return }
+        let next = pendingDownloadConfirmations.removeFirst()
+        isPresentingDownloadConfirmation = true
+        next()
+    }
+
+    func download(
+        _ download: WKDownload,
+        decideDestinationUsing response: URLResponse,
+        suggestedFilename: String,
+        completionHandler: @escaping (URL?) -> Void
+    ) {
+        let destGuard = DownloadDestinationGuard(completionHandler)
+        let rawSuggested = suggestedFilename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayFilename: String = {
+            let cleaned = rawSuggested
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: ":", with: "_")
+            if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+                return "download-\(Int(Date().timeIntervalSince1970))"
+            }
+            return cleaned
+        }()
+
+        let expectedLength = response.expectedContentLength
+        let sizeText = expectedLength > 0
+            ? ByteCountFormatter.string(fromByteCount: expectedLength, countStyle: .file)
+            : "未知大小"
+        let sourceDomain: String = {
+            if let host = response.url?.host?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty {
+                return host
+            }
+            if response.url?.isFileURL == true {
+                return "本地文件"
+            }
+            return "未知来源"
+        }()
+
+        enqueueDownloadConfirmation { [weak self] in
+            let releaseQueueAfterDismiss: () -> Void = { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self] in
+                    guard let self = self else { return }
+                    self.isPresentingDownloadConfirmation = false
+                    self.drainPendingDownloadConfirmations()
+                }
+            }
+
+            guard let self = self, self.view.window != nil else {
+                destGuard.invoke(nil)
+                self?.isPresentingDownloadConfirmation = false
+                self?.drainPendingDownloadConfirmations()
+                return
+            }
+
+            var presenter: UIViewController = self
+            while let presented = presenter.presentedViewController, !presented.isBeingDismissed {
+                presenter = presented
+            }
+            if presenter is UIAlertController || presenter.isBeingDismissed || presenter.presentedViewController != nil {
+                destGuard.invoke(nil)
+                releaseQueueAfterDismiss()
+                return
+            }
+
+            let alert = UIAlertController(
+                title: "下载文件",
+                message: "文件名：\(displayFilename)\n预估大小：\(sizeText)\n来源域名：\(sourceDomain)",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in
+                destGuard.invoke(nil)
+                releaseQueueAfterDismiss()
+            })
+            alert.addAction(UIAlertAction(title: "下载", style: .default) { [weak self] _ in
+                guard let self = self else {
+                    destGuard.invoke(nil)
+                    return
+                }
+                let destURL = self.makeUniqueDownloadDestinationURL(suggestedFilename: displayFilename)
+                DownloadManager.shared.startDownload(
+                    download,
+                    filename: destURL.lastPathComponent,
+                    sourceDomain: sourceDomain,
+                    destinationURL: destURL,
+                    expectedBytes: expectedLength
+                )
+                destGuard.invoke(destURL)
+                JBToastBanner.show(
+                    in: self.view,
+                    message: "开始下载：\(destURL.lastPathComponent)",
+                    symbol: "arrow.down.circle.fill",
+                    duration: 1.5
+                )
+                releaseQueueAfterDismiss()
+            })
+            presenter.present(alert, animated: true)
+        }
     }
 
     func downloadDidFinish(_ download: WKDownload) {
-        guard let destURL = downloadDestinations.removeValue(forKey: ObjectIdentifier(download)) else { return }
-        JBLog("DOWNLOAD", "Completed \(destURL.lastPathComponent)")
-        let alert = UIAlertController(
-            title: "文件下载完成",
-            message: destURL.lastPathComponent,
-            preferredStyle: .alert
-        )
-        alert.addAction(UIAlertAction(title: "稍后查看", style: .cancel))
-        let ext = destURL.pathExtension.lowercased()
-        if ext == "html" || ext == "htm" || ext == "xhtml" {
-            alert.addAction(UIAlertAction(title: "在浏览器中预览", style: .default) { [weak self] _ in
-                self?.previewLocalHTMLFile(destURL)
-            })
+        guard let item = DownloadManager.shared.completeDownload(download) else { return }
+        JBLog("DOWNLOAD", "Completed \(item.filename)")
+        if !(presentedViewController is UIHostingController<HistoryAndDownloadsSheetView>) {
+            let toastHost: UIView = (presentedViewController != nil && !(presentedViewController is UIAlertController))
+                ? presentedViewController!.view
+                : view
+            JBToastBanner.show(
+                in: toastHost,
+                message: "下载完成：\(item.filename)",
+                symbol: "checkmark.circle.fill",
+                tint: .systemGreen,
+                duration: 1.5
+            )
         }
-        alert.addAction(UIAlertAction(title: "导出 / 分享文件", style: .default) { [weak self] _ in
-            self?.presentSystemShare(items: [destURL])
-        })
-        present(alert, animated: true)
     }
 
     func download(_ download: WKDownload, didFailWithError error: any Error, resumeData: Data?) {
-        downloadDestinations.removeValue(forKey: ObjectIdentifier(download))
-        JBToastBanner.show(in: view, message: "下载失败：\(error.localizedDescription)", symbol: "xmark.octagon.fill")
+        let res = DownloadManager.shared.failDownload(download)
+        guard let item = res.item else { return }
+        try? FileManager.default.removeItem(at: item.destinationURL)
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+            JBLog("DOWNLOAD", "Cancelled \(item.filename)")
+            return
+        }
+        JBLog("DOWNLOAD", "Failed \(item.filename): \(error.localizedDescription)")
+        let toastHost: UIView = (presentedViewController != nil && !(presentedViewController is UIAlertController))
+            ? presentedViewController!.view
+            : view
+        JBToastBanner.show(
+            in: toastHost,
+            message: "下载失败：\(error.localizedDescription)",
+            symbol: "xmark.octagon.fill",
+            tint: .systemRed
+        )
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {

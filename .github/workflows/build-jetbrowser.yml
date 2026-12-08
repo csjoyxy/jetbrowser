@@ -57,6 +57,7 @@ jobs:
             JetBrowserBridge.o \
             app/Logger.swift \
             app/Models.swift \
+            app/DownloadManager.swift \
             app/WebCompatEngine.swift \
             app/PageTranslationEngine.swift \
             app/BookmarkSyncEngine.swift \

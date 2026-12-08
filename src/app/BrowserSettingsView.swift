@@ -1280,6 +1280,7 @@ struct HistoryAndDownloadsSheetView: View {
     var onShareDownloadedFile: (URL) -> Void
     var onDismiss: () -> Void
 
+    @ObservedObject private var downloadManager = DownloadManager.shared
     @State private var selectedSegment: Int
     @State private var searchQuery: String = ""
     @State private var historyItems: [HistoryEntry] = HistoryStore.shared.entries
@@ -1309,19 +1310,40 @@ struct HistoryAndDownloadsSheetView: View {
 
     var body: some View {
         NavigationView {
-            VStack(spacing: 0) {
-                Picker("视图", selection: $selectedSegment) {
-                    Text("浏览历史").tag(0)
-                    Text("下载文件").tag(1)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
+            ZStack(alignment: .top) {
+                VStack(spacing: 0) {
+                    Picker("视图", selection: $selectedSegment) {
+                        Text("浏览历史").tag(0)
+                        Text("下载文件").tag(1)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
 
-                if selectedSegment == 0 {
-                    historyListView
-                } else {
-                    downloadsListView
+                    if selectedSegment == 0 {
+                        historyListView
+                    } else {
+                        downloadsListView
+                    }
+                }
+
+                if let toastMsg = downloadManager.completionToastMessage, !toastMsg.isEmpty {
+                    HStack(spacing: 7) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundColor(.green)
+                        Text(toastMsg)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.primary)
+                            .lineLimit(2)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(Color(UIColor.secondarySystemBackground).opacity(0.96))
+                    .cornerRadius(16)
+                    .shadow(color: Color.black.opacity(0.16), radius: 10, x: 0, y: 4)
+                    .padding(.top, 54)
+                    .padding(.horizontal, 16)
+                    .transition(.opacity)
                 }
             }
             .navigationTitle(selectedSegment == 0 ? "浏览历史" : "下载管理")
@@ -1343,6 +1365,12 @@ struct HistoryAndDownloadsSheetView: View {
             .onAppear {
                 historyItems = HistoryStore.shared.entries
                 reloadDownloads()
+            }
+            .onChange(of: downloadManager.downloadsListVersion) { _ in
+                reloadDownloads()
+            }
+            .onDisappear {
+                downloadManager.clearCompletionToast()
             }
         }
         .navigationViewStyle(.stack)
@@ -1410,47 +1438,135 @@ struct HistoryAndDownloadsSheetView: View {
 
     private var downloadsListView: some View {
         List {
-            Section(footer: Text("下载文件同时保存在「文件 App → 我的 iPhone → JetBrowser → Downloads」，支持点击 HTML 文件直接预览或调用系统分享。")) {
-                if downloads.isEmpty {
-                    Text("暂无已下载文件")
-                        .foregroundColor(.secondary)
-                } else {
-                    ForEach(downloads) { file in
-                        let isHTML = Self.isPreviewableHTML(file.url)
-                        Button(action: {
-                            if isHTML, onPreviewHTMLFile != nil {
-                                selectedHTMLFile = file
-                                showHTMLActionSheet = true
-                            } else {
-                                onShareDownloadedFile(file.url)
-                            }
-                        }) {
-                            HStack {
-                                Image(systemName: isHTML ? "doc.richtext" : "doc.fill").foregroundColor(.blue)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(file.name)
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundColor(.primary)
-                                        .lineLimit(1)
-                                    Text(ByteCountFormatter.string(fromByteCount: file.sizeBytes, countStyle: .file))
-                                        .font(.system(size: 11.5))
-                                        .foregroundColor(.secondary)
-                                }
-                                Spacer()
-                                Image(systemName: isHTML ? "safari" : "square.and.arrow.up")
-                                    .foregroundColor(.blue)
-                            }
-                        }
+            if !downloadManager.activeDownloads.isEmpty {
+                Section(header: Text("正在下载 (\(downloadManager.activeDownloads.count))")) {
+                    ForEach(downloadManager.activeDownloads) { item in
+                        activeDownloadRow(item)
                     }
-                    .onDelete { offsets in
-                        for idx in offsets {
-                            try? FileManager.default.removeItem(at: downloads[idx].url)
-                        }
-                        reloadDownloads()
-                    }
+                }
+
+                Section(
+                    header: Text("已下载文件"),
+                    footer: Text("下载文件同时保存在「文件 App → 我的 iPhone → JetBrowser → Downloads」，支持点击 HTML 文件直接预览或调用系统分享。")
+                ) {
+                    completedDownloadsRows
+                }
+            } else {
+                Section(
+                    footer: Text("下载文件同时保存在「文件 App → 我的 iPhone → JetBrowser → Downloads」，支持点击 HTML 文件直接预览或调用系统分享。")
+                ) {
+                    completedDownloadsRows
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private var completedDownloadsRows: some View {
+        if downloads.isEmpty {
+            Text("暂无已下载文件")
+                .foregroundColor(.secondary)
+        } else {
+            ForEach(downloads) { file in
+                let isHTML = Self.isPreviewableHTML(file.url)
+                Button(action: {
+                    if isHTML, onPreviewHTMLFile != nil {
+                        selectedHTMLFile = file
+                        showHTMLActionSheet = true
+                    } else {
+                        onShareDownloadedFile(file.url)
+                    }
+                }) {
+                    HStack {
+                        Image(systemName: isHTML ? "doc.richtext" : "doc.fill").foregroundColor(.blue)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(file.name)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+                            Text(ByteCountFormatter.string(fromByteCount: file.sizeBytes, countStyle: .file))
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: isHTML ? "safari" : "square.and.arrow.up")
+                            .foregroundColor(.blue)
+                    }
+                }
+            }
+            .onDelete { offsets in
+                for idx in offsets {
+                    try? FileManager.default.removeItem(at: downloads[idx].url)
+                }
+                reloadDownloads()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func activeDownloadRow(_ item: ActiveDownloadItem) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(item.filename)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+
+                if item.expectedBytes > 0 {
+                    ProgressView(value: min(1.0, max(0.0, item.progress ?? 0.0)))
+                        .progressViewStyle(.linear)
+                } else {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .scaleEffect(0.8)
+                        Text("正在接收数据…")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    Text(formattedProgressBytes(item))
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                    if !item.sourceDomain.isEmpty && item.sourceDomain != "未知来源" {
+                        Text("· \(item.sourceDomain)")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    if item.expectedBytes > 0, let p = item.progress {
+                        Text("\(Int((p * 100).rounded()))%")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(.blue)
+                    }
+                }
+            }
+
+            Button(action: {
+                downloadManager.cancelDownload(id: item.id)
+            }) {
+                Text("取消")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(.red)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.red.opacity(0.12))
+                    .cornerRadius(8)
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func formattedProgressBytes(_ item: ActiveDownloadItem) -> String {
+        let received = ByteCountFormatter.string(fromByteCount: max(0, item.receivedBytes), countStyle: .file)
+        if item.expectedBytes > 0 {
+            let total = ByteCountFormatter.string(fromByteCount: item.expectedBytes, countStyle: .file)
+            return "\(received) / \(total)"
+        }
+        return "\(received) / 未知大小"
     }
 
     private func reloadDownloads() {
@@ -1463,8 +1579,17 @@ struct HistoryAndDownloadsSheetView: View {
             downloads = []
             return
         }
+        let activePaths = Set(downloadManager.activeDownloads.map {
+            $0.destinationURL.standardizedFileURL.path
+        })
         var items: [DownloadedFileEntry] = []
         for u in urls {
+            if activePaths.contains(u.standardizedFileURL.path) {
+                continue
+            }
+            if u.pathExtension.lowercased() == "wkdownload" {
+                continue
+            }
             let vals = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             items.append(DownloadedFileEntry(
                 id: u.lastPathComponent,

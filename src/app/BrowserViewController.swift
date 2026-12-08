@@ -381,7 +381,8 @@ final class BrowserViewController: UIViewController,
     var webViews: [String: WKWebView] = [:]
     private var kvoTokens: [String: [NSKeyValueObservation]] = [:]
     var popupOpenerTabIds: [String: String] = [:]
-    var downloadDestinations: [ObjectIdentifier: URL] = [:]
+    var pendingDownloadConfirmations: [() -> Void] = []
+    var isPresentingDownloadConfirmation: Bool = false
     var pendingScrollRestoreRatio: [String: Double] = [:]
     struct WebErrorDedupRecord {
         let host: String
@@ -824,6 +825,9 @@ final class BrowserViewController: UIViewController,
         }
         addressBar.onTapTranslate = { [weak self] in
             self?.togglePageTranslationOnCurrentTab()
+        }
+        addressBar.onTapDownloads = { [weak self] in
+            self?.presentHistoryAndDownloads(initialTab: 1)
         }
         addressBar.onSelectTranslateMode = { [weak self] mode in
             self?.switchPageTranslationModeOnCurrentTab(to: mode)
@@ -1549,7 +1553,8 @@ final class BrowserViewController: UIViewController,
                 canGoForward: false,
                 isLoading: false,
                 progress: 0,
-                tabCount: max(1, spaceTabs.count)
+                tabCount: max(1, spaceTabs.count),
+                hasActiveDownloads: DownloadManager.shared.hasActiveDownloads
             )
             return
         }
@@ -1578,7 +1583,8 @@ final class BrowserViewController: UIViewController,
             translateMode: activeMode,
             translateProvider: config.effectiveTranslateProvider,
             isLockdownActive: isLockdownActive,
-            hasCustomSitePolicy: hasCustomSitePolicy
+            hasCustomSitePolicy: hasCustomSitePolicy,
+            hasActiveDownloads: DownloadManager.shared.hasActiveDownloads
         )
     }
 

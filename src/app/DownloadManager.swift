@@ -52,7 +52,7 @@ final class DownloadManager: NSObject, ObservableObject {
         destinationURL: URL,
         expectedBytes: Int64
     ) {
-        assertMain {
+        assertMain { [self] in
             let key = ObjectIdentifier(download)
             cancelledKeys.remove(key)
             if let existing = entries.removeValue(forKey: key) {
@@ -90,7 +90,7 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func cancelDownload(id: UUID) {
-        assertMain {
+        assertMain { [self] in
             guard let idx = backingDownloads.firstIndex(where: { $0.id == id }) else { return }
             let item = backingDownloads.remove(at: idx)
             let key = ObjectIdentifier(item.download)
@@ -148,7 +148,7 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func clearCompletionToast() {
-        assertMain {
+        assertMain { [self] in
             toastToken &+= 1
             completionToastMessage = nil
         }

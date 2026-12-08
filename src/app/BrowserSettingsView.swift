@@ -1520,27 +1520,35 @@ struct HistoryAndDownloadsSheetView: View {
                         ProgressView()
                             .scaleEffect(0.8)
                         Text("正在接收数据…")
-                            .font(.system(size: 11.5))
-                            .foregroundColor(.secondary)
-                    }
-                }
-
-                HStack(spacing: 6) {
-                    Text(formattedProgressBytes(item))
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.secondary)
-                    if !item.sourceDomain.isEmpty && item.sourceDomain != "未知来源" {
-                        Text("· \(item.sourceDomain)")
-                            .font(.system(size: 11.5))
+                            .font(.caption)
                             .foregroundColor(.secondary)
                             .lineLimit(1)
                     }
-                    Spacer()
-                    if item.expectedBytes > 0, let p = item.progress {
-                        Text("\(Int((p * 100).rounded()))%")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundColor(.blue)
+                }
+
+                HStack(spacing: 8) {
+                    Text(formattedProgressBytes(item))
+                        .font(.caption.monospacedDigit())
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Spacer(minLength: 8)
+                    HStack(spacing: 8) {
+                        Text(formattedDownloadSpeed(item.bytesPerSecond))
+                            .font(.caption.monospacedDigit())
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                        if item.expectedBytes > 0, let p = item.progress {
+                            Text("\(Int((p * 100).rounded()))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundColor(.blue)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .frame(minWidth: 34, alignment: .trailing)
+                        }
                     }
+                    .layoutPriority(1)
                 }
             }
 
@@ -1566,7 +1574,16 @@ struct HistoryAndDownloadsSheetView: View {
             let total = ByteCountFormatter.string(fromByteCount: item.expectedBytes, countStyle: .file)
             return "\(received) / \(total)"
         }
-        return "\(received) / 未知大小"
+        return received
+    }
+
+    private func formattedDownloadSpeed(_ bytesPerSecond: Double) -> String {
+        guard bytesPerSecond > 0 else { return "--" }
+        let rounded = Int64(bytesPerSecond.rounded())
+        if rounded < 1000 {
+            return "\(max(1, rounded)) B/s"
+        }
+        return "\(ByteCountFormatter.string(fromByteCount: rounded, countStyle: .file))/s"
     }
 
     private func reloadDownloads() {

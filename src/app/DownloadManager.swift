@@ -10,6 +10,7 @@ struct ActiveDownloadItem: Identifiable {
     var receivedBytes: Int64
     var expectedBytes: Int64
     var progress: Double?
+    var bytesPerSecond: Double = 0
     let download: WKDownload
 }
 
@@ -28,6 +29,7 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private var backingDownloads: [ActiveDownloadItem] = []
     private var entries: [ObjectIdentifier: Entry] = [:]
+    private var speedSamples: [ObjectIdentifier: (timestamp: CFTimeInterval, bytes: Int64)] = [:]
     private var cancelledKeys: Set<ObjectIdentifier> = []
     private var lastPublishUptime: TimeInterval = 0
     private var pendingThrottleWorkItem: DispatchWorkItem?
@@ -70,6 +72,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 receivedBytes: 0,
                 expectedBytes: normalizedExpected,
                 progress: initialProgress,
+                bytesPerSecond: 0,
                 download: download
             )
 
@@ -84,6 +87,7 @@ final class DownloadManager: NSObject, ObservableObject {
             }
 
             entries[key] = Entry(item: item, observations: [obsCompleted, obsTotal])
+            speedSamples[key] = (timestamp: ProcessInfo.processInfo.systemUptime, bytes: 0)
             backingDownloads.insert(item, at: 0)
             publishImmediateState()
         }
@@ -94,6 +98,7 @@ final class DownloadManager: NSObject, ObservableObject {
             guard let idx = backingDownloads.firstIndex(where: { $0.id == id }) else { return }
             let item = backingDownloads.remove(at: idx)
             let key = ObjectIdentifier(item.download)
+            speedSamples.removeValue(forKey: key)
             if let entry = entries.removeValue(forKey: key) {
                 entry.observations.forEach { $0.invalidate() }
             }
@@ -155,6 +160,7 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     private func removeEntry(forKey key: ObjectIdentifier) -> ActiveDownloadItem? {
+        speedSamples.removeValue(forKey: key)
         guard let entry = entries.removeValue(forKey: key) else { return nil }
         entry.observations.forEach { $0.invalidate() }
         backingDownloads.removeAll { $0.id == entry.item.id }
@@ -212,10 +218,37 @@ final class DownloadManager: NSObject, ObservableObject {
         }
     }
 
+    private func updateSmoothedSpeeds(at now: CFTimeInterval) {
+        for idx in backingDownloads.indices {
+            let item = backingDownloads[idx]
+            let key = ObjectIdentifier(item.download)
+            guard let prevSample = speedSamples[key] else {
+                speedSamples[key] = (timestamp: now, bytes: item.receivedBytes)
+                continue
+            }
+            let dt = now - prevSample.timestamp
+            guard dt >= 0.25 else { continue }
+            let deltaBytes = item.receivedBytes - prevSample.bytes
+            if deltaBytes >= 0 {
+                let instant = Double(deltaBytes) / dt
+                let prevSpeed = item.bytesPerSecond
+                let smoothed = prevSpeed > 0 ? (prevSpeed * 0.7 + instant * 0.3) : instant
+                backingDownloads[idx].bytesPerSecond = smoothed
+                if var entry = entries[key] {
+                    entry.item.bytesPerSecond = smoothed
+                    entries[key] = entry
+                }
+            }
+            speedSamples[key] = (timestamp: now, bytes: item.receivedBytes)
+        }
+    }
+
     private func publishImmediateState() {
         pendingThrottleWorkItem?.cancel()
         pendingThrottleWorkItem = nil
-        lastPublishUptime = ProcessInfo.processInfo.systemUptime
+        let now = ProcessInfo.processInfo.systemUptime
+        updateSmoothedSpeeds(at: now)
+        lastPublishUptime = now
         activeDownloads = backingDownloads
         let nextHas = !backingDownloads.isEmpty
         if hasActiveDownloads != nextHas {

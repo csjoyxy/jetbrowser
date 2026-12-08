@@ -535,16 +535,28 @@ extension BrowserViewController {
         return (enabledForSite, host)
     }
 
+    private func setLowPowerModeWithLog(_ enabled: Bool, context: String) -> Bool {
+        var detail: NSString? = nil
+        let ok = JBSetLowPowerModeEnabledWithDetail(enabled, &detail)
+        let action = enabled ? "ON" : "OFF"
+        if ok {
+            JBLog("POWER", "Auto-LPM -> \(action) \(context) ok=true")
+        } else {
+            let errText = ((detail as String?) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            JBLog("POWER", "Auto-LPM -> \(action) \(context) ok=false err=\(errText.isEmpty ? "unknown" : errText)")
+        }
+        return ok
+    }
+
     func reconcileAutoLowPowerMode(immediateRestore: Bool = false, forceRestore: Bool = false) {
         let check = shouldEnableAutoLowPowerModeNow()
         if !forceRestore && check.needed {
             cancelPendingLowPowerRestore()
             if !ProcessInfo.processInfo.isLowPowerModeEnabled {
-                let ok = JBSetLowPowerModeEnabled(true)
+                let ok = setLowPowerModeWithLog(true, context: "host=\(check.host)")
                 if ok {
                     didBrowserEnableLowPowerMode = true
                 }
-                JBLog("POWER", "Auto-LPM -> ON host=\(check.host) ok=\(ok)")
             }
             return
         }
@@ -556,9 +568,8 @@ extension BrowserViewController {
 
         if immediateRestore {
             cancelPendingLowPowerRestore()
-            let ok = JBSetLowPowerModeEnabled(false)
+            _ = setLowPowerModeWithLog(false, context: "(immediate)")
             didBrowserEnableLowPowerMode = false
-            JBLog("POWER", "Auto-LPM -> OFF (immediate) ok=\(ok)")
             return
         }
 
@@ -577,9 +588,8 @@ extension BrowserViewController {
                   !self.shouldEnableAutoLowPowerModeNow().needed else {
                 return
             }
-            let ok = JBSetLowPowerModeEnabled(false)
+            _ = self.setLowPowerModeWithLog(false, context: "(restored)")
             self.didBrowserEnableLowPowerMode = false
-            JBLog("POWER", "Auto-LPM -> OFF (restored) ok=\(ok)")
         }
         pendingLowPowerRestoreWorkItem = work
 
@@ -589,9 +599,8 @@ extension BrowserViewController {
                 self.pendingLowPowerRestoreWorkItem?.cancel()
                 self.pendingLowPowerRestoreWorkItem = nil
                 if self.didBrowserEnableLowPowerMode && !self.shouldEnableAutoLowPowerModeNow().needed {
-                    let ok = JBSetLowPowerModeEnabled(false)
+                    _ = self.setLowPowerModeWithLog(false, context: "(bg_expire)")
                     self.didBrowserEnableLowPowerMode = false
-                    JBLog("POWER", "Auto-LPM -> OFF (bg_expire) ok=\(ok)")
                 }
                 if self.lowPowerRestoreBgTask != .invalid {
                     UIApplication.shared.endBackgroundTask(self.lowPowerRestoreBgTask)

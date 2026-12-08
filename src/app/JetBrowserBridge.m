@@ -2243,7 +2243,11 @@ void JBBridgeSetDefaultBrowser(
 
 // MARK: - Auto Low Power Mode (_CDBatterySaver Runtime Bridge)
 
-BOOL JBSetLowPowerModeEnabled(BOOL enabled) {
+BOOL JBSetLowPowerModeEnabledWithDetail(BOOL enabled, NSString * _Nullable * _Nullable outDetail) {
+    if (outDetail) {
+        *outDetail = nil;
+    }
+
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         dlopen("/System/Library/PrivateFrameworks/CoreDuet.framework/CoreDuet", RTLD_LAZY);
@@ -2251,17 +2255,26 @@ BOOL JBSetLowPowerModeEnabled(BOOL enabled) {
 
     Class cls = NSClassFromString(@"_CDBatterySaver");
     if (!cls) {
+        if (outDetail) {
+            *outDetail = @"class_missing";
+        }
         return NO;
     }
 
     SEL singletonSel = NSSelectorFromString(@"batterySaver");
     if (![cls respondsToSelector:singletonSel]) {
+        if (outDetail) {
+            *outDetail = @"selector_missing:batterySaver";
+        }
         return NO;
     }
 
     @try {
         id saver = ((id (*)(id, SEL))objc_msgSend)(cls, singletonSel);
         if (!saver) {
+            if (outDetail) {
+                *outDetail = @"singleton_nil";
+            }
             return NO;
         }
 
@@ -2275,6 +2288,18 @@ BOOL JBSetLowPowerModeEnabled(BOOL enabled) {
                 targetMode,
                 &err
             );
+            if (!ok && outDetail) {
+                if (err) {
+                    NSString *desc = err.localizedDescription ?: @"";
+                    NSString *raw = [NSString stringWithFormat:@"%@:%ld %@",
+                                     err.domain ?: @"unknown",
+                                     (long)err.code,
+                                     desc];
+                    *outDetail = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                } else {
+                    *outDetail = @"setPowerMode_returned_NO";
+                }
+            }
             return ok;
         }
 
@@ -2285,11 +2310,25 @@ BOOL JBSetLowPowerModeEnabled(BOOL enabled) {
                 fallbackSel,
                 targetMode
             );
+            if (ret != 0 && outDetail) {
+                *outDetail = [NSString stringWithFormat:@"setMode_ret=%ld", (long)ret];
+            }
             return (ret == 0);
         }
-    } @catch (__unused NSException *ex) {
+
+        if (outDetail) {
+            *outDetail = @"selector_missing:setPowerMode";
+        }
+    } @catch (NSException *ex) {
+        if (outDetail) {
+            *outDetail = [NSString stringWithFormat:@"exception:%@", ex.name ?: @"unknown"];
+        }
         return NO;
     }
     return NO;
+}
+
+BOOL JBSetLowPowerModeEnabled(BOOL enabled) {
+    return JBSetLowPowerModeEnabledWithDetail(enabled, NULL);
 }
 

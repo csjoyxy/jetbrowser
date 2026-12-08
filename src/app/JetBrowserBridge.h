@@ -84,5 +84,6 @@ FOUNDATION_EXPORT void JBBridgeSetDefaultBrowser(
 
 // Auto Low Power Mode via private _CDBatterySaver (runtime dlopen, zero static link)
 FOUNDATION_EXPORT BOOL JBSetLowPowerModeEnabled(BOOL enabled);
+FOUNDATION_EXPORT BOOL JBSetLowPowerModeEnabledWithDetail(BOOL enabled, NSString * _Nullable * _Nullable outDetail);
 
 NS_ASSUME_NONNULL_END

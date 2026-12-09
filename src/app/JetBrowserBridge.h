@@ -40,6 +40,10 @@ FOUNDATION_EXPORT void JBBridgeTrimWebViewMemory(WKWebView * _Nullable webView,
 FOUNDATION_EXPORT NSInteger JBBridgeForceCloseAndReapWebView(WKWebView * _Nullable webView,
                                                              NSArray<NSNumber *> *protectedPIDs,
                                                              BOOL flushSharedPool);
+FOUNDATION_EXPORT NSArray<NSNumber *> *JBBridgeForceCloseWebViewReturningVictimPIDs(WKWebView * _Nullable webView,
+                                                                                    BOOL flushSharedPool);
+FOUNDATION_EXPORT void JBBridgeReapWebContentPIDsAsync(NSArray<NSNumber *> *victimPIDs,
+                                                       NSArray<NSNumber *> *protectedPIDs);
 FOUNDATION_EXPORT void JBBridgeReleaseMallocPressure(void);
 FOUNDATION_EXPORT void JBBridgeReleaseHostMemory(void);
 FOUNDATION_EXPORT NSInteger JBBridgeCurrentProcessFootprintMB(void);

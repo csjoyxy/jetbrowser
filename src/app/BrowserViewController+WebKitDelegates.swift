@@ -269,7 +269,7 @@ extension BrowserViewController:
             req.setValue(ua, forHTTPHeaderField: "User-Agent")
         }
 
-        WebCompatEngine.cssFetchSession.dataTask(with: req) { [weak webView] data, response, error in
+        let task = WebCompatEngine.cssFetchSession.dataTask(with: req) { [weak webView] data, response, error in
             guard let webView = webView else { return }
             var cssPayloadLit = "null"
             if error == nil,
@@ -297,7 +297,9 @@ extension BrowserViewController:
                 }
             }
             deliverResult(webView, cssPayloadLit)
-        }.resume()
+        }
+        task.taskDescription = pageIsPrivate ? "priv" : "pub"
+        task.resume()
     }
 
     // MARK: - WKNavigationDelegate & WKDownloadDelegate
@@ -352,6 +354,10 @@ extension BrowserViewController:
             JBBridgeApplyWebpageLockdownPreference(preferences, enforceLockdown)
 
             if (navigationAction.targetFrame?.isMainFrame ?? true) && (scheme == "http" || scheme == "https") {
+                let desiredUA = WebCompatEngine.customUserAgentString(for: uaMode)
+                if webView.customUserAgent != desiredUA {
+                    webView.customUserAgent = desiredUA
+                }
                 let targetHost = JBURLHelper.hostKey(url.absoluteString)
                 let curHost = JBURLHelper.hostKey(webView.url?.absoluteString)
                 if !targetHost.isEmpty && targetHost != curHost {
@@ -481,48 +487,75 @@ extension BrowserViewController:
                 return
             }
 
-            var presenter: UIViewController = self
-            while let presented = presenter.presentedViewController, !presented.isBeingDismissed {
-                presenter = presented
-            }
-            if presenter is UIAlertController || presenter.isBeingDismissed || presenter.presentedViewController != nil {
-                destGuard.invoke(nil)
-                releaseQueueAfterDismiss()
-                return
-            }
-
-            let alert = UIAlertController(
-                title: "下载文件",
-                message: "文件名：\(displayFilename)\n预估大小：\(sizeText)\n来源域名：\(sourceDomain)",
-                preferredStyle: .alert
-            )
-            alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in
-                destGuard.invoke(nil)
-                releaseQueueAfterDismiss()
-            })
-            alert.addAction(UIAlertAction(title: "下载", style: .default) { [weak self] _ in
-                guard let self = self else {
+            func attemptPresent(remainingRetries: Int) {
+                guard self.view.window != nil else {
                     destGuard.invoke(nil)
+                    self.isPresentingDownloadConfirmation = false
+                    self.drainPendingDownloadConfirmations()
                     return
                 }
-                let destURL = self.makeUniqueDownloadDestinationURL(suggestedFilename: displayFilename)
-                DownloadManager.shared.startDownload(
-                    download,
-                    filename: destURL.lastPathComponent,
-                    sourceDomain: sourceDomain,
-                    destinationURL: destURL,
-                    expectedBytes: expectedLength
+
+                var presenter: UIViewController = self
+                while let presented = presenter.presentedViewController, !presented.isBeingDismissed {
+                    presenter = presented
+                }
+                if presenter is UIAlertController || presenter.isBeingDismissed || presenter.presentedViewController != nil {
+                    if remainingRetries > 0 {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                            guard self != nil else {
+                                destGuard.invoke(nil)
+                                return
+                            }
+                            attemptPresent(remainingRetries: remainingRetries - 1)
+                        }
+                        return
+                    }
+                    destGuard.invoke(nil)
+                    JBToastBanner.show(
+                        in: self.view,
+                        message: "当前弹窗未关闭，已跳过下载：\(displayFilename)",
+                        symbol: "exclamationmark.triangle.fill",
+                        tint: .systemOrange
+                    )
+                    releaseQueueAfterDismiss()
+                    return
+                }
+
+                let alert = UIAlertController(
+                    title: "下载文件",
+                    message: "文件名：\(displayFilename)\n预估大小：\(sizeText)\n来源域名：\(sourceDomain)",
+                    preferredStyle: .alert
                 )
-                destGuard.invoke(destURL)
-                JBToastBanner.show(
-                    in: self.view,
-                    message: "开始下载：\(destURL.lastPathComponent)",
-                    symbol: "arrow.down.circle.fill",
-                    duration: 1.5
-                )
-                releaseQueueAfterDismiss()
-            })
-            presenter.present(alert, animated: true)
+                alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in
+                    destGuard.invoke(nil)
+                    releaseQueueAfterDismiss()
+                })
+                alert.addAction(UIAlertAction(title: "下载", style: .default) { [weak self] _ in
+                    guard let self = self else {
+                        destGuard.invoke(nil)
+                        return
+                    }
+                    let destURL = self.makeUniqueDownloadDestinationURL(suggestedFilename: displayFilename)
+                    DownloadManager.shared.startDownload(
+                        download,
+                        filename: destURL.lastPathComponent,
+                        sourceDomain: sourceDomain,
+                        destinationURL: destURL,
+                        expectedBytes: expectedLength
+                    )
+                    destGuard.invoke(destURL)
+                    JBToastBanner.show(
+                        in: self.view,
+                        message: "开始下载：\(destURL.lastPathComponent)",
+                        symbol: "arrow.down.circle.fill",
+                        duration: 1.5
+                    )
+                    releaseQueueAfterDismiss()
+                })
+                presenter.present(alert, animated: true)
+            }
+
+            attemptPresent(remainingRetries: 12)
         }
     }
 

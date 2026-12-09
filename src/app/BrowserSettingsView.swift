@@ -48,37 +48,76 @@ final class BrowserSettingsBridgeModel: ObservableObject {
         return ("默认锁定 · 例外放行 \(whitelistedDomains.count) 站", .orange)
     }
 
+    private var cachedSystemDomains: Set<String> = []
+    private var diagnosticsGeneration: UInt64 = 0
+    private var debouncedTextCommitWorkItem: DispatchWorkItem?
+
     init(
         config: BrowserConfig,
-        unlockedWebKitCount: Int
+        unlockedWebKitCount: Int,
+        initialWhitelistedDomains: [String] = [],
+        initialSystemLockdownOn: Bool = false,
+        initialBypassMarkerFound: Bool = false
     ) {
         self.config = config
         self.unlockedWebKitCount = unlockedWebKitCount
+        self.systemLockdownOn = initialSystemLockdownOn
+        self.bypassMarkerFound = initialBypassMarkerFound
+        self.processExemptActive = (JBLockdownPolicy.normalizeGlobal(config.lockdownGlobalPolicy) == JBLockdownPolicy.exempt)
+        self.cachedSystemDomains = Set(initialWhitelistedDomains.map { $0.lowercased() }.filter { !$0.isEmpty })
+        self.whitelistedDomains = Self.mergedDomains(system: self.cachedSystemDomains, custom: config.effectiveCustomWhitelist)
         refreshSystemDiagnostics()
     }
 
-    func refreshSystemDiagnostics() {
-        systemLockdownOn = JBBridgeIsSystemLockdownModeEnabled()
-        bypassMarkerFound = JBBridgeIsLockdownBypassIgnored()
-        let mode = JBLockdownPolicy.bridgeOverrideMode(for: config.lockdownGlobalPolicy)
-        processExemptActive = JBBridgeSyncProcessLockdownState(mode)
-        let sysDomains = JBBridgeLoadLockdownWhitelistedDomains()
-        var merged = Set(sysDomains.map { $0.lowercased() }.filter { !$0.isEmpty })
-        for dom in config.effectiveCustomWhitelist {
+    deinit {
+        debouncedTextCommitWorkItem?.cancel()
+    }
+
+    private static func mergedDomains(system: Set<String>, custom: [String]) -> [String] {
+        var merged = system
+        for dom in custom {
             let norm = JBLockdownPolicy.normalizeDomainEntry(dom)
             if !norm.isEmpty {
                 merged.insert(norm)
             }
         }
-        whitelistedDomains = merged.sorted()
+        return merged.sorted()
+    }
 
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+    func refreshSystemDiagnostics(reloadSystemDomains: Bool = true, completion: (() -> Void)? = nil) {
+        processExemptActive = (JBLockdownPolicy.normalizeGlobal(config.lockdownGlobalPolicy) == JBLockdownPolicy.exempt)
+        whitelistedDomains = Self.mergedDomains(system: cachedSystemDomains, custom: config.effectiveCustomWhitelist)
+
+        diagnosticsGeneration &+= 1
+        let gen = diagnosticsGeneration
+
+        BrowserViewController.lockdownIOQueue.async { [weak self] in
+            let sysLockdown = JBBridgeIsSystemLockdownModeEnabled()
+            let bypassMarker = JBBridgeIsLockdownBypassIgnored()
+            let loadedSys: Set<String>? = reloadSystemDomains
+                ? Set(JBBridgeLoadLockdownWhitelistedDomains().map { $0.lowercased() }.filter { !$0.isEmpty })
+                : nil
+            if let loadedSys = loadedSys {
+                UserDefaults.standard.set(loadedSys.sorted(), forKey: BrowserViewController.cachedSystemLockdownDomainsKey)
+            }
             let defID = JBBridgeCurrentDefaultBrowserBundleID()
             var code: Int32 = -1
             _ = JBBridgeRunJetBrowserCtl(["--probe"], &code)
-            DispatchQueue.main.async {
-                self?.currentDefaultBrowserID = defID
-                self?.rootHelperOK = (code == 0)
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.diagnosticsGeneration == gen else { return }
+                self.systemLockdownOn = sysLockdown
+                self.bypassMarkerFound = bypassMarker
+                if let loadedSys = loadedSys {
+                    self.cachedSystemDomains = loadedSys
+                }
+                self.whitelistedDomains = Self.mergedDomains(
+                    system: self.cachedSystemDomains,
+                    custom: self.config.effectiveCustomWhitelist
+                )
+                self.currentDefaultBrowserID = defID
+                self.rootHelperOK = (code == 0)
+                completion?()
             }
         }
     }
@@ -90,10 +129,10 @@ final class BrowserSettingsBridgeModel: ObservableObject {
             return
         }
         newWhitelistDomainInput = ""
-        let dbOK = JBBridgeSetDomainLockdownWhitelisted(domain, true)
         var custom = Set(config.effectiveCustomWhitelist.map { JBLockdownPolicy.normalizeDomainEntry($0) }.filter { !$0.isEmpty })
         custom.insert(domain)
         config.customLockdownWhitelist = Array(custom).sorted()
+        cachedSystemDomains.insert(domain)
 
         var ov = config.siteOverrides[domain] ?? SitePolicyOverride()
         if ov.lockdownMode == JBLockdownPolicy.enforce {
@@ -101,24 +140,33 @@ final class BrowserSettingsBridgeModel: ObservableObject {
             config.siteOverrides[domain] = ov.isDefault ? nil : ov
         }
         commitChange()
-        onLockdownWhitelistChanged?()
-        statusToast = dbOK
-            ? "已将 \(domain) 加入锁定模式例外白名单（已同步安全模式 App 数据库）"
-            : "已将 \(domain) 加入 JetBrowser 本地例外白名单"
+        statusToast = "已将 \(domain) 加入锁定模式例外白名单（正在后台同步安全模式数据库…）"
+
+        BrowserViewController.lockdownIOQueue.async { [weak self] in
+            let dbOK = JBBridgeSetDomainLockdownWhitelisted(domain, true)
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.statusToast = dbOK
+                    ? "已将 \(domain) 加入锁定模式例外白名单（已同步安全模式 App 数据库）"
+                    : "已将 \(domain) 加入 JetBrowser 本地例外白名单"
+                self.refreshSystemDiagnostics(reloadSystemDomains: true) { [weak self] in
+                    self?.onLockdownWhitelistChanged?()
+                }
+            }
+        }
     }
 
     func removeWhitelistDomain(_ domain: String) {
         let clean = JBLockdownPolicy.normalizeDomainEntry(domain)
         let target = clean.isEmpty ? domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : clean
         guard !target.isEmpty else { return }
-        _ = JBBridgeSetDomainLockdownWhitelisted(domain, false)
-        if target != domain {
-            _ = JBBridgeSetDomainLockdownWhitelisted(target, false)
-        }
         var custom = Set(config.effectiveCustomWhitelist.map { JBLockdownPolicy.normalizeDomainEntry($0) }.filter { !$0.isEmpty })
         custom.remove(target)
         custom.remove(domain.lowercased())
         config.customLockdownWhitelist = Array(custom).sorted()
+        cachedSystemDomains.remove(target)
+        cachedSystemDomains.remove("www." + target)
+        cachedSystemDomains.remove(domain.lowercased())
 
         for key in [target, domain.lowercased()] {
             if var ov = config.siteOverrides[key], ov.lockdownMode == JBLockdownPolicy.exempt {
@@ -127,21 +175,42 @@ final class BrowserSettingsBridgeModel: ObservableObject {
             }
         }
         commitChange()
-        onLockdownWhitelistChanged?()
         statusToast = "已将 \(target) 移出白名单（恢复默认锁定模式防护）"
+
+        BrowserViewController.lockdownIOQueue.async { [weak self] in
+            _ = JBBridgeSetDomainLockdownWhitelisted(domain, false)
+            if target != domain {
+                _ = JBBridgeSetDomainLockdownWhitelisted(target, false)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.refreshSystemDiagnostics(reloadSystemDomains: true) { [weak self] in
+                    self?.onLockdownWhitelistChanged?()
+                }
+            }
+        }
     }
 
     func setSelfAppBypass(_ enabled: Bool) {
-        let ok = JBBridgeSetSelfLockdownBypassIgnored(enabled)
-        refreshSystemDiagnostics()
-        if ok {
-            statusToast = enabled
-                ? "已写入 JetBrowser 应用白名单标记（与安全模式白名单 App 双向同步）"
-                : "已移除应用级白名单标记（恢复按网站白名单精准豁免）"
-        } else {
-            statusToast = "写入容器白名单标记失败，请检查容器权限"
+        bypassMarkerFound = enabled
+        statusToast = enabled ? "正在写入容器白名单标记…" : "正在移除容器白名单标记…"
+        BrowserViewController.lockdownIOQueue.async { [weak self] in
+            let ok = JBBridgeSetSelfLockdownBypassIgnored(enabled)
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                if ok {
+                    self.statusToast = enabled
+                        ? "已写入 JetBrowser 应用白名单标记（与安全模式白名单 App 双向同步）"
+                        : "已移除应用级白名单标记（恢复按网站白名单精准豁免）"
+                } else {
+                    self.bypassMarkerFound = !enabled
+                    self.statusToast = "写入容器白名单标记失败，请检查容器权限"
+                }
+                self.refreshSystemDiagnostics(reloadSystemDomains: false) { [weak self] in
+                    self?.onLockdownWhitelistChanged?()
+                }
+            }
         }
-        onLockdownWhitelistChanged?()
     }
 
     func switchDefaultBrowser(to bundleID: String) {
@@ -158,14 +227,37 @@ final class BrowserSettingsBridgeModel: ObservableObject {
     }
 
     func commitChange() {
+        debouncedTextCommitWorkItem?.cancel()
+        debouncedTextCommitWorkItem = nil
         config.save()
-        refreshSystemDiagnostics()
+        processExemptActive = (JBLockdownPolicy.normalizeGlobal(config.lockdownGlobalPolicy) == JBLockdownPolicy.exempt)
+        whitelistedDomains = Self.mergedDomains(system: cachedSystemDomains, custom: config.effectiveCustomWhitelist)
+        onApplyConfig?(config)
+    }
+
+    func commitTextChangeDebounced() {
+        debouncedTextCommitWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.debouncedTextCommitWorkItem = nil
+            self.config.save()
+            self.onApplyConfig?(self.config)
+        }
+        debouncedTextCommitWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+    }
+
+    func flushPendingTextCommit() {
+        guard let work = debouncedTextCommitWorkItem else { return }
+        work.cancel()
+        debouncedTextCommitWorkItem = nil
+        config.save()
         onApplyConfig?(config)
     }
 
     func testTranslationChannel() {
         guard !isTestingTranslation else { return }
-        commitChange()
+        flushPendingTextCommit()
         isTestingTranslation = true
         statusToast = "正在测试「\(config.effectiveTranslateProvider.shortTitle)」连通性…"
         PageTranslationEngine.shared.probeConnectivity(config: config) { [weak self] result in
@@ -302,7 +394,7 @@ struct BrowserSettingsSheetView: View {
                         TextField("自定义模板（用 %s 代表关键词）", text: $model.config.customSearchTemplate)
                             .autocapitalization(.none)
                             .disableAutocorrection(true)
-                            .onChange(of: model.config.customSearchTemplate) { _ in model.commitChange() }
+                            .onChange(of: model.config.customSearchTemplate) { _ in model.commitTextChangeDebounced() }
                     }
 
                     Picker("外观模式", selection: $model.config.appearanceMode) {
@@ -352,7 +444,7 @@ struct BrowserSettingsSheetView: View {
                                     get: { model.config.translateOpenAIBaseURL ?? "https://api.openai.com/v1" },
                                     set: { val in
                                         model.config.translateOpenAIBaseURL = val
-                                        model.commitChange()
+                                        model.commitTextChangeDebounced()
                                     }
                                 )
                             )
@@ -371,7 +463,7 @@ struct BrowserSettingsSheetView: View {
                                     get: { model.config.translateOpenAIKey ?? "" },
                                     set: { val in
                                         model.config.translateOpenAIKey = val
-                                        model.commitChange()
+                                        model.commitTextChangeDebounced()
                                     }
                                 )
                             )
@@ -390,7 +482,7 @@ struct BrowserSettingsSheetView: View {
                                     get: { model.config.translateOpenAIModel ?? "gpt-4o-mini" },
                                     set: { val in
                                         model.config.translateOpenAIModel = val
-                                        model.commitChange()
+                                        model.commitTextChangeDebounced()
                                     }
                                 )
                             )
@@ -477,8 +569,9 @@ struct BrowserSettingsSheetView: View {
                             Text("锁定模式例外白名单")
                             Spacer()
                             Button {
-                                model.refreshSystemDiagnostics()
-                                model.onLockdownWhitelistChanged?()
+                                model.refreshSystemDiagnostics(reloadSystemDomains: true) {
+                                    model.onLockdownWhitelistChanged?()
+                                }
                             } label: {
                                 HStack(spacing: 4) {
                                     Text("点击扫描同步")
@@ -661,8 +754,14 @@ struct BrowserSettingsSheetView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成", action: onDismiss)
+                    Button("完成") {
+                        model.flushPendingTextCommit()
+                        onDismiss()
+                    }
                 }
+            }
+            .onDisappear {
+                model.flushPendingTextCommit()
             }
             .sheet(isPresented: $showLogSheet) {
                 DiagnosticLogViewerSheet(logText: $logText)
@@ -760,6 +859,7 @@ struct BookmarkHubSheetView: View {
     @State private var items: [BookmarkNode] = []
     @State private var syncSettings: GitHubSyncSettings = BookmarkSyncEngine.shared.syncSettings
     @State private var isSyncing: Bool = BookmarkSyncEngine.shared.isSyncing
+    @State private var isImportingSafari: Bool = false
     @State private var bannerMessage: String = ""
 
     @State private var showAddBookmark = false
@@ -959,8 +1059,12 @@ struct BookmarkHubSheetView: View {
 
                 Section(header: Text("本机 Safari 一键迁移与本地导入导出")) {
                     Button(action: runSafariImport) {
-                        Label("一键导入本机 Safari 书签 (Bookmarks.db)", systemImage: "safari.fill")
+                        Label(
+                            isImportingSafari ? "正在导入本机 Safari 书签…" : "一键导入本机 Safari 书签 (Bookmarks.db)",
+                            systemImage: "safari.fill"
+                        )
                     }
+                    .disabled(isImportingSafari)
                     Button(action: onRequestImportLocalFile) {
                         Label("从本地文件导入 (.html / .xbel / .json)", systemImage: "square.and.arrow.down")
                     }
@@ -1030,12 +1134,18 @@ struct BookmarkHubSheetView: View {
     }
 
     private func runSafariImport() {
-        switch BookmarkSyncEngine.shared.importSystemSafariBookmarks() {
-        case .success(let cnt):
-            bannerMessage = "成功从系统 Safari 导入 \(cnt) 条书签（已去重合并）"
-            refreshList()
-        case .failure(let err):
-            bannerMessage = err.localizedDescription
+        guard !isImportingSafari else { return }
+        isImportingSafari = true
+        bannerMessage = "正在后台读取本机 Safari 书签库…"
+        BookmarkSyncEngine.shared.importSystemSafariBookmarksAsync { result in
+            isImportingSafari = false
+            switch result {
+            case .success(let cnt):
+                bannerMessage = "成功从系统 Safari 导入 \(cnt) 条书签（已去重合并）"
+                refreshList()
+            case .failure(let err):
+                bannerMessage = err.localizedDescription
+            }
         }
     }
 }

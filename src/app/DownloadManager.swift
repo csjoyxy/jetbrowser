@@ -30,7 +30,9 @@ final class DownloadManager: NSObject, ObservableObject {
     private var backingDownloads: [ActiveDownloadItem] = []
     private var entries: [ObjectIdentifier: Entry] = [:]
     private var speedSamples: [ObjectIdentifier: (timestamp: CFTimeInterval, bytes: Int64)] = [:]
-    private var cancelledKeys: Set<ObjectIdentifier> = []
+    private var cancelledKeys: [ObjectIdentifier: UInt64] = [:]
+    private var cancelTokenSeq: UInt64 = 0
+    private var cancellingPaths: [String: UInt64] = [:]
     private var lastPublishUptime: TimeInterval = 0
     private var pendingThrottleWorkItem: DispatchWorkItem?
     private var toastToken: UInt64 = 0
@@ -42,6 +44,9 @@ final class DownloadManager: NSObject, ObservableObject {
 
     func isDestinationPathReserved(_ candidatePath: String) -> Bool {
         let stdCandidate = URL(fileURLWithPath: candidatePath).standardizedFileURL.path
+        if cancellingPaths[stdCandidate] != nil {
+            return true
+        }
         return backingDownloads.contains {
             $0.destinationURL.standardizedFileURL.path == stdCandidate
         }
@@ -56,7 +61,7 @@ final class DownloadManager: NSObject, ObservableObject {
     ) {
         assertMain { [self] in
             let key = ObjectIdentifier(download)
-            cancelledKeys.remove(key)
+            cancelledKeys.removeValue(forKey: key)
             if let existing = entries.removeValue(forKey: key) {
                 existing.observations.forEach { $0.invalidate() }
                 backingDownloads.removeAll { $0.id == existing.item.id }
@@ -105,19 +110,38 @@ final class DownloadManager: NSObject, ObservableObject {
             if cancelledKeys.count >= 64 {
                 cancelledKeys.removeAll()
             }
-            cancelledKeys.insert(key)
+            cancelTokenSeq &+= 1
+            let token = cancelTokenSeq
+            cancelledKeys[key] = token
             DispatchQueue.main.asyncAfter(deadline: .now() + 10.0) { [weak self] in
-                self?.cancelledKeys.remove(key)
+                guard let self = self, self.cancelledKeys[key] == token else { return }
+                self.cancelledKeys.removeValue(forKey: key)
             }
             let destURL = item.destinationURL
+            let stdPath = destURL.standardizedFileURL.path
+            cancellingPaths[stdPath] = token
             publishImmediateState()
 
-            item.download.cancel { _ in
-                DispatchQueue.main.async {
+            let releaseCancelledPath: () -> Void = { [weak self] in
+                guard let self = self, self.cancellingPaths[stdPath] == token else { return }
+                let stillActive = self.backingDownloads.contains {
+                    $0.destinationURL.standardizedFileURL.path == stdPath
+                }
+                if !stillActive {
                     try? FileManager.default.removeItem(at: destURL)
                 }
+                self.cancellingPaths.removeValue(forKey: stdPath)
             }
+
             try? FileManager.default.removeItem(at: destURL)
+            item.download.cancel { _ in
+                DispatchQueue.main.async {
+                    releaseCancelledPath()
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) {
+                releaseCancelledPath()
+            }
             JBLog("DOWNLOAD", "Cancelled \(item.filename)")
         }
     }
@@ -126,7 +150,7 @@ final class DownloadManager: NSObject, ObservableObject {
     func completeDownload(_ download: WKDownload) -> ActiveDownloadItem? {
         assertMainSync {
             let key = ObjectIdentifier(download)
-            cancelledKeys.remove(key)
+            cancelledKeys.removeValue(forKey: key)
             guard let removed = removeEntry(forKey: key) else { return nil }
             downloadsListVersion &+= 1
             publishImmediateState()
@@ -140,7 +164,7 @@ final class DownloadManager: NSObject, ObservableObject {
     func failDownload(_ download: WKDownload) -> (item: ActiveDownloadItem?, wasUserCancelled: Bool) {
         assertMainSync {
             let key = ObjectIdentifier(download)
-            if cancelledKeys.remove(key) != nil {
+            if cancelledKeys.removeValue(forKey: key) != nil {
                 _ = removeEntry(forKey: key)
                 return (nil, true)
             }

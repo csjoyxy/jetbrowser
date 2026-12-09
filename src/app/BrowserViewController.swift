@@ -402,9 +402,16 @@ final class BrowserViewController: UIViewController,
     var warmedStoreNetPIDs: [ObjectIdentifier: pid_t] = [:]
     private var tabLoadGeneration: [String: UInt64] = [:]
 
+    static let lockdownIOQueue = DispatchQueue(label: "com.lili.jetbrowser.lockdown.io", qos: .utility)
+    static let cachedSystemLockdownDomainsKey = "jb_cached_sys_lockdown_domains_v1"
+
     private var unlockedWebKitFeaturesCount: Int = 0
     var systemLockdownEnabled: Bool = false
     var lockdownAppBypassIgnored: Bool = false
+    var cachedSystemLockdownDomains: Set<String> = Set(
+        UserDefaults.standard.stringArray(forKey: "jb_cached_sys_lockdown_domains_v1") ?? []
+    )
+    var lockdownRefreshGeneration: UInt64 = 0
     var lockdownWhitelistedDomains: Set<String> = []
     var lastLoggedLockdownSignature: String? = nil
     var lastUserTouchTime: TimeInterval = 0
@@ -726,11 +733,15 @@ final class BrowserViewController: UIViewController,
         }
         startPageView.onTapImportSafari = { [weak self] in
             guard let self = self else { return }
-            switch BookmarkSyncEngine.shared.importSystemSafariBookmarks() {
-            case .success(let cnt):
-                JBToastBanner.show(in: self.view, message: "已从 Safari 导入 \(cnt) 条书签", symbol: "safari.fill")
-            case .failure(let err):
-                JBToastBanner.show(in: self.view, message: err.localizedDescription, symbol: "exclamationmark.triangle.fill")
+            JBToastBanner.show(in: self.view, message: "正在导入本机 Safari 书签…", symbol: "safari.fill")
+            BookmarkSyncEngine.shared.importSystemSafariBookmarksAsync { [weak self] result in
+                guard let self = self else { return }
+                switch result {
+                case .success(let cnt):
+                    JBToastBanner.show(in: self.view, message: "已从 Safari 导入 \(cnt) 条书签", symbol: "safari.fill")
+                case .failure(let err):
+                    JBToastBanner.show(in: self.view, message: err.localizedDescription, symbol: "exclamationmark.triangle.fill")
+                }
             }
         }
         startPageView.onTapSyncGitHub = { [weak self] in
@@ -1352,18 +1363,7 @@ final class BrowserViewController: UIViewController,
         }
     }
 
-    @discardableResult
-    func destroyWebView(forTabId id: String, reapProcess: Bool = true, flushPool: Bool = false) -> Int {
-        kvoTokens.removeValue(forKey: id)?.forEach { $0.invalidate() }
-        tabLoadGeneration[id] = (tabLoadGeneration[id] ?? 0) &+ 1
-        guard let wv = webViews.removeValue(forKey: id) else { return 0 }
-        PageTranslationEngine.shared.removeWebView(wv)
-
-        let store = wv.configuration.websiteDataStore
-        if store.isPersistent {
-            JBBridgeFlushWebsiteDataStoreCookies(store)
-        }
-
+    func collectProtectedPIDs() -> [NSNumber] {
         var protectedSet: Set<pid_t> = [getpid()]
         for otherWV in webViews.values {
             for p in [
@@ -1374,7 +1374,24 @@ final class BrowserViewController: UIViewController,
                 protectedSet.insert(p)
             }
         }
-        let protectedPIDs = protectedSet.map { NSNumber(value: $0) }
+        return protectedSet.map { NSNumber(value: $0) }
+    }
+
+    func reapVictimPIDsAsync(_ victimPIDs: [NSNumber]) {
+        guard !victimPIDs.isEmpty else { return }
+        JBBridgeReapWebContentPIDsAsync(victimPIDs, collectProtectedPIDs())
+    }
+
+    func destroyWebViewCollectingVictims(forTabId id: String, flushPool: Bool = false) -> [NSNumber] {
+        kvoTokens.removeValue(forKey: id)?.forEach { $0.invalidate() }
+        tabLoadGeneration[id] = (tabLoadGeneration[id] ?? 0) &+ 1
+        guard let wv = webViews.removeValue(forKey: id) else { return [] }
+        PageTranslationEngine.shared.removeWebView(wv)
+
+        let store = wv.configuration.websiteDataStore
+        if store.isPersistent {
+            JBBridgeFlushWebsiteDataStoreCookies(store)
+        }
 
         wv.stopLoading()
         wv.navigationDelegate = nil
@@ -1389,12 +1406,52 @@ final class BrowserViewController: UIViewController,
         wv.removeFromSuperview()
 
         let shouldFlushPool = flushPool || webViews.isEmpty
+        return JBBridgeForceCloseWebViewReturningVictimPIDs(wv, shouldFlushPool)
+    }
+
+    @discardableResult
+    func destroyWebView(forTabId id: String, reapProcess: Bool = true, flushPool: Bool = false) -> Int {
         if reapProcess {
-            return Int(JBBridgeForceCloseAndReapWebView(wv, protectedPIDs, shouldFlushPool))
-        } else {
-            JBBridgeTrimWebViewMemory(wv, true, true)
-            return 0
+            let victims = destroyWebViewCollectingVictims(forTabId: id, flushPool: flushPool)
+            guard !victims.isEmpty else { return 0 }
+            let protectedPIDs = collectProtectedPIDs()
+            let protectedSet = Set(protectedPIDs.map { pid_t($0.intValue) })
+            var estimatedMB = 0
+            for num in victims {
+                let p = pid_t(num.intValue)
+                if p > 1 && !protectedSet.contains(p) {
+                    let mb = JBBridgeProcessFootprintMB(p)
+                    if mb > 0 { estimatedMB += mb }
+                }
+            }
+            JBBridgeReapWebContentPIDsAsync(victims, protectedPIDs)
+            return estimatedMB
         }
+
+        kvoTokens.removeValue(forKey: id)?.forEach { $0.invalidate() }
+        tabLoadGeneration[id] = (tabLoadGeneration[id] ?? 0) &+ 1
+        guard let wv = webViews.removeValue(forKey: id) else { return 0 }
+        PageTranslationEngine.shared.removeWebView(wv)
+
+        let store = wv.configuration.websiteDataStore
+        if store.isPersistent {
+            JBBridgeFlushWebsiteDataStoreCookies(store)
+        }
+
+        wv.stopLoading()
+        wv.navigationDelegate = nil
+        wv.uiDelegate = nil
+        wv.configuration.userContentController.removeScriptMessageHandler(forName: UserscriptManager.messageHandlerName)
+        wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.interactionMessageHandlerName)
+        wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.cssFetchMessageHandlerName)
+        wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.diagnosticMessageHandlerName)
+        wv.configuration.userContentController.removeScriptMessageHandler(forName: PageTranslationEngine.messageHandlerName)
+        wv.configuration.userContentController.removeAllUserScripts()
+        wv.configuration.userContentController.removeAllContentRuleLists()
+        wv.removeFromSuperview()
+
+        JBBridgeTrimWebViewMemory(wv, true, true)
+        return 0
     }
 
     // MARK: - Rendering Active Tab & Navigation
@@ -1884,10 +1941,12 @@ final class BrowserViewController: UIViewController,
         sheet.onCloseAllUnpinnedInSpace = { [weak self] space in
             guard let self = self else { return }
             let victims = self.config.tabs.filter { $0.space == space && !$0.isPinned }
+            var victimPIDs: [NSNumber] = []
             for v in victims {
                 TabSnapshotStore.shared.remove(forTabId: v.id)
-                self.destroyWebView(forTabId: v.id)
+                victimPIDs.append(contentsOf: self.destroyWebViewCollectingVictims(forTabId: v.id))
             }
+            self.reapVictimPIDsAsync(victimPIDs)
             self.config.tabs.removeAll { $0.space == space && !$0.isPinned }
             self.ensureValidSelection(in: space)
             self.config.save()
@@ -1908,9 +1967,11 @@ final class BrowserViewController: UIViewController,
 
     private func wipeIncognitoSpace() {
         let incTabs = config.tabs.filter { $0.space == .incognito }
+        var victimPIDs: [NSNumber] = []
         for t in incTabs {
-            destroyWebView(forTabId: t.id)
+            victimPIDs.append(contentsOf: destroyWebViewCollectingVictims(forTabId: t.id))
         }
+        reapVictimPIDsAsync(victimPIDs)
         TabSnapshotStore.shared.clearIncognito()
         config.tabs.removeAll { $0.space == .incognito }
         config.selectedTabIdsBySpace.removeValue(forKey: BrowserSpace.incognito.rawValue)
@@ -2127,32 +2188,55 @@ final class BrowserViewController: UIViewController,
     func presentGlobalSettings() {
         let model = BrowserSettingsBridgeModel(
             config: config,
-            unlockedWebKitCount: unlockedWebKitFeaturesCount
+            unlockedWebKitCount: unlockedWebKitFeaturesCount,
+            initialWhitelistedDomains: Array(lockdownWhitelistedDomains).sorted(),
+            initialSystemLockdownOn: systemLockdownEnabled,
+            initialBypassMarkerFound: lockdownAppBypassIgnored
         )
         model.onApplyConfig = { [weak self] updated in
             guard let self = self else { return }
-            let barChanged = (self.config.addressBarPosition != updated.addressBarPosition)
-            let lockdownPolicyChanged = (self.config.lockdownGlobalPolicy != updated.lockdownGlobalPolicy)
-            let transModeChanged = (self.config.effectiveTranslateDisplayMode != updated.effectiveTranslateDisplayMode)
-            let bgGuardDisabledNow = (self.config.jetsamBgGuardEnabled && !updated.jetsamBgGuardEnabled)
+            let prev = self.config
+            let barChanged = (prev.addressBarPosition != updated.addressBarPosition)
+            let autoMinChanged = (prev.autoMinimizeBarOnScroll != updated.autoMinimizeBarOnScroll)
+            let appearanceChanged = (prev.appearanceMode != updated.appearanceMode)
+            let logLevelChanged = (prev.effectiveLogLevel != updated.effectiveLogLevel)
+            let lockdownPolicyChanged = (prev.lockdownGlobalPolicy != updated.lockdownGlobalPolicy)
+            let customWhitelistChanged = (prev.effectiveCustomWhitelist != updated.effectiveCustomWhitelist)
+            let rulesChanged = (prev.webCompatEnabled != updated.webCompatEnabled)
+                || (prev.domPurifierEnabled != updated.domPurifierEnabled)
+                || (prev.userscriptsEnabled != updated.userscriptsEnabled)
+                || logLevelChanged
+                || (prev.siteOverrides != updated.siteOverrides)
+            let transModeChanged = (prev.effectiveTranslateDisplayMode != updated.effectiveTranslateDisplayMode)
+            let bgGuardDisabledNow = (prev.jetsamBgGuardEnabled && !updated.jetsamBgGuardEnabled)
             self.config = updated
-            self.webScrollPanObserver?.isEnabled = updated.autoMinimizeBarOnScroll
+            if autoMinChanged {
+                self.webScrollPanObserver?.isEnabled = updated.autoMinimizeBarOnScroll
+            }
             if bgGuardDisabledNow {
                 self.releaseJetsamFloorAsync()
             }
-            JBLogger.shared.setLevel(updated.effectiveLogLevel)
-            self.applyAppearanceStyle()
-            self.syncGlobalLockdownPolicy()
-            if updated.addressBarPosition != .bottom {
+            if logLevelChanged {
+                JBLogger.shared.setLevel(updated.effectiveLogLevel)
+            }
+            if appearanceChanged {
+                self.applyAppearanceStyle()
+            }
+            if lockdownPolicyChanged || customWhitelistChanged {
+                self.syncGlobalLockdownPolicy(refreshSystemDomains: false)
+            }
+            if barChanged && updated.addressBarPosition != .bottom {
                 self.isAddressBarManuallyLockedMinimized = false
                 self.setAddressBarMinimized(false, animated: true)
-            } else if !updated.autoMinimizeBarOnScroll && !self.isAddressBarManuallyLockedMinimized {
+            } else if autoMinChanged && !updated.autoMinimizeBarOnScroll && !self.isAddressBarManuallyLockedMinimized {
                 self.setAddressBarMinimized(false, animated: true)
             }
             if barChanged {
                 self.rebuildDynamicViewportConstraints(animated: true)
             }
-            self.refreshRuleListsOnLiveWebViews()
+            if rulesChanged {
+                self.refreshRuleListsOnLiveWebViews()
+            }
             if lockdownPolicyChanged, let wv = self.currentWebView {
                 let locked = self.shouldEnforceLockdown(forURL: wv.url?.absoluteString ?? self.currentTab?.urlString)
                 JBBridgeApplyWebpageLockdownPreference(wv.configuration.defaultWebpagePreferences, locked)
@@ -2168,11 +2252,16 @@ final class BrowserViewController: UIViewController,
                     self?.refreshAddressBarState()
                 }
             }
-            self.refreshAddressBarState()
+            if barChanged || lockdownPolicyChanged || customWhitelistChanged || rulesChanged || transModeChanged {
+                self.refreshAddressBarState()
+            }
         }
         model.onLockdownWhitelistChanged = { [weak self] in
             guard let self = self else { return }
-            self.syncGlobalLockdownPolicy()
+            self.cachedSystemLockdownDomains = Set(
+                UserDefaults.standard.stringArray(forKey: BrowserViewController.cachedSystemLockdownDomainsKey) ?? []
+            )
+            self.syncGlobalLockdownPolicy(refreshSystemDomains: false)
             if let wv = self.currentWebView {
                 let locked = self.shouldEnforceLockdown(forURL: wv.url?.absoluteString ?? self.currentTab?.urlString)
                 JBBridgeApplyWebpageLockdownPreference(wv.configuration.defaultWebpagePreferences, locked)
@@ -2210,9 +2299,11 @@ final class BrowserViewController: UIViewController,
         }
         model.onPurgePersonaSpace = { [weak self] space in
             guard let self = self, let uuid = space.isolatedUUIDString else { return }
+            var victimPIDs: [NSNumber] = []
             for t in self.config.tabs where t.space == space {
-                self.destroyWebView(forTabId: t.id)
+                victimPIDs.append(contentsOf: self.destroyWebViewCollectingVictims(forTabId: t.id))
             }
+            self.reapVictimPIDsAsync(victimPIDs)
             self.config.tabs.removeAll { $0.space == space }
             let live = (space == .persona1) ? self.persona1DataStore : self.persona2DataStore
             JBBridgePurgeIsolatedDataStore(uuid, JBStoragePaths.isolatedStoresFallbackDir, live)

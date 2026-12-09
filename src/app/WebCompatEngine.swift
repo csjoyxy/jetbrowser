@@ -1,11 +1,39 @@
 import Foundation
 import WebKit
 
+private final class JBCSSFetchRedirectGuard: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let nextURL = request.url,
+              let scheme = nextURL.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = nextURL.host,
+              !host.isEmpty else {
+            completionHandler(nil)
+            return
+        }
+        let isPublicOrigin = (task.taskDescription != "priv")
+        if isPublicOrigin && JBURLHelper.isPrivateOrLocalHost(host) {
+            completionHandler(nil)
+            return
+        }
+        var sanitized = request
+        sanitized.httpShouldHandleCookies = false
+        completionHandler(sanitized)
+    }
+}
+
 enum WebCompatEngine {
     static let interactionMessageHandlerName = "jbInteraction"
     static let cssFetchMessageHandlerName = "jbCSSFetch"
     static let diagnosticMessageHandlerName = "jbDiag"
     static let cssFetchSecretToken: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    private static let cssFetchRedirectGuard = JBCSSFetchRedirectGuard()
     static let cssFetchSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 8.0
@@ -14,7 +42,7 @@ enum WebCompatEngine {
         cfg.httpCookieAcceptPolicy = .never
         cfg.httpCookieStorage = nil
         cfg.urlCache = nil
-        return URLSession(configuration: cfg)
+        return URLSession(configuration: cfg, delegate: cssFetchRedirectGuard, delegateQueue: nil)
     }()
     static let safari18MobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1"
     static let safari18DesktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15"
@@ -170,11 +198,12 @@ enum WebCompatEngine {
       var timeout = (opts && typeof opts.timeout === 'number' && opts.timeout > 0) ? opts.timeout : 0;
       var delay = timeout > 0 ? Math.min(timeout, 24) : 1;
       return setTimeout(function() {
-        var didTimeout = timeout > 0 && (nowFn() - start) >= timeout;
+        var cbStart = nowFn();
+        var didTimeout = timeout > 0 && (cbStart - start) >= timeout;
         cb({
           didTimeout: didTimeout,
           timeRemaining: function() {
-            return didTimeout ? 0 : Math.max(0, 16.6 - (nowFn() - start));
+            return didTimeout ? 0 : Math.max(0, 16.6 - (nowFn() - cbStart));
           }
         });
       }, delay);
@@ -989,6 +1018,9 @@ enum WebCompatEngine {
       caret:el.style.getPropertyValue('caret-color'),
       caretPrio:el.style.getPropertyPriority('caret-color')
     });
+    for(var i=patchedRefs.length-1;i>=0;i--){
+      if(!patchedRefs[i]||!patchedRefs[i].isConnected)patchedRefs.splice(i,1);
+    }
     if(patchedRefs.length<16&&patchedRefs.indexOf(el)===-1){
       patchedRefs.push(el);
     }
@@ -1339,7 +1371,7 @@ enum WebCompatEngine {
     if (!hasLightDark && (css.indexOf('light-dark(') !== -1 || css.indexOf('LIGHT-DARK(') !== -1)) return true;
     if (!hasScope && css.indexOf('@scope') !== -1) return true;
     if (!hasStartingStyle && css.indexOf('@starting-style') !== -1) return true;
-    if (!hasRelColorCurrent && css.indexOf('from ') !== -1 && /from\s+currentColor/i.test(css)) return true;
+    if (!hasRelColorCurrent && hasColorMix && css.indexOf('from ') !== -1 && /\b(?:rgba?|srgb|oklch|oklab|hsla?)\(\s*from\s+/i.test(css)) return true;
     if (!hasNesting) {
       var len = css.length;
       var pDepth = 0, bDepth = 0, i = 0, tokenStart = 0;
@@ -2026,22 +2058,26 @@ enum WebCompatEngine {
     wrapElementScroll('scrollTo');
     wrapElementScroll('scroll');
 
-    if (typeof window.scrollTo === 'function') {
-      var origWinScrollTo = window.scrollTo;
-      window.scrollTo = function(arg) {
+    var wrapWindowScroll = function(methodName) {
+      if (typeof window[methodName] !== 'function') return;
+      var origWinScroll = window[methodName];
+      window[methodName] = function(arg) {
         try {
           if (arg && typeof arg === 'object' && arg.behavior === 'smooth' && typeof arg.top === 'number') {
             var curY = typeof window.scrollY === 'number' ? window.scrollY : (window.pageYOffset || 0);
             if (Math.abs(arg.top - curY) > distanceThreshold()) {
               var nextArgs = Array.prototype.slice.call(arguments);
               nextArgs[0] = Object.assign({}, arg, { behavior: 'auto' });
-              return origWinScrollTo.apply(this, nextArgs);
+              return origWinScroll.apply(this, nextArgs);
             }
           }
         } catch (_) {}
-        return origWinScrollTo.apply(this, arguments);
+        return origWinScroll.apply(this, arguments);
       };
-    }
+    };
+
+    wrapWindowScroll('scrollTo');
+    wrapWindowScroll('scroll');
 
     if (typeof Element !== 'undefined' && Element.prototype && typeof Element.prototype.scrollIntoView === 'function') {
       var origScrollIntoView = Element.prototype.scrollIntoView;
@@ -2049,7 +2085,10 @@ enum WebCompatEngine {
         try {
           if (arg && typeof arg === 'object' && arg.behavior === 'smooth' && typeof this.getBoundingClientRect === 'function') {
             var rect = this.getBoundingClientRect();
-            if (rect && typeof rect.top === 'number' && Math.abs(rect.top) > distanceThreshold()) {
+            var vh = window.innerHeight || 800;
+            var thr = distanceThreshold();
+            if (rect && typeof rect.top === 'number' && typeof rect.bottom === 'number' &&
+                (rect.top < -thr || rect.bottom > vh + thr)) {
               var nextArgs = Array.prototype.slice.call(arguments);
               nextArgs[0] = Object.assign({}, arg, { behavior: 'auto' });
               return origScrollIntoView.apply(this, nextArgs);

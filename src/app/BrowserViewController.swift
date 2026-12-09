@@ -464,6 +464,7 @@ final class BrowserViewController: UIViewController,
         startForegroundIdleTimer()
 
         BookmarkSyncEngine.shared.triggerLaunchSilentSyncIfNeeded()
+        pruneStaleHTMLPreviewDirs()
 
         if !queuedExternalURLs.isEmpty {
             let pending = queuedExternalURLs
@@ -940,14 +941,19 @@ final class BrowserViewController: UIViewController,
 
     private func stageLocalFileForPreviewIfNeeded(_ incomingURL: URL) -> URL? {
         guard incomingURL.isFileURL else { return incomingURL }
+        let ext = incomingURL.pathExtension.lowercased()
+        guard ext == "html" || ext == "htm" || ext == "xhtml" else {
+            JBLog("PREVIEW", "Blocked non-HTML local file preview: .\(ext)")
+            return nil
+        }
         let fm = FileManager.default
         let stdPath = incomingURL.standardizedFileURL.path
-        let downloadsPrefix = URL(fileURLWithPath: JBStoragePaths.downloadsDir).standardizedFileURL.path
         let previewRootURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("HTMLPreview", isDirectory: true)
-        let previewPrefix = previewRootURL.standardizedFileURL.path
+        let previewPrefix = previewRootURL.standardizedFileURL.path + "/"
 
-        if (stdPath.hasPrefix(downloadsPrefix) || stdPath.hasPrefix(previewPrefix)),
+        // Only reuse directly when already isolated inside its own HTMLPreview/<UUID>/ directory
+        if stdPath.hasPrefix(previewPrefix),
            fm.fileExists(atPath: stdPath) {
             return incomingURL
         }
@@ -978,6 +984,38 @@ final class BrowserViewController: UIViewController,
         } catch {
             JBLog("PREVIEW", "Failed staging local HTML file: \(error.localizedDescription)")
             return nil
+        }
+    }
+
+    private func pruneStaleHTMLPreviewDirs() {
+        let previewRootURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("HTMLPreview", isDirectory: true)
+        let previewPrefix = previewRootURL.standardizedFileURL.path + "/"
+        var activePreviewDirs: Set<String> = []
+        for tab in config.tabs {
+            if let u = URL(string: tab.urlString), u.isFileURL {
+                let parentPath = u.standardizedFileURL.deletingLastPathComponent().path
+                if parentPath.hasPrefix(previewPrefix) {
+                    activePreviewDirs.insert(parentPath)
+                }
+            }
+        }
+        DispatchQueue.global(qos: .utility).async {
+            let fm = FileManager.default
+            guard let subdirs = try? fm.contentsOfDirectory(
+                at: previewRootURL,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else { return }
+            let cutoff = Date().addingTimeInterval(-86_400)
+            for dirURL in subdirs {
+                let stdDir = dirURL.standardizedFileURL.path
+                if activePreviewDirs.contains(stdDir) { continue }
+                let modDate = (try? dirURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date.distantPast
+                if modDate < cutoff {
+                    try? fm.removeItem(at: dirURL)
+                }
+            }
         }
     }
 

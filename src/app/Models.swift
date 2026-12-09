@@ -353,6 +353,76 @@ enum JBURLHelper {
         return host.isEmpty ? "起始页" : host
     }
 
+    static func isPrivateOrLocalHost(_ rawHost: String) -> Bool {
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        guard !host.isEmpty else { return true }
+
+        if host == "localhost"
+            || host.hasSuffix(".localhost")
+            || host.hasSuffix(".local")
+            || host.hasSuffix(".internal")
+            || host == "0.0.0.0" {
+            return true
+        }
+
+        // IPv6 loopback / unspecified / link-local / unique-local / IPv4-mapped
+        if host.contains(":") {
+            if host == "::1" || host == "::" || host == "0:0:0:0:0:0:0:1" || host == "0:0:0:0:0:0:0:0" {
+                return true
+            }
+            if host.hasPrefix("fe80:") || host.hasPrefix("fc") || host.hasPrefix("fd") {
+                return true
+            }
+            if host.hasPrefix("::ffff:") {
+                let mapped = String(host.dropFirst("::ffff:".count))
+                return isPrivateOrLocalHost(mapped)
+            }
+            return false
+        }
+
+        // Standard dotted IPv4 (reject leading-zero octal forms such as 0177.0.0.1 as private/unsafe)
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        if parts.count == 4 {
+            let hasLeadingZeroOctet = parts.contains { $0.count > 1 && $0.hasPrefix("0") }
+            if hasLeadingZeroOctet && parts.allSatisfy({ $0.allSatisfy(\.isNumber) }) {
+                return true
+            }
+            if let o0 = Int(parts[0]), let o1 = Int(parts[1]),
+               let o2 = Int(parts[2]), let o3 = Int(parts[3]),
+               (0...255).contains(o0), (0...255).contains(o1),
+               (0...255).contains(o2), (0...255).contains(o3) {
+                if o0 == 0 || o0 == 10 || o0 == 127 { return true }
+                if o0 == 169 && o1 == 254 { return true }
+                if o0 == 192 && o1 == 168 { return true }
+                if o0 == 172 && (16...31).contains(o1) { return true }
+                if o0 == 100 && (64...127).contains(o1) { return true }
+                return false
+            }
+        }
+
+        // Single-label hosts (intranet names, integer/hex IP encodings like 2130706433 or 0x7f000001)
+        if !host.contains(".") {
+            return true
+        }
+        // Obfuscated hex/numeric dotted IPv4 forms (e.g. 0x7f.0.0.1, 127.1)
+        if parts.count <= 4 && parts.allSatisfy({ p in !p.isEmpty && (p.hasPrefix("0x") || p.allSatisfy(\.isNumber)) }) {
+            return true
+        }
+        if let tld = parts.last, !tld.isEmpty {
+            let hasLetter = tld.unicodeScalars.contains { CharacterSet.letters.contains($0) }
+            if !hasLetter {
+                return true
+            }
+        }
+        return false
+    }
+
     static func looksLikeDirectURL(_ input: String) -> Bool {
         let s = input.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.isEmpty || s.contains(" ") || s.contains("\n") || s.contains("\t") {
@@ -753,7 +823,9 @@ struct BrowserConfig: Codable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(snapshot) else { return }
-        try? data.write(to: URL(fileURLWithPath: JBStoragePaths.configPath), options: .atomic)
+        let url = URL(fileURLWithPath: JBStoragePaths.configPath)
+        try? data.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 }
 

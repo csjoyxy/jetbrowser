@@ -221,23 +221,55 @@ extension BrowserViewController:
     }
 
     private func handleNativeCSSFetchMessage(_ message: WKScriptMessage) {
-        guard let dict = message.body as? [String: Any],
+        guard message.frameInfo.isMainFrame,
+              let dict = message.body as? [String: Any],
+              let token = dict["token"] as? String,
+              token == WebCompatEngine.cssFetchSecretToken,
               let reqId = dict["id"] as? String,
               let urlStr = dict["url"] as? String,
               let url = URL(string: urlStr),
               let scheme = url.scheme?.lowercased(),
               (scheme == "http" || scheme == "https"),
+              let targetHost = url.host,
+              !targetHost.isEmpty,
               let webView = message.webView else {
             return
         }
         let frameInfo = message.frameInfo
-        var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 8.0)
+        let pageHost = message.frameInfo.request.url?.host ?? webView.url?.host ?? ""
+        let pageIsPrivate = !pageHost.isEmpty && JBURLHelper.isPrivateOrLocalHost(pageHost)
+
+        guard let idData = try? JSONSerialization.data(withJSONObject: [reqId], options: []),
+              let idArrStr = String(data: idData, encoding: .utf8),
+              idArrStr.count >= 2 else { return }
+        let idStart = idArrStr.index(after: idArrStr.startIndex)
+        let idEnd = idArrStr.index(before: idArrStr.endIndex)
+        let idLit = String(idArrStr[idStart..<idEnd])
+
+        let deliverResult: (WKWebView, String) -> Void = { wv, payloadLit in
+            DispatchQueue.main.async {
+                wv.evaluateJavaScript(
+                    "window.__jbResolveCSSFetch && window.__jbResolveCSSFetch(\(idLit), \(payloadLit));",
+                    in: frameInfo,
+                    in: .page,
+                    completionHandler: nil
+                )
+            }
+        }
+
+        if !pageIsPrivate && JBURLHelper.isPrivateOrLocalHost(targetHost) {
+            deliverResult(webView, "null")
+            return
+        }
+
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8.0)
+        req.httpShouldHandleCookies = false
         req.setValue("text/css,*/*;q=0.1", forHTTPHeaderField: "Accept")
         if let ua = webView.customUserAgent, !ua.isEmpty {
             req.setValue(ua, forHTTPHeaderField: "User-Agent")
         }
 
-        URLSession.shared.dataTask(with: req) { [weak webView] data, response, error in
+        WebCompatEngine.cssFetchSession.dataTask(with: req) { [weak webView] data, response, error in
             guard let webView = webView else { return }
             var cssPayloadLit = "null"
             if error == nil,
@@ -245,31 +277,26 @@ extension BrowserViewController:
                (200...299).contains(http.statusCode),
                let data = data,
                data.count > 0 && data.count <= 2_097_152 {
-                let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
-                if let text = text,
-                   let encoded = try? JSONSerialization.data(withJSONObject: [text], options: []),
-                   let arrStr = String(data: encoded, encoding: .utf8),
-                   arrStr.count >= 2 {
-                    let sIdx = arrStr.index(after: arrStr.startIndex)
-                    let eIdx = arrStr.index(before: arrStr.endIndex)
-                    cssPayloadLit = String(arrStr[sIdx..<eIdx])
+                let finalHost = http.url?.host ?? targetHost
+                let finalBlocked = (!pageIsPrivate && JBURLHelper.isPrivateOrLocalHost(finalHost))
+                let ct = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                let isCSSContentType = ct.contains("text/css")
+                    || (ct.isEmpty && url.pathExtension.lowercased() == "css")
+                if !finalBlocked && isCSSContentType,
+                   let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
+                    let headTrim = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let looksNonCSS = headTrim.hasPrefix("<") || headTrim.hasPrefix("{") || headTrim.hasPrefix("[")
+                    if !looksNonCSS,
+                       let encoded = try? JSONSerialization.data(withJSONObject: [text], options: []),
+                       let arrStr = String(data: encoded, encoding: .utf8),
+                       arrStr.count >= 2 {
+                        let sIdx = arrStr.index(after: arrStr.startIndex)
+                        let eIdx = arrStr.index(before: arrStr.endIndex)
+                        cssPayloadLit = String(arrStr[sIdx..<eIdx])
+                    }
                 }
             }
-            guard let idData = try? JSONSerialization.data(withJSONObject: [reqId], options: []),
-                  let idArrStr = String(data: idData, encoding: .utf8),
-                  idArrStr.count >= 2 else { return }
-            let idStart = idArrStr.index(after: idArrStr.startIndex)
-            let idEnd = idArrStr.index(before: idArrStr.endIndex)
-            let idLit = String(idArrStr[idStart..<idEnd])
-
-            DispatchQueue.main.async {
-                webView.evaluateJavaScript(
-                    "window.__jbResolveCSSFetch && window.__jbResolveCSSFetch(\(idLit), \(cssPayloadLit));",
-                    in: frameInfo,
-                    in: .page,
-                    completionHandler: nil
-                )
-            }
+            deliverResult(webView, cssPayloadLit)
         }.resume()
     }
 

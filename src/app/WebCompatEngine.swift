@@ -1921,4 +1921,118 @@ enum WebCompatEngine {
   } catch (_) {}
 })();
 """#
+
+    static func makeGeminiInstantScrollUserScript() -> WKUserScript {
+        return WKUserScript(
+            source: geminiInstantScrollJavaScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true,
+            in: .page
+        )
+    }
+
+    private static let geminiInstantScrollJavaScript: String = #"""
+(function() {
+  'use strict';
+  try {
+    if (typeof location === 'undefined' || location.hostname !== 'gemini.google.com') return;
+    if (window.__jbGeminiInstantScroll) return;
+    try {
+      Object.defineProperty(window, '__jbGeminiInstantScroll', {
+        value: true,
+        configurable: false,
+        enumerable: false,
+        writable: false
+      });
+    } catch (_) {
+      window.__jbGeminiInstantScroll = true;
+    }
+
+    var injectInstantScrollStyle = function() {
+      try {
+        if (document.getElementById('jb-gemini-instant-scroll')) return true;
+        var parent = document.head || document.documentElement;
+        if (!parent) return false;
+        var style = document.createElement('style');
+        style.id = 'jb-gemini-instant-scroll';
+        try {
+          var nonceEl = document.querySelector('style[nonce],link[nonce],script[nonce]');
+          if (nonceEl) {
+            var nonce = nonceEl.nonce || nonceEl.getAttribute('nonce') || '';
+            if (nonce) style.nonce = nonce;
+          }
+        } catch (_) {}
+        style.textContent = 'html, body, * { scroll-behavior: auto !important; }';
+        parent.append(style);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    };
+    if (!injectInstantScrollStyle()) {
+      document.addEventListener('DOMContentLoaded', injectInstantScrollStyle, { once: true });
+    }
+
+    var distanceThreshold = function() {
+      return (window.innerHeight || 800) * 0.8;
+    };
+
+    var wrapElementScroll = function(methodName) {
+      if (typeof Element === 'undefined' || !Element.prototype) return;
+      var orig = Element.prototype[methodName];
+      if (typeof orig !== 'function') return;
+      Element.prototype[methodName] = function(arg) {
+        try {
+          if (arg && typeof arg === 'object' && arg.behavior === 'smooth' && typeof arg.top === 'number') {
+            var curTop = typeof this.scrollTop === 'number' ? this.scrollTop : 0;
+            if (Math.abs(arg.top - curTop) > distanceThreshold()) {
+              var nextArgs = Array.prototype.slice.call(arguments);
+              nextArgs[0] = Object.assign({}, arg, { behavior: 'auto' });
+              return orig.apply(this, nextArgs);
+            }
+          }
+        } catch (_) {}
+        return orig.apply(this, arguments);
+      };
+    };
+
+    wrapElementScroll('scrollTo');
+    wrapElementScroll('scroll');
+
+    if (typeof window.scrollTo === 'function') {
+      var origWinScrollTo = window.scrollTo;
+      window.scrollTo = function(arg) {
+        try {
+          if (arg && typeof arg === 'object' && arg.behavior === 'smooth' && typeof arg.top === 'number') {
+            var curY = typeof window.scrollY === 'number' ? window.scrollY : (window.pageYOffset || 0);
+            if (Math.abs(arg.top - curY) > distanceThreshold()) {
+              var nextArgs = Array.prototype.slice.call(arguments);
+              nextArgs[0] = Object.assign({}, arg, { behavior: 'auto' });
+              return origWinScrollTo.apply(this, nextArgs);
+            }
+          }
+        } catch (_) {}
+        return origWinScrollTo.apply(this, arguments);
+      };
+    }
+
+    if (typeof Element !== 'undefined' && Element.prototype && typeof Element.prototype.scrollIntoView === 'function') {
+      var origScrollIntoView = Element.prototype.scrollIntoView;
+      Element.prototype.scrollIntoView = function(arg) {
+        try {
+          if (arg && typeof arg === 'object' && arg.behavior === 'smooth' && typeof this.getBoundingClientRect === 'function') {
+            var rect = this.getBoundingClientRect();
+            if (rect && typeof rect.top === 'number' && Math.abs(rect.top) > distanceThreshold()) {
+              var nextArgs = Array.prototype.slice.call(arguments);
+              nextArgs[0] = Object.assign({}, arg, { behavior: 'auto' });
+              return origScrollIntoView.apply(this, nextArgs);
+            }
+          }
+        } catch (_) {}
+        return origScrollIntoView.apply(this, arguments);
+      };
+    }
+  } catch (_) {}
+})();
+"""#
 }

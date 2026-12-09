@@ -1285,6 +1285,7 @@ final class BrowserViewController: UIViewController,
             ucc.addUserScript(WebCompatEngine.makeCompatUserScript())
             ucc.addUserScript(WebCompatEngine.makeCSSCompatUserScript())
             ucc.addUserScript(WebCompatEngine.makeInputContrastFixUserScript())
+            ucc.addUserScript(WebCompatEngine.makeGeminiInstantScrollUserScript())
         }
         ucc.addUserScript(WebCompatEngine.makeInteractionHelperUserScript())
 

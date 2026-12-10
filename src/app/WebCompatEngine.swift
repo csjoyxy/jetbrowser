@@ -29,7 +29,6 @@ private final class JBCSSFetchRedirectGuard: NSObject, URLSessionTaskDelegate {
 }
 
 enum WebCompatEngine {
-    static let interactionMessageHandlerName = "jbInteraction"
     static let cssFetchMessageHandlerName = "jbCSSFetch"
     static let diagnosticMessageHandlerName = "jbDiag"
     static let cssFetchSecretToken: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")

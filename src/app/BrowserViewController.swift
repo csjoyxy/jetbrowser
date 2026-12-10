@@ -153,13 +153,22 @@ private final class DehydratedStandbyView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(title: String, domain: String, snapshot: UIImage?) {
+    private var representedTabId: String = ""
+
+    func configure(tabId: String, title: String, domain: String, snapshot: UIImage?) {
+        representedTabId = tabId
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         titleLabel.text = cleanTitle.isEmpty ? (domain.isEmpty ? "已挂起标签页" : domain) : cleanTitle
         domainLabel.text = domain
         domainLabel.isHidden = domain.isEmpty
         backdropImageView.image = snapshot
         backdropImageView.isHidden = (snapshot == nil)
+    }
+
+    func applyAsyncSnapshot(_ snapshot: UIImage?, forTabId tabId: String) {
+        guard representedTabId == tabId, let snap = snapshot else { return }
+        backdropImageView.image = snap
+        backdropImageView.isHidden = false
     }
 
     @objc private func handleWakeTap() {
@@ -1273,7 +1282,6 @@ final class BrowserViewController: UIViewController,
         let ucc = WKUserContentController()
         let proxy = WeakScriptMessageProxy(target: self)
         ucc.add(proxy, name: UserscriptManager.messageHandlerName)
-        ucc.add(proxy, name: WebCompatEngine.interactionMessageHandlerName)
         ucc.add(proxy, name: WebCompatEngine.cssFetchMessageHandlerName)
         ucc.add(proxy, name: WebCompatEngine.diagnosticMessageHandlerName)
         ucc.add(proxy, name: PageTranslationEngine.messageHandlerName)
@@ -1397,7 +1405,6 @@ final class BrowserViewController: UIViewController,
         wv.navigationDelegate = nil
         wv.uiDelegate = nil
         wv.configuration.userContentController.removeScriptMessageHandler(forName: UserscriptManager.messageHandlerName)
-        wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.interactionMessageHandlerName)
         wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.cssFetchMessageHandlerName)
         wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.diagnosticMessageHandlerName)
         wv.configuration.userContentController.removeScriptMessageHandler(forName: PageTranslationEngine.messageHandlerName)
@@ -1442,7 +1449,6 @@ final class BrowserViewController: UIViewController,
         wv.navigationDelegate = nil
         wv.uiDelegate = nil
         wv.configuration.userContentController.removeScriptMessageHandler(forName: UserscriptManager.messageHandlerName)
-        wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.interactionMessageHandlerName)
         wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.cssFetchMessageHandlerName)
         wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.diagnosticMessageHandlerName)
         wv.configuration.userContentController.removeScriptMessageHandler(forName: PageTranslationEngine.messageHandlerName)
@@ -1489,10 +1495,16 @@ final class BrowserViewController: UIViewController,
             attachWebViewIfNeeded(existing)
             applyPageZoom(to: existing, url: existing.url ?? URL(string: tab.urlString))
         } else if keepHibernatedStandby && tab.isHibernated {
-            let snap = TabSnapshotStore.shared.image(forTabId: tab.id, isIncognito: tab.space.isIncognito)
+            let snap = TabSnapshotStore.shared.cachedImage(forTabId: tab.id, isIncognito: tab.space.isIncognito)
             let dom = JBURLHelper.displayDomain(tab.urlString)
-            dehydratedStandbyView.configure(title: tab.title, domain: dom, snapshot: snap)
+            dehydratedStandbyView.configure(tabId: tab.id, title: tab.title, domain: dom, snapshot: snap)
             dehydratedStandbyView.isHidden = false
+            if snap == nil {
+                let targetId = tab.id
+                TabSnapshotStore.shared.loadImageAsync(forTabId: targetId, isIncognito: tab.space.isIncognito) { [weak self] decoded in
+                    self?.dehydratedStandbyView.applyAsyncSnapshot(decoded, forTabId: targetId)
+                }
+            }
             if !isAddressBarManuallyLockedMinimized {
                 setAddressBarMinimized(false, animated: false)
             }
@@ -1841,11 +1853,9 @@ final class BrowserViewController: UIViewController,
            let wv = webViews[cur.id],
            wv.window != nil,
            wv.bounds.width > 20,
-           wv.bounds.height > 20 {
-            let renderer = UIGraphicsImageRenderer(bounds: wv.bounds)
-            let snap = renderer.image { _ in
-                wv.drawHierarchy(in: wv.bounds, afterScreenUpdates: false)
-            }
+           wv.bounds.height > 20,
+           !TabSnapshotStore.shared.hasFreshSnapshot(forTabId: cur.id, isIncognito: cur.space.isIncognito, maxAge: 2.5),
+           let snap = TabSnapshotStore.captureDownsampledImage(from: wv) {
             TabSnapshotStore.shared.store(image: snap, forTabId: cur.id, isIncognito: cur.space.isIncognito)
         }
         config.save()
@@ -1862,7 +1872,14 @@ final class BrowserViewController: UIViewController,
         }
         sheet.snapshotProvider = { tab in
             guard !tab.isStartPage else { return nil }
-            return TabSnapshotStore.shared.image(forTabId: tab.id, isIncognito: tab.space.isIncognito)
+            return TabSnapshotStore.shared.cachedImage(forTabId: tab.id, isIncognito: tab.space.isIncognito)
+        }
+        sheet.asyncSnapshotLoader = { tab, done in
+            guard !tab.isStartPage else {
+                done(nil)
+                return
+            }
+            TabSnapshotStore.shared.loadImageAsync(forTabId: tab.id, isIncognito: tab.space.isIncognito, completion: done)
         }
         sheet.sourceViewportProvider = { [weak self] in
             guard let self = self, let win = self.view.window else { return (.zero, nil) }

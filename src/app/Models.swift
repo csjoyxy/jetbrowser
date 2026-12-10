@@ -769,14 +769,14 @@ struct BrowserConfig: Codable {
             decoded.sanitizeAfterLoad()
             JBLogger.shared.setLevel(decoded.effectiveLogLevel)
             if needsSave {
-                decoded.save()
+                decoded.save(immediate: true)
             }
             return decoded
         }
         var fresh = BrowserConfig()
         fresh.sanitizeAfterLoad()
         JBLogger.shared.setLevel(fresh.effectiveLogLevel)
-        fresh.save()
+        fresh.save(immediate: true)
         return fresh
     }
 
@@ -811,7 +811,7 @@ struct BrowserConfig: Codable {
         }
     }
 
-    func save() {
+    func save(immediate: Bool = false) {
         var snapshot = self
         snapshot.logLevel = effectiveLogLevel.rawValue
         JBLogger.shared.setLevel(effectiveLogLevel)
@@ -820,6 +820,73 @@ struct BrowserConfig: Codable {
             snapshot.activeSpace = .standard
         }
         snapshot.selectedTabIdsBySpace.removeValue(forKey: BrowserSpace.incognito.rawValue)
+        if immediate {
+            JBConfigDiskWriter.writeNowSync(snapshot)
+        } else {
+            JBConfigDiskWriter.scheduleSave(snapshot)
+        }
+    }
+
+    static func flushPendingSave() {
+        JBConfigDiskWriter.flushSync()
+    }
+}
+
+private enum JBConfigDiskWriter {
+    private static let queue = DispatchQueue(label: "com.lili.jetbrowser.config.io", qos: .utility)
+    private static let lock = NSLock()
+    private static var pendingSnapshot: BrowserConfig?
+    private static var pendingWorkItem: DispatchWorkItem?
+    private static let debounceInterval: TimeInterval = 0.5
+
+    static func scheduleSave(_ snapshot: BrowserConfig) {
+        lock.lock()
+        pendingSnapshot = snapshot
+        pendingWorkItem?.cancel()
+        let work = DispatchWorkItem {
+            writePendingIfAny()
+        }
+        pendingWorkItem = work
+        lock.unlock()
+        queue.asyncAfter(deadline: .now() + debounceInterval, execute: work)
+    }
+
+    static func writeNowSync(_ snapshot: BrowserConfig) {
+        lock.lock()
+        pendingWorkItem?.cancel()
+        pendingWorkItem = nil
+        pendingSnapshot = nil
+        lock.unlock()
+        queue.sync {
+            writeSnapshotToDisk(snapshot)
+        }
+    }
+
+    static func flushSync() {
+        lock.lock()
+        pendingWorkItem?.cancel()
+        pendingWorkItem = nil
+        let snap = pendingSnapshot
+        pendingSnapshot = nil
+        lock.unlock()
+        queue.sync {
+            if let snap = snap {
+                writeSnapshotToDisk(snap)
+            }
+        }
+    }
+
+    private static func writePendingIfAny() {
+        lock.lock()
+        let snap = pendingSnapshot
+        pendingSnapshot = nil
+        pendingWorkItem = nil
+        lock.unlock()
+        guard let snap = snap else { return }
+        writeSnapshotToDisk(snap)
+    }
+
+    private static func writeSnapshotToDisk(_ snapshot: BrowserConfig) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(snapshot) else { return }
@@ -852,6 +919,11 @@ final class HistoryStore {
     static let shared = HistoryStore()
 
     private let maxEntries = 500
+    private let ioQueue = DispatchQueue(label: "com.lili.jetbrowser.history.io", qos: .utility)
+    private let ioLock = NSLock()
+    private var pendingSnapshot: [HistoryEntry]?
+    private var pendingSaveWork: DispatchWorkItem?
+    private let debounceInterval: TimeInterval = 0.5
     private(set) var entries: [HistoryEntry] = []
 
     private init() {
@@ -868,9 +940,57 @@ final class HistoryStore {
         entries = list
     }
 
-    private func save() {
-        guard let data = try? JSONEncoder().encode(entries) else { return }
-        try? data.write(to: URL(fileURLWithPath: JBStoragePaths.historyPath), options: .atomic)
+    private func writeSnapshotToDisk(_ snapshot: [HistoryEntry]) {
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        let url = URL(fileURLWithPath: JBStoragePaths.historyPath)
+        try? data.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    private func save(immediate: Bool = false) {
+        let snapshot = entries
+        if immediate {
+            ioLock.lock()
+            pendingSaveWork?.cancel()
+            pendingSaveWork = nil
+            pendingSnapshot = nil
+            ioLock.unlock()
+            ioQueue.sync {
+                self.writeSnapshotToDisk(snapshot)
+            }
+            return
+        }
+        ioLock.lock()
+        pendingSnapshot = snapshot
+        pendingSaveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.ioLock.lock()
+            let latest = self.pendingSnapshot
+            self.pendingSnapshot = nil
+            self.pendingSaveWork = nil
+            self.ioLock.unlock()
+            if let latest = latest {
+                self.writeSnapshotToDisk(latest)
+            }
+        }
+        pendingSaveWork = work
+        ioLock.unlock()
+        ioQueue.asyncAfter(deadline: .now() + debounceInterval, execute: work)
+    }
+
+    func flushPendingSave() {
+        ioLock.lock()
+        pendingSaveWork?.cancel()
+        pendingSaveWork = nil
+        let latest = pendingSnapshot
+        pendingSnapshot = nil
+        ioLock.unlock()
+        ioQueue.sync {
+            if let latest = latest {
+                self.writeSnapshotToDisk(latest)
+            }
+        }
     }
 
     func recordVisit(title: String, urlString: String, isIncognito: Bool) {
@@ -910,7 +1030,7 @@ final class HistoryStore {
 
     func clearAll() {
         entries.removeAll()
-        save()
+        save(immediate: true)
     }
 
     func search(_ query: String, limit: Int = 8) -> [HistoryEntry] {
@@ -934,27 +1054,98 @@ final class TabSnapshotStore {
     private var memoryCache: [String: UIImage] = [:]
     private var lruOrder: [String] = []
     private var incognitoCache: [String: UIImage] = [:]
+    private var capturedAtById: [String: TimeInterval] = [:]
     private let maxMemoryItems = 14
 
     private init() {}
+
+    static func captureDownsampledImage(
+        from view: UIView,
+        maxWidthPoints: CGFloat = 320,
+        maxScale: CGFloat = 1.5
+    ) -> UIImage? {
+        let bounds = view.bounds
+        guard bounds.width > 20, bounds.height > 20 else { return nil }
+        let targetW = min(maxWidthPoints, bounds.width)
+        let ratio = targetW / bounds.width
+        let targetSize = CGSize(
+            width: max(20, floor(targetW)),
+            height: max(20, floor(bounds.height * ratio))
+        )
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = min(UIScreen.main.scale, maxScale)
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+        return renderer.image { _ in
+            view.drawHierarchy(in: CGRect(origin: .zero, size: targetSize), afterScreenUpdates: false)
+        }
+    }
 
     private func filePath(forTabId id: String) -> String {
         let safe = id.replacingOccurrences(of: "/", with: "_")
         return (JBStoragePaths.snapshotsDir as NSString).appendingPathComponent("\(safe).jpg")
     }
 
-    func image(forTabId id: String, isIncognito: Bool) -> UIImage? {
+    func hasFreshSnapshot(forTabId id: String, isIncognito: Bool, maxAge: TimeInterval = 2.5) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
         lock.lock()
+        defer { lock.unlock() }
+        let hasImg = isIncognito ? (incognitoCache[id] != nil) : (memoryCache[id] != nil)
+        guard hasImg, let ts = capturedAtById[id] else { return false }
+        return (now - ts) >= 0 && (now - ts) <= maxAge
+    }
+
+    func cachedImage(forTabId id: String, isIncognito: Bool) -> UIImage? {
+        lock.lock()
+        defer { lock.unlock() }
         if isIncognito {
-            let img = incognitoCache[id]
-            lock.unlock()
-            return img
+            return incognitoCache[id]
         }
         if let hit = memoryCache[id] {
-            lock.unlock()
+            touchLRULocked(id: id)
             return hit
         }
-        lock.unlock()
+        return nil
+    }
+
+    func loadImageAsync(forTabId id: String, isIncognito: Bool, completion: @escaping (UIImage?) -> Void) {
+        if let hit = cachedImage(forTabId: id, isIncognito: isIncognito) {
+            if Thread.isMainThread {
+                completion(hit)
+            } else {
+                DispatchQueue.main.async { completion(hit) }
+            }
+            return
+        }
+        if isIncognito {
+            if Thread.isMainThread {
+                completion(nil)
+            } else {
+                DispatchQueue.main.async { completion(nil) }
+            }
+            return
+        }
+        let path = filePath(forTabId: id)
+        ioQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+                  let raw = UIImage(data: data) else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            let decoded = raw.preparingForDisplay() ?? raw
+            self.storeInMemoryLRU(id: id, image: decoded)
+            DispatchQueue.main.async {
+                completion(decoded)
+            }
+        }
+    }
+
+    func image(forTabId id: String, isIncognito: Bool) -> UIImage? {
+        if let hit = cachedImage(forTabId: id, isIncognito: isIncognito) {
+            return hit
+        }
+        if isIncognito { return nil }
 
         let path = filePath(forTabId: id)
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
@@ -966,13 +1157,15 @@ final class TabSnapshotStore {
     }
 
     func store(image: UIImage, forTabId id: String, isIncognito: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
         if isIncognito {
             lock.lock()
             incognitoCache[id] = image
+            capturedAtById[id] = now
             lock.unlock()
             return
         }
-        storeInMemoryLRU(id: id, image: image)
+        storeInMemoryLRU(id: id, image: image, capturedAt: now)
         let path = filePath(forTabId: id)
         ioQueue.async {
             if let jpeg = image.jpegData(compressionQuality: 0.72) {
@@ -981,16 +1174,29 @@ final class TabSnapshotStore {
         }
     }
 
-    private func storeInMemoryLRU(id: String, image: UIImage) {
+    private func touchLRULocked(id: String) {
+        if let idx = lruOrder.firstIndex(of: id), idx != lruOrder.count - 1 {
+            lruOrder.remove(at: idx)
+            lruOrder.append(id)
+        }
+    }
+
+    private func storeInMemoryLRU(id: String, image: UIImage, capturedAt: TimeInterval? = nil) {
         lock.lock()
         if memoryCache[id] == nil {
             if lruOrder.count >= maxMemoryItems, let oldest = lruOrder.first {
                 lruOrder.removeFirst()
                 memoryCache.removeValue(forKey: oldest)
+                capturedAtById.removeValue(forKey: oldest)
             }
             lruOrder.append(id)
+        } else {
+            touchLRULocked(id: id)
         }
         memoryCache[id] = image
+        if let ts = capturedAt {
+            capturedAtById[id] = ts
+        }
         lock.unlock()
     }
 
@@ -999,6 +1205,7 @@ final class TabSnapshotStore {
         memoryCache.removeValue(forKey: id)
         lruOrder.removeAll { $0 == id }
         incognitoCache.removeValue(forKey: id)
+        capturedAtById.removeValue(forKey: id)
         lock.unlock()
 
         let path = filePath(forTabId: id)
@@ -1009,12 +1216,18 @@ final class TabSnapshotStore {
 
     func clearIncognito() {
         lock.lock()
+        for id in incognitoCache.keys {
+            capturedAtById.removeValue(forKey: id)
+        }
         incognitoCache.removeAll()
         lock.unlock()
     }
 
     func purgeMemoryCache() {
         lock.lock()
+        for id in memoryCache.keys {
+            capturedAtById.removeValue(forKey: id)
+        }
         memoryCache.removeAll()
         lruOrder.removeAll()
         lock.unlock()

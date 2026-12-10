@@ -73,9 +73,33 @@ final class BottomBarView: UIView {
     private weak var currentSafeAreaGuide: UILayoutGuide?
     private var minimizedTapGesture: UITapGestureRecognizer!
     private var didTriggerSwipeInGesture: Bool = false
+    private struct RenderedBarState: Equatable {
+        let urlString: String
+        let space: BrowserSpace
+        let canGoBack: Bool
+        let canGoForward: Bool
+        let isLoading: Bool
+        let tabCount: Int
+        let isPageTranslated: Bool
+        let isLockdownActive: Bool
+        let hasCustomSitePolicy: Bool
+        let hasActiveDownloads: Bool
+    }
+
+    private struct TrailingButtonState: Equatable {
+        let hasActiveDownloads: Bool
+        let isStartPage: Bool
+        let isTranslated: Bool
+    }
+
     private var hasActiveDownloads: Bool = DownloadManager.shared.hasActiveDownloads
     private var lastIsStartPage: Bool = true
     private var lastIsTranslated: Bool = false
+    private var lastRenderedState: RenderedBarState?
+    private var lastTrailingButtonState: TrailingButtonState?
+    private var lastReloadLoadingState: Bool?
+    private var lastProgressVisible: Bool = false
+    private var lastProgressValue: Float = 0
     private var downloadStateCancellable: AnyCancellable?
 
     override init(frame: CGRect) {
@@ -455,7 +479,8 @@ final class BottomBarView: UIView {
             : UIColor.white.withAlphaComponent(0.68)).cgColor
 
         if let badgeBox = tabCountLabel.superview {
-            badgeBox.layer.borderColor = UIColor.label.cgColor
+            let isIncog = lastRenderedState?.space.isIncognito ?? false
+            badgeBox.layer.borderColor = (isIncog ? UIColor.systemPurple : UIColor.label).cgColor
         }
     }
 
@@ -470,12 +495,21 @@ final class BottomBarView: UIView {
     }
 
     private func updateReloadIcon(loading: Bool) {
+        guard lastReloadLoadingState != loading else { return }
+        lastReloadLoadingState = loading
         let sym = loading ? "xmark" : "arrow.clockwise"
         let cfg = UIImage.SymbolConfiguration(pointSize: 11.5, weight: .bold)
         reloadStopButton.setImage(UIImage(systemName: sym, withConfiguration: cfg), for: .normal)
     }
 
     private func applyTrailingButtonAppearance() {
+        let next = TrailingButtonState(
+            hasActiveDownloads: hasActiveDownloads,
+            isStartPage: lastIsStartPage,
+            isTranslated: lastIsTranslated
+        )
+        guard lastTrailingButtonState != next else { return }
+        lastTrailingButtonState = next
         if hasActiveDownloads {
             let cfg = UIImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
             translateButton.setImage(UIImage(systemName: "arrow.down.circle.fill", withConfiguration: cfg), for: .normal)
@@ -507,6 +541,23 @@ final class BottomBarView: UIView {
         hasCustomSitePolicy: Bool = false,
         hasActiveDownloads: Bool = DownloadManager.shared.hasActiveDownloads
     ) {
+        updateProgress(isLoading: isLoading, progress: progress)
+
+        let nextState = RenderedBarState(
+            urlString: urlString,
+            space: space,
+            canGoBack: canGoBack,
+            canGoForward: canGoForward,
+            isLoading: isLoading,
+            tabCount: tabCount,
+            isPageTranslated: isPageTranslated,
+            isLockdownActive: isLockdownActive,
+            hasCustomSitePolicy: hasCustomSitePolicy,
+            hasActiveDownloads: hasActiveDownloads
+        )
+        guard nextState != lastRenderedState else { return }
+        lastRenderedState = nextState
+
         backButton.isEnabled = canGoBack
         backButton.alpha = canGoBack ? 1.0 : 0.34
         forwardButton.isEnabled = canGoForward
@@ -564,8 +615,6 @@ final class BottomBarView: UIView {
             miniSecurityIcon.tintColor = .systemOrange
         }
 
-        updateProgress(isLoading: isLoading, progress: progress)
-
         tabCountLabel.text = tabCount > 99 ? "99" : "\(max(1, tabCount))"
         if let badgeBox = tabCountLabel.superview {
             badgeBox.layer.borderColor = (space.isIncognito ? UIColor.systemPurple : UIColor.label).cgColor
@@ -576,11 +625,19 @@ final class BottomBarView: UIView {
     func updateProgress(isLoading: Bool, progress: Double) {
         if isLoading && progress < 0.99 {
             let p = Float(max(0.06, progress))
+            if lastProgressVisible && abs(p - lastProgressValue) < 0.005 {
+                return
+            }
+            lastProgressVisible = true
+            lastProgressValue = p
             progressView.isHidden = false
             progressView.setProgress(p, animated: true)
             miniProgressView.isHidden = false
             miniProgressView.setProgress(p, animated: true)
         } else {
+            guard lastProgressVisible else { return }
+            lastProgressVisible = false
+            lastProgressValue = 0
             progressView.isHidden = true
             progressView.setProgress(0, animated: false)
             miniProgressView.isHidden = true

@@ -716,9 +716,9 @@ final class UserscriptManager {
 
     func invokeMenuCommand(_ cmd: UserscriptMenuCommand, on webView: WKWebView?) {
         guard let webView = webView else { return }
-        let arg = jsStringLiteral(cmd.id)
-        webView.evaluateJavaScript(
-            "window.__jbInvokeMenuCommand && window.__jbInvokeMenuCommand(\(arg));",
+        webView.callAsyncJavaScript(
+            "if (window.__jbInvokeMenuCommand) { window.__jbInvokeMenuCommand(cmdId); }",
+            arguments: ["cmdId": cmd.id],
             in: nil,
             in: .page,
             completionHandler: nil
@@ -805,8 +805,8 @@ final class UserscriptManager {
                 req.httpBody = reqBody.data(using: .utf8)
             }
 
-            xhrSession.dataTask(with: req) { [weak self, weak webView] data, resp, err in
-                guard let self = self, let webView = webView else { return }
+            xhrSession.dataTask(with: req) { [weak webView] data, resp, err in
+                guard let webView = webView else { return }
                 var responseDict: [String: Any] = [:]
                 if let err = err as NSError? {
                     responseDict["error"] = err.localizedDescription
@@ -836,12 +836,10 @@ final class UserscriptManager {
                     }
                 }
 
-                guard let jsonData = try? JSONSerialization.data(withJSONObject: responseDict, options: []),
-                      let jsonStr = String(data: jsonData, encoding: .utf8) else { return }
-                let idLit = self.jsStringLiteral(reqId)
                 DispatchQueue.main.async {
-                    webView.evaluateJavaScript(
-                        "window.__jbDeliverGMXHR && window.__jbDeliverGMXHR(\(idLit), \(jsonStr));",
+                    webView.callAsyncJavaScript(
+                        "if (window.__jbDeliverGMXHR) { window.__jbDeliverGMXHR(id, payload); }",
+                        arguments: ["id": reqId, "payload": responseDict],
                         in: nil,
                         in: .page,
                         completionHandler: nil

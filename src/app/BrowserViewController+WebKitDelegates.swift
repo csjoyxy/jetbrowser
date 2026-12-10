@@ -101,35 +101,9 @@ extension BrowserViewController:
     WKDownloadDelegate,
     WKScriptMessageHandler
 {
-    // MARK: - WKScriptMessageHandler (Unthrottled Gesture, Safari Scroll & Userscript GM_* Bridge)
+    // MARK: - WKScriptMessageHandler (Native CSS Fetch, Diagnostics, Translation & Userscript GM_* Bridge)
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        if message.name == WebCompatEngine.interactionMessageHandlerName {
-            let now = Date().timeIntervalSince1970
-            let kind = (message.body as? String) ?? ""
-            if kind == "gesture" {
-                lastUserTouchTime = now
-                return
-            }
-            guard config.autoMinimizeBarOnScroll && !isAddressBarManuallyLockedMinimized else {
-                return
-            }
-            guard config.addressBarPosition == .bottom,
-                  currentTab?.isStartPage == false,
-                  omnibarOverlay.isHidden,
-                  findBar.isHidden,
-                  presentedViewController == nil,
-                  (now - lastBarTransitionAt) > 0.26 else {
-                return
-            }
-            if kind == "bar:collapse" && !isAddressBarMinimized {
-                setAddressBarMinimized(true, animated: true)
-            } else if kind == "bar:expand" && isAddressBarMinimized {
-                setAddressBarMinimized(false, animated: true)
-            }
-            return
-        }
-
         if message.name == WebCompatEngine.cssFetchMessageHandlerName {
             handleNativeCSSFetchMessage(message)
             return
@@ -239,17 +213,12 @@ extension BrowserViewController:
         let pageHost = message.frameInfo.request.url?.host ?? webView.url?.host ?? ""
         let pageIsPrivate = !pageHost.isEmpty && JBURLHelper.isPrivateOrLocalHost(pageHost)
 
-        guard let idData = try? JSONSerialization.data(withJSONObject: [reqId], options: []),
-              let idArrStr = String(data: idData, encoding: .utf8),
-              idArrStr.count >= 2 else { return }
-        let idStart = idArrStr.index(after: idArrStr.startIndex)
-        let idEnd = idArrStr.index(before: idArrStr.endIndex)
-        let idLit = String(idArrStr[idStart..<idEnd])
-
-        let deliverResult: (WKWebView, String) -> Void = { wv, payloadLit in
+        let deliverResult: (WKWebView, String?) -> Void = { wv, cssText in
             DispatchQueue.main.async {
-                wv.evaluateJavaScript(
-                    "window.__jbResolveCSSFetch && window.__jbResolveCSSFetch(\(idLit), \(payloadLit));",
+                let cssArg: Any = cssText ?? NSNull()
+                wv.callAsyncJavaScript(
+                    "if (window.__jbResolveCSSFetch) { window.__jbResolveCSSFetch(id, cssText); }",
+                    arguments: ["id": reqId, "cssText": cssArg],
                     in: frameInfo,
                     in: .page,
                     completionHandler: nil
@@ -258,7 +227,7 @@ extension BrowserViewController:
         }
 
         if !pageIsPrivate && JBURLHelper.isPrivateOrLocalHost(targetHost) {
-            deliverResult(webView, "null")
+            deliverResult(webView, nil)
             return
         }
 
@@ -271,7 +240,7 @@ extension BrowserViewController:
 
         let task = WebCompatEngine.cssFetchSession.dataTask(with: req) { [weak webView] data, response, error in
             guard let webView = webView else { return }
-            var cssPayloadLit = "null"
+            var resolvedCSS: String? = nil
             if error == nil,
                let http = response as? HTTPURLResponse,
                (200...299).contains(http.statusCode),
@@ -286,17 +255,12 @@ extension BrowserViewController:
                    let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
                     let headTrim = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     let looksNonCSS = headTrim.hasPrefix("<") || headTrim.hasPrefix("{") || headTrim.hasPrefix("[")
-                    if !looksNonCSS,
-                       let encoded = try? JSONSerialization.data(withJSONObject: [text], options: []),
-                       let arrStr = String(data: encoded, encoding: .utf8),
-                       arrStr.count >= 2 {
-                        let sIdx = arrStr.index(after: arrStr.startIndex)
-                        let eIdx = arrStr.index(before: arrStr.endIndex)
-                        cssPayloadLit = String(arrStr[sIdx..<eIdx])
+                    if !looksNonCSS {
+                        resolvedCSS = text
                     }
                 }
             }
-            deliverResult(webView, cssPayloadLit)
+            deliverResult(webView, resolvedCSS)
         }
         task.taskDescription = pageIsPrivate ? "priv" : "pub"
         task.resume()

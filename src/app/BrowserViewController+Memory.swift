@@ -228,11 +228,9 @@ extension BrowserViewController {
             && wv.bounds.width > 20
             && wv.bounds.height > 20
             && UIApplication.shared.applicationState == .active
-            && !reason.contains("terminated") {
-            let renderer = UIGraphicsImageRenderer(bounds: wv.bounds)
-            let snap = renderer.image { _ in
-                wv.drawHierarchy(in: wv.bounds, afterScreenUpdates: false)
-            }
+            && !reason.contains("terminated")
+            && !TabSnapshotStore.shared.hasFreshSnapshot(forTabId: id, isIncognito: config.tabs[idx].space.isIncognito, maxAge: 2.5),
+           let snap = TabSnapshotStore.captureDownsampledImage(from: wv) {
             TabSnapshotStore.shared.store(image: snap, forTabId: id, isIncognito: config.tabs[idx].space.isIncognito)
         }
         let liveURL = JBURLHelper.sanitizePersistedURL(wv.url?.absoluteString)
@@ -659,7 +657,8 @@ extension BrowserViewController {
         if let activeId = currentTab?.id {
             captureSnapshotForTab(id: activeId)
         }
-        config.save()
+        config.save(immediate: true)
+        HistoryStore.shared.flushPendingSave()
 
         reconcileAutoLowPowerMode()
 
@@ -716,6 +715,8 @@ extension BrowserViewController {
 
     @objc private func handleWillTerminate() {
         reconcileAutoLowPowerMode(immediateRestore: true, forceRestore: true)
+        BrowserConfig.flushPendingSave()
+        HistoryStore.shared.flushPendingSave()
     }
 
     private func cancelPendingLowPowerRestore() {

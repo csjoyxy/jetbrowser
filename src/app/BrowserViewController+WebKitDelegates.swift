@@ -355,12 +355,46 @@ extension BrowserViewController:
         decisionHandler(.allow)
     }
 
+    private func sanitizeTabURLAfterDownloadHandoff(for webView: WKWebView) {
+        guard let (tid, _) = webViews.first(where: { $0.value === webView }),
+              let idx = config.tabs.firstIndex(where: { $0.id == tid }) else {
+            return
+        }
+        if let committed = webView.backForwardList.currentItem {
+            let committedURL = JBURLHelper.sanitizePersistedURL(committed.url.absoluteString)
+            if !committedURL.isEmpty {
+                config.tabs[idx].urlString = committedURL
+            }
+            if let title = committed.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+                config.tabs[idx].title = title
+            }
+            downloadOnlyTabIds.remove(tid)
+        } else {
+            // Pure download tab (never committed a normal webpage): clear persisted download URL
+            // so restarting the app never re-triggers the same download link automatically.
+            downloadOnlyTabIds.insert(tid)
+            config.tabs[idx].urlString = ""
+            config.tabs[idx].title = "起始页"
+            config.tabs[idx].isHibernated = false
+        }
+        config.save()
+        if tid == currentTab?.id {
+            refreshAddressBarState()
+        }
+    }
+
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
         download.delegate = self
+        if navigationAction.targetFrame?.isMainFrame ?? true {
+            sanitizeTabURLAfterDownloadHandoff(for: webView)
+        }
     }
 
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
         download.delegate = self
+        if navigationResponse.isForMainFrame {
+            sanitizeTabURLAfterDownloadHandoff(for: webView)
+        }
     }
 
     private func makeUniqueDownloadDestinationURL(suggestedFilename: String) -> URL {
@@ -410,6 +444,18 @@ extension BrowserViewController:
         completionHandler: @escaping (URL?) -> Void
     ) {
         let destGuard = DownloadDestinationGuard(completionHandler)
+        if let rawURL = response.url?.absoluteString, !rawURL.isEmpty {
+            let now = ProcessInfo.processInfo.systemUptime
+            if let prevAt = recentDownloadPromptAt[rawURL], (now - prevAt) < 2.0 {
+                JBLogVerbose("DOWNLOAD", "Deduplicated rapid duplicate download prompt url=\(JBLogger.maskURL(response.url))")
+                destGuard.invoke(nil)
+                return
+            }
+            if recentDownloadPromptAt.count >= 32 {
+                recentDownloadPromptAt = recentDownloadPromptAt.filter { (now - $0.value) < 10.0 }
+            }
+            recentDownloadPromptAt[rawURL] = now
+        }
         let rawSuggested = suggestedFilename.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayFilename: String = {
             let cleaned = rawSuggested
@@ -463,7 +509,7 @@ extension BrowserViewController:
                 while let presented = presenter.presentedViewController, !presented.isBeingDismissed {
                     presenter = presented
                 }
-                if presenter is UIAlertController || presenter.isBeingDismissed || presenter.presentedViewController != nil {
+                if presenter is UIAlertController || presenter is UIActivityViewController || presenter.isBeingDismissed || presenter.presentedViewController != nil {
                     if remainingRetries > 0 {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                             guard self != nil else {
@@ -526,17 +572,126 @@ extension BrowserViewController:
     func downloadDidFinish(_ download: WKDownload) {
         guard let item = DownloadManager.shared.completeDownload(download) else { return }
         JBLog("DOWNLOAD", "Completed \(item.filename)")
-        if !(presentedViewController is UIHostingController<HistoryAndDownloadsSheetView>) {
-            let toastHost: UIView = (presentedViewController != nil && !(presentedViewController is UIAlertController))
-                ? presentedViewController!.view
-                : view
-            JBToastBanner.show(
-                in: toastHost,
-                message: "下载完成：\(item.filename)",
-                symbol: "checkmark.circle.fill",
-                tint: .systemGreen,
-                duration: 1.5
-            )
+        if presentedViewController is UIHostingController<HistoryAndDownloadsSheetView> {
+            return
+        }
+        guard UIApplication.shared.applicationState == .active, view.window != nil else {
+            return
+        }
+
+        let fileURL = item.destinationURL
+        let fileExt = fileURL.pathExtension.lowercased()
+        let isHTML = (fileExt == "html" || fileExt == "htm" || fileExt == "xhtml")
+        let actualBytes: Int64 = {
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+               let sz = attrs[.size] as? NSNumber,
+               sz.int64Value > 0 {
+                return sz.int64Value
+            }
+            return max(item.receivedBytes, item.expectedBytes)
+        }()
+        let sizeText = actualBytes > 0
+            ? ByteCountFormatter.string(fromByteCount: actualBytes, countStyle: .file)
+            : "已完成"
+
+        enqueueDownloadConfirmation { [weak self] in
+            let releaseQueueAfterDismiss: () -> Void = { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self] in
+                    guard let self = self else { return }
+                    self.isPresentingDownloadConfirmation = false
+                    self.drainPendingDownloadConfirmations()
+                }
+            }
+
+            guard let self = self,
+                  self.view.window != nil,
+                  UIApplication.shared.applicationState == .active else {
+                self?.isPresentingDownloadConfirmation = false
+                self?.drainPendingDownloadConfirmations()
+                return
+            }
+
+            func attemptPresentCompletion(remainingRetries: Int) {
+                guard self.view.window != nil, UIApplication.shared.applicationState == .active else {
+                    self.isPresentingDownloadConfirmation = false
+                    self.drainPendingDownloadConfirmations()
+                    return
+                }
+                if self.presentedViewController is UIHostingController<HistoryAndDownloadsSheetView> {
+                    releaseQueueAfterDismiss()
+                    return
+                }
+
+                var presenter: UIViewController = self
+                while let presented = presenter.presentedViewController, !presented.isBeingDismissed {
+                    presenter = presented
+                }
+                if presenter is UIAlertController || presenter is UIActivityViewController || presenter.isBeingDismissed || presenter.presentedViewController != nil {
+                    if remainingRetries > 0 {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                            guard self != nil else { return }
+                            attemptPresentCompletion(remainingRetries: remainingRetries - 1)
+                        }
+                        return
+                    }
+                    let toastHost: UIView = (self.presentedViewController != nil && !(self.presentedViewController is UIAlertController))
+                        ? self.presentedViewController!.view
+                        : self.view
+                    JBToastBanner.show(
+                        in: toastHost,
+                        message: "下载完成：\(item.filename)",
+                        symbol: "checkmark.circle.fill",
+                        tint: .systemGreen,
+                        duration: 2.0
+                    )
+                    releaseQueueAfterDismiss()
+                    return
+                }
+
+                let alert = UIAlertController(
+                    title: "下载完成",
+                    message: "文件名：\(item.filename)\n大小：\(sizeText)",
+                    preferredStyle: .alert
+                )
+                alert.addAction(UIAlertAction(title: "稍后查看", style: .cancel) { _ in
+                    releaseQueueAfterDismiss()
+                })
+                if isHTML {
+                    let previewAction = UIAlertAction(title: "立即预览 HTML", style: .default) { [weak self] _ in
+                        releaseQueueAfterDismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                            guard let self = self else { return }
+                            if self.presentedViewController != nil {
+                                self.dismiss(animated: true) { [weak self] in
+                                    self?.previewLocalHTMLFile(fileURL)
+                                }
+                            } else {
+                                self.previewLocalHTMLFile(fileURL)
+                            }
+                        }
+                    }
+                    alert.addAction(previewAction)
+                    alert.addAction(UIAlertAction(title: "打开 / 分享", style: .default) { [weak self] _ in
+                        releaseQueueAfterDismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                            self?.presentSystemShare(items: [fileURL])
+                        }
+                    })
+                    alert.preferredAction = previewAction
+                } else {
+                    let openAction = UIAlertAction(title: "立即打开 / 分享", style: .default) { [weak self] _ in
+                        releaseQueueAfterDismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                            self?.presentSystemShare(items: [fileURL])
+                        }
+                    }
+                    alert.addAction(openAction)
+                    alert.preferredAction = openAction
+                }
+                presenter.present(alert, animated: true)
+            }
+
+            attemptPresentCompletion(remainingRetries: 10)
         }
     }
 
@@ -571,6 +726,9 @@ extension BrowserViewController:
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if let (tid, _) = webViews.first(where: { $0.value === webView }) {
+            downloadOnlyTabIds.remove(tid)
+        }
         applyPageZoom(to: webView, url: webView.url)
         if webView === currentWebView {
             reconcileAutoLowPowerMode()

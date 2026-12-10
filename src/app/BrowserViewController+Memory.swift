@@ -233,12 +233,14 @@ extension BrowserViewController {
            let snap = TabSnapshotStore.captureDownsampledImage(from: wv) {
             TabSnapshotStore.shared.store(image: snap, forTabId: id, isIncognito: config.tabs[idx].space.isIncognito)
         }
-        let liveURL = JBURLHelper.sanitizePersistedURL(wv.url?.absoluteString)
-        if !liveURL.isEmpty {
-            config.tabs[idx].urlString = liveURL
-        }
-        if let liveTitle = wv.title?.trimmingCharacters(in: .whitespacesAndNewlines), !liveTitle.isEmpty {
-            config.tabs[idx].title = liveTitle
+        if !downloadOnlyTabIds.contains(id) {
+            let liveURL = JBURLHelper.sanitizePersistedURL(wv.url?.absoluteString)
+            if !liveURL.isEmpty {
+                config.tabs[idx].urlString = liveURL
+            }
+            if let liveTitle = wv.title?.trimmingCharacters(in: .whitespacesAndNewlines), !liveTitle.isEmpty {
+                config.tabs[idx].title = liveTitle
+            }
         }
         config.tabs[idx].scrollYRatio = captureScrollRatio(for: wv)
         config.tabs[idx].isHibernated = true

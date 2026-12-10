@@ -390,6 +390,8 @@ final class BrowserViewController: UIViewController,
     var webViews: [String: WKWebView] = [:]
     private var kvoTokens: [String: [NSKeyValueObservation]] = [:]
     var popupOpenerTabIds: [String: String] = [:]
+    var downloadOnlyTabIds: Set<String> = []
+    var recentDownloadPromptAt: [String: TimeInterval] = [:]
     var pendingDownloadConfirmations: [() -> Void] = []
     var isPresentingDownloadConfirmation: Bool = false
     var pendingScrollRestoreRatio: [String: Double] = [:]
@@ -1163,6 +1165,7 @@ final class BrowserViewController: UIViewController,
     func closeTab(id: String) {
         guard let idx = config.tabs.firstIndex(where: { $0.id == id }) else { return }
         let removed = config.tabs.remove(at: idx)
+        downloadOnlyTabIds.remove(id)
         let openerId = popupOpenerTabIds.removeValue(forKey: id)
         popupOpenerTabIds = popupOpenerTabIds.filter { $0.value != id }
         TabSnapshotStore.shared.remove(forTabId: id)
@@ -1354,10 +1357,6 @@ final class BrowserViewController: UIViewController,
             ucc.addUserScript(WebCompatEngine.makeCSSCompatUserScript())
             ucc.addUserScript(WebCompatEngine.makeInputContrastFixUserScript())
         }
-        // Decoupled from heavy WebCompat polyfills: always eliminate janky smooth-scroll animation on Gemini
-        if host == "gemini.google.com" || host.isEmpty {
-            ucc.addUserScript(WebCompatEngine.makeGeminiInstantScrollUserScript())
-        }
         ucc.addUserScript(WebCompatEngine.makeInteractionHelperUserScript())
 
         for us in UserscriptManager.shared.buildUserScripts(globalEnabled: config.userscriptsEnabled) {
@@ -1406,6 +1405,7 @@ final class BrowserViewController: UIViewController,
 
     func destroyWebViewCollectingVictims(forTabId id: String, flushPool: Bool = false) -> [NSNumber] {
         kvoTokens.removeValue(forKey: id)?.forEach { $0.invalidate() }
+        downloadOnlyTabIds.remove(id)
         tabLoadGeneration[id] = (tabLoadGeneration[id] ?? 0) &+ 1
         guard let wv = webViews.removeValue(forKey: id) else { return [] }
         PageTranslationEngine.shared.removeWebView(wv)
@@ -1450,6 +1450,7 @@ final class BrowserViewController: UIViewController,
         }
 
         kvoTokens.removeValue(forKey: id)?.forEach { $0.invalidate() }
+        downloadOnlyTabIds.remove(id)
         tabLoadGeneration[id] = (tabLoadGeneration[id] ?? 0) &+ 1
         guard let wv = webViews.removeValue(forKey: id) else { return 0 }
         PageTranslationEngine.shared.removeWebView(wv)
@@ -1637,6 +1638,7 @@ final class BrowserViewController: UIViewController,
 
         startPageView.isHidden = true
         let tab = config.tabs[idx]
+        downloadOnlyTabIds.remove(tab.id)
         let wv = webViews[tab.id] ?? buildWebView(for: tab)
         attachWebViewIfNeeded(wv)
         let enforceLockdown = shouldEnforceLockdown(forURL: url.absoluteString)
@@ -1660,6 +1662,9 @@ final class BrowserViewController: UIViewController,
     func syncTabMetadata(from webView: WKWebView) {
         guard let (tid, _) = webViews.first(where: { $0.value === webView }),
               let idx = config.tabs.firstIndex(where: { $0.id == tid }) else { return }
+        if downloadOnlyTabIds.contains(tid) {
+            return
+        }
         if let u = webView.url?.absoluteString {
             let clean = JBURLHelper.sanitizePersistedURL(u)
             if !clean.isEmpty {
@@ -2414,12 +2419,22 @@ final class BrowserViewController: UIViewController,
     }
 
     func presentSystemShare(items: [Any]) {
+        var presenter: UIViewController = self
+        while let presented = presenter.presentedViewController, !presented.isBeingDismissed {
+            presenter = presented
+        }
         let act = UIActivityViewController(activityItems: items, applicationActivities: nil)
         if let pop = act.popoverPresentationController {
-            pop.sourceView = addressBar
-            pop.sourceRect = addressBar.bounds
+            if presenter === self {
+                pop.sourceView = addressBar
+                pop.sourceRect = addressBar.bounds
+            } else {
+                pop.sourceView = presenter.view
+                pop.sourceRect = CGRect(x: presenter.view.bounds.midX, y: 64, width: 1, height: 1)
+                pop.permittedArrowDirections = []
+            }
         }
-        present(act, animated: true)
+        presenter.present(act, animated: true)
     }
 
     func promptAndInstallUserscript(from url: URL) {

@@ -801,9 +801,11 @@ extension BrowserViewController {
     }
 
     @objc private func handleWillEnterForeground() {
+        lastForegroundTransitionUptime = ProcessInfo.processInfo.systemUptime
         // Cancel any in-flight --bg-guard waves within <= 1s
         bgEpochCounter &+= 1
         writeBgEpoch(bgEpochCounter)
+        prewarmPersistentDataStoreCookies()
         syncGlobalLockdownPolicy()
         startForegroundIdleTimer()
         restoreBgTerminatedActiveTabIfNeeded()

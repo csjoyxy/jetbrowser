@@ -383,8 +383,27 @@ extension BrowserViewController:
         }
     }
 
+    private func cleanupDownloadOnlyWebViewIfNeeded(for download: WKDownload) {
+        let key = ObjectIdentifier(download)
+        guard let tid = downloadOriginTabIds.removeValue(forKey: key) else { return }
+        guard downloadOnlyTabIds.contains(tid) else { return }
+        if downloadOriginTabIds.values.contains(tid) {
+            return
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.downloadOnlyTabIds.contains(tid) else { return }
+            self.destroyWebView(forTabId: tid, reapProcess: false)
+            if tid == self.currentTab?.id {
+                self.renderActiveTab()
+            }
+        }
+    }
+
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
         download.delegate = self
+        if let (tid, _) = webViews.first(where: { $0.value === webView }) {
+            downloadOriginTabIds[ObjectIdentifier(download)] = tid
+        }
         if navigationAction.targetFrame?.isMainFrame ?? true {
             sanitizeTabURLAfterDownloadHandoff(for: webView)
         }
@@ -392,6 +411,9 @@ extension BrowserViewController:
 
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
         download.delegate = self
+        if let (tid, _) = webViews.first(where: { $0.value === webView }) {
+            downloadOriginTabIds[ObjectIdentifier(download)] = tid
+        }
         if navigationResponse.isForMainFrame {
             sanitizeTabURLAfterDownloadHandoff(for: webView)
         }
@@ -449,6 +471,7 @@ extension BrowserViewController:
             if let prevAt = recentDownloadPromptAt[rawURL], (now - prevAt) < 2.0 {
                 JBLogVerbose("DOWNLOAD", "Deduplicated rapid duplicate download prompt url=\(JBLogger.maskURL(response.url))")
                 destGuard.invoke(nil)
+                cleanupDownloadOnlyWebViewIfNeeded(for: download)
                 return
             }
             if recentDownloadPromptAt.count >= 32 {
@@ -492,6 +515,7 @@ extension BrowserViewController:
 
             guard let self = self, self.view.window != nil else {
                 destGuard.invoke(nil)
+                self?.cleanupDownloadOnlyWebViewIfNeeded(for: download)
                 self?.isPresentingDownloadConfirmation = false
                 self?.drainPendingDownloadConfirmations()
                 return
@@ -500,6 +524,7 @@ extension BrowserViewController:
             func attemptPresent(remainingRetries: Int) {
                 guard self.view.window != nil else {
                     destGuard.invoke(nil)
+                    self.cleanupDownloadOnlyWebViewIfNeeded(for: download)
                     self.isPresentingDownloadConfirmation = false
                     self.drainPendingDownloadConfirmations()
                     return
@@ -521,6 +546,7 @@ extension BrowserViewController:
                         return
                     }
                     destGuard.invoke(nil)
+                    self.cleanupDownloadOnlyWebViewIfNeeded(for: download)
                     JBToastBanner.show(
                         in: self.view,
                         message: "当前弹窗未关闭，已跳过下载：\(displayFilename)",
@@ -536,8 +562,9 @@ extension BrowserViewController:
                     message: "文件名：\(displayFilename)\n预估大小：\(sizeText)\n来源域名：\(sourceDomain)",
                     preferredStyle: .alert
                 )
-                alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in
+                alert.addAction(UIAlertAction(title: "取消", style: .cancel) { [weak self] _ in
                     destGuard.invoke(nil)
+                    self?.cleanupDownloadOnlyWebViewIfNeeded(for: download)
                     releaseQueueAfterDismiss()
                 })
                 alert.addAction(UIAlertAction(title: "下载", style: .default) { [weak self] _ in
@@ -570,6 +597,7 @@ extension BrowserViewController:
     }
 
     func downloadDidFinish(_ download: WKDownload) {
+        cleanupDownloadOnlyWebViewIfNeeded(for: download)
         guard let item = DownloadManager.shared.completeDownload(download) else { return }
         JBLog("DOWNLOAD", "Completed \(item.filename)")
         if presentedViewController is UIHostingController<HistoryAndDownloadsSheetView> {
@@ -696,6 +724,7 @@ extension BrowserViewController:
     }
 
     func download(_ download: WKDownload, didFailWithError error: any Error, resumeData: Data?) {
+        cleanupDownloadOnlyWebViewIfNeeded(for: download)
         let res = DownloadManager.shared.failDownload(download)
         guard let item = res.item else { return }
         try? FileManager.default.removeItem(at: item.destinationURL)
@@ -739,9 +768,20 @@ extension BrowserViewController:
         syncTabMetadata(from: webView)
         applyPageZoom(to: webView, url: webView.url)
         let store = webView.configuration.websiteDataStore
+        let storeKey = ObjectIdentifier(store)
         let netPID = JBBridgeWebViewNetworkingPID(webView)
-        if store.isPersistent && netPID > 0 {
-            warmedStoreNetPIDs[ObjectIdentifier(store)] = netPID
+        if store.isPersistent && netPID > 0 && warmedStoreNetPIDs[storeKey] != netPID {
+            store.httpCookieStore.getAllCookies { [weak self] cookies in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    if !cookies.isEmpty {
+                        self.storesKnownWithCookies.insert(storeKey)
+                        self.warmedStoreNetPIDs[storeKey] = netPID
+                    } else if !self.storesKnownWithCookies.contains(storeKey) {
+                        self.warmedStoreNetPIDs[storeKey] = netPID
+                    }
+                }
+            }
         }
         var finishedTabKeepAliveLocked = false
         if let (tid, _) = webViews.first(where: { $0.value === webView }),
@@ -792,7 +832,7 @@ setTimeout(function() {
         if !isIgnoredNoise {
             JBLogVerbose("NAV-FAIL", "stage=provisional url=\(JBLogger.maskURL(webView.url)) code=\(nsErr.code) domain=\(nsErr.domain) err=\(error.localizedDescription)")
         }
-        handleWebLoadError(webView: webView, error: nsErr)
+        handleWebLoadError(webView: webView, error: nsErr, isProvisional: true)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
@@ -802,10 +842,10 @@ setTimeout(function() {
         if !isIgnoredNoise {
             JBLogVerbose("NAV-FAIL", "stage=commit url=\(JBLogger.maskURL(webView.url)) code=\(nsErr.code) domain=\(nsErr.domain) err=\(error.localizedDescription)")
         }
-        handleWebLoadError(webView: webView, error: nsErr)
+        handleWebLoadError(webView: webView, error: nsErr, isProvisional: false)
     }
 
-    private func handleWebLoadError(webView: WKWebView, error: NSError) {
+    private func handleWebLoadError(webView: WKWebView, error: NSError, isProvisional: Bool) {
         if error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled { return }
         if error.domain == "WebKitErrorDomain" && (error.code == 102 || error.code == 204) { return }
         guard webView === currentWebView else { return }
@@ -813,6 +853,36 @@ setTimeout(function() {
             ?? webView.url?.absoluteString
             ?? currentTab?.urlString
             ?? ""
+
+        let isTransientOffline = (error.domain == NSURLErrorDomain)
+            && (error.code == NSURLErrorNotConnectedToInternet || error.code == NSURLErrorNetworkConnectionLost)
+        if isProvisional,
+           isTransientOffline,
+           let tid = currentTab?.id,
+           let retryURL = URL(string: failedURL),
+           let scheme = retryURL.scheme?.lowercased(),
+           (scheme == "http" || scheme == "https"),
+           lastForegroundTransitionUptime > 0,
+           (ProcessInfo.processInfo.systemUptime - lastForegroundTransitionUptime) <= 3.0,
+           fgTransientRetryEpochByTabId[tid] != bgEpochCounter {
+            fgTransientRetryEpochByTabId[tid] = bgEpochCounter
+            let expectedGen = tabLoadGeneration[tid]
+            let hostLabel = JBURLHelper.hostKey(failedURL)
+            JBLog("NAV", "Foreground transient error code=\(error.code) -> silent retry in 0.8s host=\(hostLabel.isEmpty ? "-" : hostLabel)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self, weak webView] in
+                guard let self = self,
+                      let webView = webView,
+                      UIApplication.shared.applicationState == .active,
+                      self.webViews[tid] === webView,
+                      self.currentTab?.id == tid,
+                      self.tabLoadGeneration[tid] == expectedGen else {
+                    return
+                }
+                self.performCookieSafeLoad(retryURL, forTabId: tid, on: webView)
+            }
+            return
+        }
+
         errorOverlay.configure(error: error, failedURL: failedURL)
         errorOverlay.isHidden = false
         refreshAddressBarState()

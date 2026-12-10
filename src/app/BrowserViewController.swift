@@ -391,6 +391,7 @@ final class BrowserViewController: UIViewController,
     private var kvoTokens: [String: [NSKeyValueObservation]] = [:]
     var popupOpenerTabIds: [String: String] = [:]
     var downloadOnlyTabIds: Set<String> = []
+    var downloadOriginTabIds: [ObjectIdentifier: String] = [:]
     var recentDownloadPromptAt: [String: TimeInterval] = [:]
     var pendingDownloadConfirmations: [() -> Void] = []
     var isPresentingDownloadConfirmation: Bool = false
@@ -411,7 +412,10 @@ final class BrowserViewController: UIViewController,
     var bgTerminatedActiveTabId: String? = nil
     var lastWebErrorRecord: WebErrorDedupRecord? = nil
     var warmedStoreNetPIDs: [ObjectIdentifier: pid_t] = [:]
-    private var tabLoadGeneration: [String: UInt64] = [:]
+    var storesKnownWithCookies: Set<ObjectIdentifier> = []
+    var tabLoadGeneration: [String: UInt64] = [:]
+    var lastForegroundTransitionUptime: TimeInterval = 0
+    var fgTransientRetryEpochByTabId: [String: UInt] = [:]
 
     static let lockdownIOQueue = DispatchQueue(label: "com.lili.jetbrowser.lockdown.io", qos: .utility)
     static let cachedSystemLockdownDomainsKey = "jb_cached_sys_lockdown_domains_v1"
@@ -459,6 +463,7 @@ final class BrowserViewController: UIViewController,
         JBLogger.shared.setLevel(config.effectiveLogLevel)
 
         syncGlobalLockdownPolicy()
+        prewarmPersistentDataStoreCookies()
         JBBridgeRegisterLockdownConfigChangedHandler { [weak self] in
             guard let self = self else { return }
             self.syncGlobalLockdownPolicy()
@@ -1166,6 +1171,7 @@ final class BrowserViewController: UIViewController,
         guard let idx = config.tabs.firstIndex(where: { $0.id == id }) else { return }
         let removed = config.tabs.remove(at: idx)
         downloadOnlyTabIds.remove(id)
+        fgTransientRetryEpochByTabId.removeValue(forKey: id)
         let openerId = popupOpenerTabIds.removeValue(forKey: id)
         popupOpenerTabIds = popupOpenerTabIds.filter { $0.value != id }
         TabSnapshotStore.shared.remove(forTabId: id)
@@ -1243,6 +1249,31 @@ final class BrowserViewController: UIViewController,
         }
         if let p2 = persona2DataStore {
             JBBridgeFlushWebsiteDataStoreCookies(p2)
+        }
+    }
+
+    func prewarmPersistentDataStoreCookies() {
+        var stores: [WKWebsiteDataStore] = [standardDataStore]
+        if let p1 = persona1DataStore {
+            stores.append(p1)
+        }
+        if let p2 = persona2DataStore {
+            stores.append(p2)
+        }
+        let activeStore = dataStore(for: config.activeSpace)
+        if activeStore.isPersistent && !stores.contains(where: { $0 === activeStore }) {
+            stores.append(activeStore)
+        }
+        for store in stores where store.isPersistent {
+            let storeKey = ObjectIdentifier(store)
+            store.fetchDataRecords(ofTypes: [WKWebsiteDataTypeCookies]) { [weak self] _ in
+                store.httpCookieStore.getAllCookies { cookies in
+                    guard !cookies.isEmpty else { return }
+                    DispatchQueue.main.async {
+                        self?.storesKnownWithCookies.insert(storeKey)
+                    }
+                }
+            }
         }
     }
 
@@ -1548,7 +1579,62 @@ final class BrowserViewController: UIViewController,
         applyForegroundJetsamProtectionSoon()
     }
 
-    private func performCookieSafeLoad(_ url: URL, forTabId tid: String, on wv: WKWebView) {
+    private final class CookieWarmupState {
+        var executed = false
+        var retryCount = 0
+    }
+
+    private func probeCookieWarmup(
+        store: WKWebsiteDataStore,
+        storeKey: ObjectIdentifier,
+        tid: String,
+        gen: UInt64,
+        wv: WKWebView,
+        attempt: Int,
+        maxInitialZeroRetries: Int,
+        state: CookieWarmupState,
+        fireLoad: @escaping (Bool, Int, Int) -> Void
+    ) {
+        guard !state.executed else { return }
+        store.fetchDataRecords(ofTypes: [WKWebsiteDataTypeCookies]) { [weak self, weak wv] _ in
+            store.httpCookieStore.getAllCookies { cookies in
+                DispatchQueue.main.async {
+                    guard let self = self, let wv = wv, !state.executed else { return }
+                    guard self.tabLoadGeneration[tid] == gen,
+                          self.webViews[tid] === wv else {
+                        state.executed = true
+                        return
+                    }
+                    if !cookies.isEmpty {
+                        fireLoad(false, cookies.count, attempt)
+                        return
+                    }
+                    let allowedRetries = self.storesKnownWithCookies.contains(storeKey) ? 8 : maxInitialZeroRetries
+                    if attempt < allowedRetries {
+                        state.retryCount = attempt + 1
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self, weak wv] in
+                            guard let self = self, let wv = wv, !state.executed else { return }
+                            self.probeCookieWarmup(
+                                store: store,
+                                storeKey: storeKey,
+                                tid: tid,
+                                gen: gen,
+                                wv: wv,
+                                attempt: attempt + 1,
+                                maxInitialZeroRetries: maxInitialZeroRetries,
+                                state: state,
+                                fireLoad: fireLoad
+                            )
+                        }
+                    } else {
+                        fireLoad(false, 0, attempt)
+                    }
+                }
+            }
+        }
+    }
+
+    func performCookieSafeLoad(_ url: URL, forTabId tid: String, on wv: WKWebView) {
         if url.isFileURL {
             tabLoadGeneration[tid] = (tabLoadGeneration[tid] ?? 0) &+ 1
             wv.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
@@ -1572,38 +1658,48 @@ final class BrowserViewController: UIViewController,
             return
         }
 
-        // Cold WebKit.Networking process barrier: synchronize persistent Cookies.binarycookies via IPC before first GET
+        // Cold / respawned WebKit.Networking barrier: synchronize persistent Cookies.binarycookies via IPC before first GET.
+        // On iOS 16.4, getAllCookies can transiently return [] right after Networking XPC respawns in background.
         let startUptime = ProcessInfo.processInfo.systemUptime
-        var executed = false
-        let fireLoad: (Bool, Int) -> Void = { [weak self, weak wv] timedOut, cookieCount in
-            guard let self = self, let wv = wv, !executed else { return }
-            executed = true
+        let maxInitialZeroRetries = storesKnownWithCookies.contains(storeKey) ? 8 : 2
+        let state = CookieWarmupState()
+
+        let fireLoad: (Bool, Int, Int) -> Void = { [weak self, weak wv] timedOut, cookieCount, retries in
+            guard let self = self, let wv = wv, !state.executed else { return }
+            state.executed = true
             guard self.tabLoadGeneration[tid] == gen,
                   self.webViews[tid] === wv else {
                 return
             }
             let liveNet = JBBridgeWebViewNetworkingPID(wv)
-            if !timedOut && liveNet > 0 {
+            if cookieCount > 0 {
+                self.storesKnownWithCookies.insert(storeKey)
+            }
+            if !timedOut && liveNet > 0 && (cookieCount > 0 || !self.storesKnownWithCookies.contains(storeKey)) {
                 self.warmedStoreNetPIDs[storeKey] = liveNet
             }
             let elapsedMs = Int(((ProcessInfo.processInfo.systemUptime - startUptime) * 1000.0).rounded())
             let hostLabel = JBURLHelper.hostKey(url.absoluteString)
             JBLog(
                 "COOKIE",
-                "Warm-up \(timedOut ? "timeout" : "ready") ms=\(elapsedMs) cookies=\(cookieCount) netPID=\(liveNet) host=\(hostLabel.isEmpty ? "-" : hostLabel)"
+                "Warm-up \(timedOut ? "timeout" : "ready") ms=\(elapsedMs) cookies=\(cookieCount) retries=\(retries) netPID=\(liveNet) host=\(hostLabel.isEmpty ? "-" : hostLabel)"
             )
             wv.load(req)
         }
 
-        store.fetchDataRecords(ofTypes: [WKWebsiteDataTypeCookies]) { _ in
-            store.httpCookieStore.getAllCookies { cookies in
-                DispatchQueue.main.async {
-                    fireLoad(false, cookies.count)
-                }
-            }
-        }
+        probeCookieWarmup(
+            store: store,
+            storeKey: storeKey,
+            tid: tid,
+            gen: gen,
+            wv: wv,
+            attempt: 0,
+            maxInitialZeroRetries: maxInitialZeroRetries,
+            state: state,
+            fireLoad: fireLoad
+        )
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-            fireLoad(true, -1)
+            fireLoad(true, -1, state.retryCount)
         }
     }
 
@@ -2351,6 +2447,11 @@ final class BrowserViewController: UIViewController,
             self.reapVictimPIDsAsync(victimPIDs)
             self.config.tabs.removeAll { $0.space == space }
             let live = (space == .persona1) ? self.persona1DataStore : self.persona2DataStore
+            if let live = live {
+                let key = ObjectIdentifier(live)
+                self.warmedStoreNetPIDs.removeValue(forKey: key)
+                self.storesKnownWithCookies.remove(key)
+            }
             JBBridgePurgeIsolatedDataStore(uuid, JBStoragePaths.isolatedStoresFallbackDir, live)
             if space == .persona1 { self.persona1DataStore = nil }
             if space == .persona2 { self.persona2DataStore = nil }

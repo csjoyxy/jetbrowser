@@ -431,6 +431,7 @@ final class BrowserViewController: UIViewController,
     var bgEpochCounter: UInt = 1
     var lastDidFinishJetsamApplyAt: TimeInterval = 0
     var lastAutoTrimAt: TimeInterval = 0
+    var lastDeepTrimAt: TimeInterval = 0
     var idleDehydrateTimer: Timer?
     var didBrowserEnableLowPowerMode: Bool = false
     var pendingLowPowerRestoreWorkItem: DispatchWorkItem?
@@ -1232,6 +1233,16 @@ final class BrowserViewController: UIViewController,
         }
     }
 
+    func flushPersistentDataStoreCookies() {
+        JBBridgeFlushWebsiteDataStoreCookies(standardDataStore)
+        if let p1 = persona1DataStore {
+            JBBridgeFlushWebsiteDataStoreCookies(p1)
+        }
+        if let p2 = persona2DataStore {
+            JBBridgeFlushWebsiteDataStoreCookies(p2)
+        }
+    }
+
     private func attachWebViewIfNeeded(_ wv: WKWebView) {
         if wv.superview !== webContainerView {
             wv.removeFromSuperview()
@@ -1342,6 +1353,9 @@ final class BrowserViewController: UIViewController,
             ucc.addUserScript(WebCompatEngine.makeCompatUserScript())
             ucc.addUserScript(WebCompatEngine.makeCSSCompatUserScript())
             ucc.addUserScript(WebCompatEngine.makeInputContrastFixUserScript())
+        }
+        // Decoupled from heavy WebCompat polyfills: always eliminate janky smooth-scroll animation on Gemini
+        if host == "gemini.google.com" || host.isEmpty {
             ucc.addUserScript(WebCompatEngine.makeGeminiInstantScrollUserScript())
         }
         ucc.addUserScript(WebCompatEngine.makeInteractionHelperUserScript())
@@ -1558,8 +1572,9 @@ final class BrowserViewController: UIViewController,
         }
 
         // Cold WebKit.Networking process barrier: synchronize persistent Cookies.binarycookies via IPC before first GET
+        let startUptime = ProcessInfo.processInfo.systemUptime
         var executed = false
-        let fireLoad: () -> Void = { [weak self, weak wv] in
+        let fireLoad: (Bool, Int) -> Void = { [weak self, weak wv] timedOut, cookieCount in
             guard let self = self, let wv = wv, !executed else { return }
             executed = true
             guard self.tabLoadGeneration[tid] == gen,
@@ -1567,19 +1582,27 @@ final class BrowserViewController: UIViewController,
                 return
             }
             let liveNet = JBBridgeWebViewNetworkingPID(wv)
-            if liveNet > 0 {
+            if !timedOut && liveNet > 0 {
                 self.warmedStoreNetPIDs[storeKey] = liveNet
             }
+            let elapsedMs = Int(((ProcessInfo.processInfo.systemUptime - startUptime) * 1000.0).rounded())
+            let hostLabel = JBURLHelper.hostKey(url.absoluteString)
+            JBLog(
+                "COOKIE",
+                "Warm-up \(timedOut ? "timeout" : "ready") ms=\(elapsedMs) cookies=\(cookieCount) netPID=\(liveNet) host=\(hostLabel.isEmpty ? "-" : hostLabel)"
+            )
             wv.load(req)
         }
 
-        store.httpCookieStore.getAllCookies { _ in
-            DispatchQueue.main.async {
-                fireLoad()
+        store.fetchDataRecords(ofTypes: [WKWebsiteDataTypeCookies]) { _ in
+            store.httpCookieStore.getAllCookies { cookies in
+                DispatchQueue.main.async {
+                    fireLoad(false, cookies.count)
+                }
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            fireLoad()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            fireLoad(true, -1)
         }
     }
 

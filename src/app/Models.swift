@@ -665,7 +665,8 @@ struct BrowserConfig: Codable {
     var idleDehydrateMinutes: Int = 20
     var jetsamBgGuardEnabled: Bool = true
     var targetJetsamBand: Int = 85
-    var maxWebContentMB: Int = 450
+    var maxWebContentMB: Int = 550
+    var maxWebContentDefaultV017Applied: Bool? = true
     var appearanceMode: String = "system"
     var activeSpace: BrowserSpace = .standard
     var selectedTabIdsBySpace: [String: String] = [:]
@@ -766,6 +767,7 @@ struct BrowserConfig: Codable {
         if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
            var decoded = try? JSONDecoder().decode(BrowserConfig.self, from: data) {
             let needsSave = (decoded.lockdownDefaultAutoV014Applied != true)
+                || (decoded.maxWebContentDefaultV017Applied != true)
             decoded.sanitizeAfterLoad()
             JBLogger.shared.setLevel(decoded.effectiveLogLevel)
             if needsSave {
@@ -791,6 +793,12 @@ struct BrowserConfig: Codable {
             idleDehydrateMinutes = 20
         }
         targetJetsamBand = min(92, max(30, targetJetsamBand))
+        if maxWebContentDefaultV017Applied != true {
+            if maxWebContentMB == 450 {
+                maxWebContentMB = 550
+            }
+            maxWebContentDefaultV017Applied = true
+        }
         maxWebContentMB = min(900, max(200, maxWebContentMB))
         if activeSpace == .incognito {
             activeSpace = .standard

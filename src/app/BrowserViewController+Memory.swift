@@ -379,21 +379,45 @@ extension BrowserViewController {
     }
 
     private func checkIdleTabsForDehydration() {
-        let mins = config.idleDehydrateMinutes
-        guard mins > 0 else { return }
-        let threshold = TimeInterval(mins * 60)
         let now = Date().timeIntervalSince1970
         let activeId = currentTab?.id
         var dehydratedAny = false
         var victimPIDs: [NSNumber] = []
 
-        let snapshotTabs = config.tabs
-        for tab in snapshotTabs {
-            if tab.id == activeId || tab.isPinned || tab.keepAliveLocked || tab.isStartPage { continue }
-            if webViews[tab.id] != nil && (now - tab.lastActiveAt) >= threshold {
+        let mins = config.idleDehydrateMinutes
+        if mins > 0 {
+            let threshold = TimeInterval(mins * 60)
+            let snapshotTabs = config.tabs
+            for tab in snapshotTabs {
+                if tab.id == activeId || tab.isPinned || tab.keepAliveLocked || tab.isStartPage { continue }
+                if webViews[tab.id] != nil && (now - tab.lastActiveAt) >= threshold {
+                    if dehydrateTabInternal(
+                        id: tab.id,
+                        reason: "idle_\(mins)m",
+                        allowActive: false,
+                        deferSave: true,
+                        deferRenderActive: true,
+                        collectedVictimPIDs: &victimPIDs
+                    ) {
+                        dehydratedAny = true
+                    }
+                }
+            }
+        }
+
+        // Proactive 4GB RAM watermark guard (reuses 60s timer, zero extra wakeups)
+        if UIApplication.shared.applicationState == .active && !webViews.isEmpty {
+            let softCap = max(450, config.maxWebContentMB)
+            let bgOffenders: [(tab: TabItem, mb: Int)] = config.tabs
+                .filter { $0.id != activeId && !$0.isPinned && !$0.keepAliveLocked && !$0.isStartPage && webViews[$0.id] != nil }
+                .map { ($0, webContentFootprintMB(forTabId: $0.id)) }
+                .filter { $0.mb > softCap }
+                .sorted { $0.mb > $1.mb }
+
+            for item in bgOffenders {
                 if dehydrateTabInternal(
-                    id: tab.id,
-                    reason: "idle_\(mins)m",
+                    id: item.tab.id,
+                    reason: "proactive_mem_\(item.mb)m",
                     allowActive: false,
                     deferSave: true,
                     deferRenderActive: true,
@@ -402,7 +426,21 @@ extension BrowserViewController {
                     dehydratedAny = true
                 }
             }
+
+            if dehydratedAny {
+                config.save()
+                reapVictimPIDsAsync(victimPIDs)
+                JBBridgeReleaseHostMemory()
+                return
+            }
+
+            let totalMB = currentTotalFootprintMB()
+            if totalMB >= 720 && (now - lastAutoTrimAt) >= 180.0 {
+                performLosslessMemoryTrim(deep: false, reason: "proactive_watermark", showToast: false)
+            }
+            return
         }
+
         if dehydratedAny {
             config.save()
             reapVictimPIDsAsync(victimPIDs)
@@ -543,6 +581,26 @@ extension BrowserViewController {
         return specs
     }
 
+    private func webContentFootprintMB(forTabId tabId: String) -> Int {
+        guard let wv = webViews[tabId] else { return 0 }
+        let pid = JBBridgeWebViewContentPID(wv)
+        guard pid > 0 else { return 0 }
+        let mb = JBBridgeProcessFootprintMB(pid)
+        return max(0, mb)
+    }
+
+    private func heaviestBackgroundTabInfo(excluding activeId: String?) -> (host: String, mb: Int)? {
+        var best: (host: String, mb: Int)? = nil
+        for tab in config.tabs where tab.id != activeId && webViews[tab.id] != nil {
+            let mb = webContentFootprintMB(forTabId: tab.id)
+            if best == nil || mb > best!.mb {
+                let h = JBURLHelper.hostKey(webViews[tab.id]?.url?.absoluteString ?? tab.urlString)
+                best = (h.isEmpty ? "-" : h, mb)
+            }
+        }
+        return best
+    }
+
     private func currentTotalFootprintMB() -> Int {
         var total = 0
         let appMB = JBBridgeCurrentProcessFootprintMB()
@@ -562,6 +620,14 @@ extension BrowserViewController {
     }
 
     func performLosslessMemoryTrim(deep: Bool, reason: String, showToast: Bool) {
+        let now = Date().timeIntervalSince1970
+        let isManual = showToast || reason == "manual_cc"
+        if !isManual && deep && (now - lastDeepTrimAt) < 30.0 {
+            JBBridgeReleaseMallocPressure()
+            JBLogVerbose("MEMORY", "Skipped redundant deep trim (cooldown 30s) reason=\(reason)")
+            return
+        }
+
         let beforeMB = currentTotalFootprintMB()
         let liveWebViews = Array(webViews.values)
         let activeWV = currentWebView
@@ -574,8 +640,6 @@ extension BrowserViewController {
         JBBridgeReleaseHostMemory()
         JBBridgeReleaseMallocPressure()
 
-        let now = Date().timeIntervalSince1970
-        let isManual = showToast || reason == "manual_cc"
         let cooldownPassed = (now - lastAutoTrimAt) >= 180.0
         let mode = deep ? "deep" : "gentle"
         let specs = collectAllLivePIDSpecs()
@@ -583,6 +647,9 @@ extension BrowserViewController {
         if isManual || deep || cooldownPassed {
             if !isManual {
                 lastAutoTrimAt = now
+                if deep {
+                    lastDeepTrimAt = now
+                }
             }
             DispatchQueue.global(qos: .utility).async {
                 var args = ["--trim", mode]
@@ -615,12 +682,13 @@ extension BrowserViewController {
 
     @objc private func handleMemoryWarning() {
         let activeId = currentTab?.id
-        // Sort background non-pinned, non-locked live tabs oldest-first (LRU eviction)
+        // Tier 1: Sort background non-pinned, non-locked live tabs oldest-first (LRU eviction)
         let candidates = config.tabs
             .filter { $0.id != activeId && !$0.isPinned && !$0.keepAliveLocked && webViews[$0.id] != nil }
             .sorted { $0.lastActiveAt < $1.lastActiveAt }
 
         var count = 0
+        var pinnedCount = 0
         var victimPIDs: [NSNumber] = []
         for c in candidates {
             if dehydrateTabInternal(
@@ -634,6 +702,34 @@ extension BrowserViewController {
                 count += 1
             }
         }
+
+        // Tier 2: Fallback eviction for heavy pinned background tabs (still respecting explicit keepAliveLocked)
+        // when total memory remains above 550 MB after Tier 1
+        var totalAfterTier1 = currentTotalFootprintMB()
+        if totalAfterTier1 > 550 {
+            let pinnedHogs: [(tab: TabItem, mb: Int)] = config.tabs
+                .filter { $0.id != activeId && $0.isPinned && !$0.keepAliveLocked && webViews[$0.id] != nil }
+                .map { ($0, webContentFootprintMB(forTabId: $0.id)) }
+                .filter { $0.mb >= 180 }
+                .sorted { $0.mb > $1.mb }
+
+            for hog in pinnedHogs {
+                if totalAfterTier1 <= 550 { break }
+                if dehydrateTabInternal(
+                    id: hog.tab.id,
+                    reason: "memory_warning_pinned_\(hog.mb)m",
+                    allowActive: false,
+                    deferSave: true,
+                    deferRenderActive: true,
+                    collectedVictimPIDs: &victimPIDs
+                ) {
+                    count += 1
+                    pinnedCount += 1
+                    totalAfterTier1 = max(0, totalAfterTier1 - hog.mb)
+                }
+            }
+        }
+
         if count > 0 {
             config.save()
         }
@@ -646,7 +742,14 @@ extension BrowserViewController {
         let activeWebPID: pid_t = currentWebView.map { JBBridgeWebViewContentPID($0) } ?? 0
         let activeWebMBVal = activeWebPID > 0 ? JBBridgeProcessFootprintMB(activeWebPID) : -1
         let activeWebMBText = activeWebPID <= 0 ? "0" : (activeWebMBVal >= 0 ? "\(activeWebMBVal)" : "n/a")
-        JBLog("MEMORY", "System didReceiveMemoryWarning -> dehydrated \(count) background tabs + deep trim (active=\(logActiveHost) appMB=\(appMBText) activeWebMB=\(activeWebMBText) liveWV=\(webViews.count))")
+        let bgMaxSuffix: String = {
+            if let bg = heaviestBackgroundTabInfo(excluding: activeId) {
+                return " bgMax=\(bg.host):\(bg.mb)M"
+            }
+            return ""
+        }()
+        let tier2Suffix = pinnedCount > 0 ? " pinnedFallback=\(pinnedCount)" : ""
+        JBLog("MEMORY", "System didReceiveMemoryWarning -> dehydrated \(count) background tabs\(tier2Suffix) + deep trim (active=\(logActiveHost) appMB=\(appMBText) activeWebMB=\(activeWebMBText) liveWV=\(webViews.count)\(bgMaxSuffix))")
     }
 
     @objc private func handleDidEnterBackground() {
@@ -659,6 +762,7 @@ extension BrowserViewController {
         }
         config.save(immediate: true)
         HistoryStore.shared.flushPendingSave()
+        flushPersistentDataStoreCookies()
 
         reconcileAutoLowPowerMode()
 
@@ -715,6 +819,7 @@ extension BrowserViewController {
 
     @objc private func handleWillTerminate() {
         reconcileAutoLowPowerMode(immediateRestore: true, forceRestore: true)
+        flushPersistentDataStoreCookies()
         BrowserConfig.flushPendingSave()
         HistoryStore.shared.flushPendingSave()
     }

@@ -2031,8 +2031,11 @@ enum WebCompatEngine {
       document.addEventListener('DOMContentLoaded', injectInstantScrollStyle, { once: true });
     }
 
-    var distanceThreshold = function() {
-      return (window.innerHeight || 800) * 0.8;
+    var downgradeScrollOptions = function(arg) {
+      if (arg && typeof arg === 'object' && arg.behavior === 'smooth') {
+        return Object.assign({}, arg, { behavior: 'auto' });
+      }
+      return null;
     };
 
     var wrapElementScroll = function(methodName) {
@@ -2041,13 +2044,11 @@ enum WebCompatEngine {
       if (typeof orig !== 'function') return;
       Element.prototype[methodName] = function(arg) {
         try {
-          if (arg && typeof arg === 'object' && arg.behavior === 'smooth' && typeof arg.top === 'number') {
-            var curTop = typeof this.scrollTop === 'number' ? this.scrollTop : 0;
-            if (Math.abs(arg.top - curTop) > distanceThreshold()) {
-              var nextArgs = Array.prototype.slice.call(arguments);
-              nextArgs[0] = Object.assign({}, arg, { behavior: 'auto' });
-              return orig.apply(this, nextArgs);
-            }
+          var nextOpt = downgradeScrollOptions(arg);
+          if (nextOpt) {
+            var nextArgs = Array.prototype.slice.call(arguments);
+            nextArgs[0] = nextOpt;
+            return orig.apply(this, nextArgs);
           }
         } catch (_) {}
         return orig.apply(this, arguments);
@@ -2056,19 +2057,18 @@ enum WebCompatEngine {
 
     wrapElementScroll('scrollTo');
     wrapElementScroll('scroll');
+    wrapElementScroll('scrollBy');
 
     var wrapWindowScroll = function(methodName) {
       if (typeof window[methodName] !== 'function') return;
       var origWinScroll = window[methodName];
       window[methodName] = function(arg) {
         try {
-          if (arg && typeof arg === 'object' && arg.behavior === 'smooth' && typeof arg.top === 'number') {
-            var curY = typeof window.scrollY === 'number' ? window.scrollY : (window.pageYOffset || 0);
-            if (Math.abs(arg.top - curY) > distanceThreshold()) {
-              var nextArgs = Array.prototype.slice.call(arguments);
-              nextArgs[0] = Object.assign({}, arg, { behavior: 'auto' });
-              return origWinScroll.apply(this, nextArgs);
-            }
+          var nextOpt = downgradeScrollOptions(arg);
+          if (nextOpt) {
+            var nextArgs = Array.prototype.slice.call(arguments);
+            nextArgs[0] = nextOpt;
+            return origWinScroll.apply(this, nextArgs);
           }
         } catch (_) {}
         return origWinScroll.apply(this, arguments);
@@ -2077,21 +2077,17 @@ enum WebCompatEngine {
 
     wrapWindowScroll('scrollTo');
     wrapWindowScroll('scroll');
+    wrapWindowScroll('scrollBy');
 
     if (typeof Element !== 'undefined' && Element.prototype && typeof Element.prototype.scrollIntoView === 'function') {
       var origScrollIntoView = Element.prototype.scrollIntoView;
       Element.prototype.scrollIntoView = function(arg) {
         try {
-          if (arg && typeof arg === 'object' && arg.behavior === 'smooth' && typeof this.getBoundingClientRect === 'function') {
-            var rect = this.getBoundingClientRect();
-            var vh = window.innerHeight || 800;
-            var thr = distanceThreshold();
-            if (rect && typeof rect.top === 'number' && typeof rect.bottom === 'number' &&
-                (rect.top < -thr || rect.bottom > vh + thr)) {
-              var nextArgs = Array.prototype.slice.call(arguments);
-              nextArgs[0] = Object.assign({}, arg, { behavior: 'auto' });
-              return origScrollIntoView.apply(this, nextArgs);
-            }
+          var nextOpt = downgradeScrollOptions(arg);
+          if (nextOpt) {
+            var nextArgs = Array.prototype.slice.call(arguments);
+            nextArgs[0] = nextOpt;
+            return origScrollIntoView.apply(this, nextArgs);
           }
         } catch (_) {}
         return origScrollIntoView.apply(this, arguments);

@@ -1156,7 +1156,7 @@ final class BrowserViewController: UIViewController,
         config.activeSpace = space
         ensureValidSelection(in: space)
         config.save()
-        renderActiveTab()
+        renderActiveTab(keepHibernatedStandby: true)
     }
 
     @discardableResult
@@ -1207,7 +1207,7 @@ final class BrowserViewController: UIViewController,
             }
         }
         config.save()
-        renderActiveTab()
+        renderActiveTab(keepHibernatedStandby: true)
     }
 
     private func handleAddressSwipeStep(_ step: Int) {
@@ -1623,6 +1623,9 @@ final class BrowserViewController: UIViewController,
             startPageView.updateSpace(config.activeSpace)
             startPageView.reloadBookmarks()
             refreshAddressBarState()
+            if hasLiveBackgroundLockedTabs() {
+                applyForegroundJetsamProtectionSoon()
+            }
             return
         }
 
@@ -1631,7 +1634,11 @@ final class BrowserViewController: UIViewController,
             dehydratedStandbyView.isHidden = true
             attachWebViewIfNeeded(existing)
             applyPageZoom(to: existing, url: existing.url ?? URL(string: tab.urlString))
-        } else if keepHibernatedStandby && tab.isHibernated {
+        } else if keepHibernatedStandby {
+            if !config.tabs[idx].isHibernated {
+                config.tabs[idx].isHibernated = true
+                config.save()
+            }
             let snap = TabSnapshotStore.shared.cachedImage(forTabId: tab.id, isIncognito: tab.space.isIncognito)
             let dom = JBURLHelper.displayDomain(tab.urlString)
             dehydratedStandbyView.configure(tabId: tab.id, title: tab.title, domain: dom, snapshot: snap)
@@ -1646,6 +1653,9 @@ final class BrowserViewController: UIViewController,
                 setAddressBarMinimized(false, animated: false)
             }
             refreshAddressBarState()
+            if hasLiveBackgroundLockedTabs() {
+                applyForegroundJetsamProtectionSoon()
+            }
             return
         } else {
             // Wake from dehydrated/hibernated state seamlessly!
@@ -2208,17 +2218,22 @@ final class BrowserViewController: UIViewController,
         }
         sheet.onCloseAllUnpinnedInSpace = { [weak self] space in
             guard let self = self else { return }
-            let victims = self.config.tabs.filter { $0.space == space && !$0.isPinned }
+            let victims = self.config.tabs.filter { $0.space == space && !$0.isPinned && !$0.keepAliveLocked }
+            guard !victims.isEmpty else { return }
+            let victimIds = Set(victims.map { $0.id })
             var victimPIDs: [NSNumber] = []
             for v in victims {
+                self.fgTransientRetryEpochByTabId.removeValue(forKey: v.id)
+                self.coldCookieReplayedNetPIDByTabId.removeValue(forKey: v.id)
                 TabSnapshotStore.shared.remove(forTabId: v.id)
                 victimPIDs.append(contentsOf: self.destroyWebViewCollectingVictims(forTabId: v.id))
             }
+            self.popupOpenerTabIds = self.popupOpenerTabIds.filter { !victimIds.contains($0.key) && !victimIds.contains($0.value) }
             self.reapVictimPIDsAsync(victimPIDs)
-            self.config.tabs.removeAll { $0.space == space && !$0.isPinned }
+            self.config.tabs.removeAll { victimIds.contains($0.id) }
             self.ensureValidSelection(in: space)
             self.config.save()
-            self.renderActiveTab()
+            self.renderActiveTab(keepHibernatedStandby: true)
         }
         sheet.onWipeIncognitoSpace = { [weak self] in
             self?.wipeIncognitoSpace()

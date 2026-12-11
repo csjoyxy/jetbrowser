@@ -21,6 +21,18 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 
         // Apply process-level Lockdown Mode policy BEFORE any WKWebView / WKProcessPool is created!
         let initialConfig = BrowserConfig.load()
+        JBLogger.shared.setLevel(initialConfig.effectiveLogLevel)
+        if initialConfig.effectiveLogLevel != .off {
+            let bootBuild = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "?"
+            let bootDateFormatter = DateFormatter()
+            bootDateFormatter.locale = Locale(identifier: "en_US_POSIX")
+            bootDateFormatter.dateFormat = "yyyy-MM-dd"
+            let bootDate = bootDateFormatter.string(from: Date())
+            JBLog(
+                "BOOT",
+                "=== JetBrowser v\(JBBridgeVersion()) (build \(bootBuild), \(JBBridgeGitCommit()), pid \(getpid()), \(bootDate)) ==="
+            )
+        }
         let lockdownMode = JBLockdownPolicy.bridgeOverrideMode(for: initialConfig.lockdownGlobalPolicy)
         _ = JBBridgeSyncProcessLockdownState(lockdownMode)
 

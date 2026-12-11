@@ -1115,7 +1115,7 @@ final class TabSwitcherSheet: UIViewController,
 
         clearPill = TabDockActionPill(
             symbol: "trash",
-            title: "关非固定",
+            title: "清普通页",
             style: .glassSecondary(.crimson),
             height: 42,
             horizontalPadding: 13
@@ -1260,13 +1260,13 @@ final class TabSwitcherSheet: UIViewController,
 
     @objc private func closeUnpinnedTapped() {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        let unpinnedCount = spaceItems.filter { !$0.isPinned }.count
+        let closableCount = spaceItems.filter { !$0.isPinned && !$0.keepAliveLocked }.count
         onCloseAllUnpinnedInSpace?(activeSpace)
         reloadSpaceTabs()
         zoomTargetTabId = selectedTabIdProvider?(activeSpace)
         JBToastBanner.show(
             in: view,
-            message: unpinnedCount > 0 ? "已清理当前空间 \(unpinnedCount) 个非固定标签" : "当前空间没有可清理的非固定标签",
+            message: closableCount > 0 ? "已清理当前空间 \(closableCount) 个普通标签（已保留固定/锁定）" : "当前空间没有可清理的普通标签",
             symbol: "trash.fill",
             tint: .systemRed
         )

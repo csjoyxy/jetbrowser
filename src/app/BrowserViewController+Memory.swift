@@ -409,6 +409,11 @@ extension BrowserViewController {
 
         // Proactive 4GB RAM watermark guard (reuses 60s timer, zero extra wakeups)
         if UIApplication.shared.applicationState == .active && !webViews.isEmpty {
+            defer {
+                if hasOffscreenLiveLockedTabs() {
+                    runForegroundJetsamApply(reason: "idle_tick")
+                }
+            }
             let softCap = max(450, config.maxWebContentMB)
             let bgOffenders: [(tab: TabItem, mb: Int)] = config.tabs
                 .filter { $0.id != activeId && !$0.isPinned && !$0.keepAliveLocked && !$0.isStartPage && webViews[$0.id] != nil }
@@ -450,10 +455,13 @@ extension BrowserViewController {
         }
     }
 
-    func collectActivePIDSpecs() -> [String] {
+    private static let jetsamCtlQueue = DispatchQueue(label: "com.lili.jetbrowser.jetsam.ctl", qos: .utility)
+    private static var foregroundJetsamWaveGen: UInt64 = 0
+
+    func collectActivePIDSpecs(includeCurrentTab: Bool = true) -> [String] {
         var specs: [String] = ["\(getpid()):\(config.targetJetsamBand)"]
         var seen: Set<pid_t> = [getpid()]
-        if let wv = currentWebView {
+        if includeCurrentTab, let wv = currentWebView {
             for p in [
                 JBBridgeWebViewContentPID(wv),
                 JBBridgeWebViewNetworkingPID(wv),
@@ -475,46 +483,104 @@ extension BrowserViewController {
         return specs
     }
 
+    private func collectLockedProtectedPIDSet() -> Set<pid_t> {
+        guard hasLiveBackgroundLockedTabs() else { return [] }
+        var protected: Set<pid_t> = [getpid()]
+        for tab in config.tabs where tab.keepAliveLocked {
+            guard let wv = webViews[tab.id] else { continue }
+            for p in [
+                JBBridgeWebViewContentPID(wv),
+                JBBridgeWebViewNetworkingPID(wv),
+                JBBridgeWebViewGPUPID(wv)
+            ] where p > 0 {
+                protected.insert(p)
+            }
+        }
+        return protected
+    }
+
     func hasLiveBackgroundLockedTabs() -> Bool {
         return config.tabs.contains { $0.keepAliveLocked && webViews[$0.id] != nil }
     }
 
-    func applyForegroundJetsamProtectionSoon() {
-        guard config.jetsamBgGuardEnabled || hasLiveBackgroundLockedTabs() else { return }
-        let fgEpoch = bgEpochCounter
+    private func hasOffscreenLiveLockedTabs() -> Bool {
+        let activeId = currentTab?.id
+        return config.tabs.contains { $0.id != activeId && $0.keepAliveLocked && webViews[$0.id] != nil }
+    }
+
+    private func runForegroundJetsamApply(reason: String) {
+        let globalGuard = config.jetsamBgGuardEnabled
+        let hasLocked = hasLiveBackgroundLockedTabs()
+        guard UIApplication.shared.applicationState == .active,
+              globalGuard || hasLocked else {
+            return
+        }
         let band = config.targetJetsamBand
         let maxMB = config.maxWebContentMB
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-            guard let self = self,
-                  self.bgEpochCounter == fgEpoch,
-                  UIApplication.shared.applicationState == .active,
-                  (self.config.jetsamBgGuardEnabled || self.hasLiveBackgroundLockedTabs()) else {
-                return
-            }
-            let specs = self.collectActivePIDSpecs()
-            DispatchQueue.global(qos: .utility).async {
-                var args = ["--apply", "\(band)", "\(maxMB)"]
-                args.append(contentsOf: specs)
-                var rc: Int32 = -1
-                _ = JBBridgeRunJetBrowserCtl(args, &rc)
+        let specs = collectActivePIDSpecs(includeCurrentTab: globalGuard)
+        guard !specs.isEmpty else { return }
+        let modeLabel = globalGuard ? "global" : "locked_only"
+        BrowserViewController.jetsamCtlQueue.async {
+            var args = ["--apply", "\(band)", "\(maxMB)"]
+            args.append(contentsOf: specs)
+            var rc: Int32 = -1
+            let out = JBBridgeRunJetBrowserCtl(args, &rc)
+            let compact = out
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " | ")
+            JBLogVerbose(
+                "JETSAM",
+                "fg --apply reason=\(reason) mode=\(modeLabel) band=\(band) maxMB=\(maxMB) rc=\(rc) \(compact.isEmpty ? "(empty)" : compact)"
+            )
+        }
+    }
+
+    func applyForegroundJetsamProtectionSoon() {
+        let globalGuard = config.jetsamBgGuardEnabled
+        let hasLocked = hasLiveBackgroundLockedTabs()
+        guard globalGuard || hasLocked else { return }
+        let fgEpoch = bgEpochCounter
+        BrowserViewController.foregroundJetsamWaveGen &+= 1
+        let waveGen = BrowserViewController.foregroundJetsamWaveGen
+        // Use staggered waves when locked tabs live off-screen so delayed RunningBoard demotions after detach are caught
+        let delays: [TimeInterval] = hasOffscreenLiveLockedTabs() ? [0.6, 2.5, 6.0] : [0.6]
+        let totalWaves = delays.count
+        for (idx, delay) in delays.enumerated() {
+            let waveNum = idx + 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self = self,
+                      self.bgEpochCounter == fgEpoch,
+                      BrowserViewController.foregroundJetsamWaveGen == waveGen else {
+                    return
+                }
+                self.runForegroundJetsamApply(reason: "wave_\(waveNum)of\(totalWaves)")
             }
         }
     }
 
-    func releaseJetsamFloorAsync() {
-        var pids: [pid_t] = [getpid()]
-        var seen: Set<pid_t> = [getpid()]
+    func releaseJetsamFloorAsync(preserveLockedTabs: Bool = true) {
+        BrowserViewController.foregroundJetsamWaveGen &+= 1
+        let protected = preserveLockedTabs ? collectLockedProtectedPIDSet() : []
+        var pids: [pid_t] = []
+        var seen: Set<pid_t> = []
+        let hostPID = getpid()
+        if !protected.contains(hostPID) && seen.insert(hostPID).inserted {
+            pids.append(hostPID)
+        }
         for wv in webViews.values {
             for p in [
                 JBBridgeWebViewContentPID(wv),
                 JBBridgeWebViewNetworkingPID(wv),
                 JBBridgeWebViewGPUPID(wv)
-            ] where p > 0 && seen.insert(p).inserted {
+            ] where p > 0 && !protected.contains(p) && seen.insert(p).inserted {
                 pids.append(p)
             }
         }
+        guard !pids.isEmpty else { return }
         let pidArgs = pids.map { "\($0)" }
-        DispatchQueue.global(qos: .utility).async {
+        BrowserViewController.jetsamCtlQueue.async {
             var args = ["--release"]
             args.append(contentsOf: pidArgs)
             var rc: Int32 = -1
@@ -782,13 +848,16 @@ extension BrowserViewController {
             JBBridgeReleaseMallocPressure()
         }
 
-        guard config.jetsamBgGuardEnabled else {
-            releaseJetsamFloorAsync()
+        let globalGuard = config.jetsamBgGuardEnabled
+        let hasLocked = hasLiveBackgroundLockedTabs()
+        guard globalGuard || hasLocked else {
+            releaseJetsamFloorAsync(preserveLockedTabs: false)
             return
         }
         bgEpochCounter &+= 1
+        BrowserViewController.foregroundJetsamWaveGen &+= 1
         writeBgEpoch(bgEpochCounter)
-        let specs = collectActivePIDSpecs()
+        let specs = collectActivePIDSpecs(includeCurrentTab: globalGuard)
         JBBridgeSpawnDetachedBgGuard(
             config.targetJetsamBand,
             config.maxWebContentMB,
@@ -797,7 +866,8 @@ extension BrowserViewController {
             JBLogger.logFilePath,
             specs
         )
-        JBLog("BG", "Entered 0%-power freeze with detached jetbrowserctl --bg-guard epoch=\(bgEpochCounter)")
+        let modeLabel = globalGuard ? "global" : "locked_only"
+        JBLog("BG", "Entered 0%-power freeze with detached jetbrowserctl --bg-guard mode=\(modeLabel) epoch=\(bgEpochCounter) targets=\(specs.count)")
     }
 
     @objc private func handleWillEnterForeground() {

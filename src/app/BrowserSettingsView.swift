@@ -48,37 +48,76 @@ final class BrowserSettingsBridgeModel: ObservableObject {
         return ("默认锁定 · 例外放行 \(whitelistedDomains.count) 站", .orange)
     }
 
+    private var cachedSystemDomains: Set<String> = []
+    private var diagnosticsGeneration: UInt64 = 0
+    private var debouncedTextCommitWorkItem: DispatchWorkItem?
+
     init(
         config: BrowserConfig,
-        unlockedWebKitCount: Int
+        unlockedWebKitCount: Int,
+        initialWhitelistedDomains: [String] = [],
+        initialSystemLockdownOn: Bool = false,
+        initialBypassMarkerFound: Bool = false
     ) {
         self.config = config
         self.unlockedWebKitCount = unlockedWebKitCount
+        self.systemLockdownOn = initialSystemLockdownOn
+        self.bypassMarkerFound = initialBypassMarkerFound
+        self.processExemptActive = (JBLockdownPolicy.normalizeGlobal(config.lockdownGlobalPolicy) == JBLockdownPolicy.exempt)
+        self.cachedSystemDomains = Set(initialWhitelistedDomains.map { $0.lowercased() }.filter { !$0.isEmpty })
+        self.whitelistedDomains = Self.mergedDomains(system: self.cachedSystemDomains, custom: config.effectiveCustomWhitelist)
         refreshSystemDiagnostics()
     }
 
-    func refreshSystemDiagnostics() {
-        systemLockdownOn = JBBridgeIsSystemLockdownModeEnabled()
-        bypassMarkerFound = JBBridgeIsLockdownBypassIgnored()
-        let mode = JBLockdownPolicy.bridgeOverrideMode(for: config.lockdownGlobalPolicy)
-        processExemptActive = JBBridgeSyncProcessLockdownState(mode)
-        let sysDomains = JBBridgeLoadLockdownWhitelistedDomains()
-        var merged = Set(sysDomains.map { $0.lowercased() }.filter { !$0.isEmpty })
-        for dom in config.effectiveCustomWhitelist {
+    deinit {
+        debouncedTextCommitWorkItem?.cancel()
+    }
+
+    private static func mergedDomains(system: Set<String>, custom: [String]) -> [String] {
+        var merged = system
+        for dom in custom {
             let norm = JBLockdownPolicy.normalizeDomainEntry(dom)
             if !norm.isEmpty {
                 merged.insert(norm)
             }
         }
-        whitelistedDomains = merged.sorted()
+        return merged.sorted()
+    }
 
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+    func refreshSystemDiagnostics(reloadSystemDomains: Bool = true, completion: (() -> Void)? = nil) {
+        processExemptActive = (JBLockdownPolicy.normalizeGlobal(config.lockdownGlobalPolicy) == JBLockdownPolicy.exempt)
+        whitelistedDomains = Self.mergedDomains(system: cachedSystemDomains, custom: config.effectiveCustomWhitelist)
+
+        diagnosticsGeneration &+= 1
+        let gen = diagnosticsGeneration
+
+        BrowserViewController.lockdownIOQueue.async { [weak self] in
+            let sysLockdown = JBBridgeIsSystemLockdownModeEnabled()
+            let bypassMarker = JBBridgeIsLockdownBypassIgnored()
+            let loadedSys: Set<String>? = reloadSystemDomains
+                ? Set(JBBridgeLoadLockdownWhitelistedDomains().map { $0.lowercased() }.filter { !$0.isEmpty })
+                : nil
+            if let loadedSys = loadedSys {
+                UserDefaults.standard.set(loadedSys.sorted(), forKey: BrowserViewController.cachedSystemLockdownDomainsKey)
+            }
             let defID = JBBridgeCurrentDefaultBrowserBundleID()
             var code: Int32 = -1
             _ = JBBridgeRunJetBrowserCtl(["--probe"], &code)
-            DispatchQueue.main.async {
-                self?.currentDefaultBrowserID = defID
-                self?.rootHelperOK = (code == 0)
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.diagnosticsGeneration == gen else { return }
+                self.systemLockdownOn = sysLockdown
+                self.bypassMarkerFound = bypassMarker
+                if let loadedSys = loadedSys {
+                    self.cachedSystemDomains = loadedSys
+                }
+                self.whitelistedDomains = Self.mergedDomains(
+                    system: self.cachedSystemDomains,
+                    custom: self.config.effectiveCustomWhitelist
+                )
+                self.currentDefaultBrowserID = defID
+                self.rootHelperOK = (code == 0)
+                completion?()
             }
         }
     }
@@ -90,10 +129,10 @@ final class BrowserSettingsBridgeModel: ObservableObject {
             return
         }
         newWhitelistDomainInput = ""
-        let dbOK = JBBridgeSetDomainLockdownWhitelisted(domain, true)
         var custom = Set(config.effectiveCustomWhitelist.map { JBLockdownPolicy.normalizeDomainEntry($0) }.filter { !$0.isEmpty })
         custom.insert(domain)
         config.customLockdownWhitelist = Array(custom).sorted()
+        cachedSystemDomains.insert(domain)
 
         var ov = config.siteOverrides[domain] ?? SitePolicyOverride()
         if ov.lockdownMode == JBLockdownPolicy.enforce {
@@ -101,24 +140,33 @@ final class BrowserSettingsBridgeModel: ObservableObject {
             config.siteOverrides[domain] = ov.isDefault ? nil : ov
         }
         commitChange()
-        onLockdownWhitelistChanged?()
-        statusToast = dbOK
-            ? "已将 \(domain) 加入锁定模式例外白名单（已同步安全模式 App 数据库）"
-            : "已将 \(domain) 加入 JetBrowser 本地例外白名单"
+        statusToast = "已将 \(domain) 加入锁定模式例外白名单（正在后台同步安全模式数据库…）"
+
+        BrowserViewController.lockdownIOQueue.async { [weak self] in
+            let dbOK = JBBridgeSetDomainLockdownWhitelisted(domain, true)
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.statusToast = dbOK
+                    ? "已将 \(domain) 加入锁定模式例外白名单（已同步安全模式 App 数据库）"
+                    : "已将 \(domain) 加入 JetBrowser 本地例外白名单"
+                self.refreshSystemDiagnostics(reloadSystemDomains: true) { [weak self] in
+                    self?.onLockdownWhitelistChanged?()
+                }
+            }
+        }
     }
 
     func removeWhitelistDomain(_ domain: String) {
         let clean = JBLockdownPolicy.normalizeDomainEntry(domain)
         let target = clean.isEmpty ? domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : clean
         guard !target.isEmpty else { return }
-        _ = JBBridgeSetDomainLockdownWhitelisted(domain, false)
-        if target != domain {
-            _ = JBBridgeSetDomainLockdownWhitelisted(target, false)
-        }
         var custom = Set(config.effectiveCustomWhitelist.map { JBLockdownPolicy.normalizeDomainEntry($0) }.filter { !$0.isEmpty })
         custom.remove(target)
         custom.remove(domain.lowercased())
         config.customLockdownWhitelist = Array(custom).sorted()
+        cachedSystemDomains.remove(target)
+        cachedSystemDomains.remove("www." + target)
+        cachedSystemDomains.remove(domain.lowercased())
 
         for key in [target, domain.lowercased()] {
             if var ov = config.siteOverrides[key], ov.lockdownMode == JBLockdownPolicy.exempt {
@@ -127,21 +175,42 @@ final class BrowserSettingsBridgeModel: ObservableObject {
             }
         }
         commitChange()
-        onLockdownWhitelistChanged?()
         statusToast = "已将 \(target) 移出白名单（恢复默认锁定模式防护）"
+
+        BrowserViewController.lockdownIOQueue.async { [weak self] in
+            _ = JBBridgeSetDomainLockdownWhitelisted(domain, false)
+            if target != domain {
+                _ = JBBridgeSetDomainLockdownWhitelisted(target, false)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.refreshSystemDiagnostics(reloadSystemDomains: true) { [weak self] in
+                    self?.onLockdownWhitelistChanged?()
+                }
+            }
+        }
     }
 
     func setSelfAppBypass(_ enabled: Bool) {
-        let ok = JBBridgeSetSelfLockdownBypassIgnored(enabled)
-        refreshSystemDiagnostics()
-        if ok {
-            statusToast = enabled
-                ? "已写入 JetBrowser 应用白名单标记（与安全模式白名单 App 双向同步）"
-                : "已移除应用级白名单标记（恢复按网站白名单精准豁免）"
-        } else {
-            statusToast = "写入容器白名单标记失败，请检查容器权限"
+        bypassMarkerFound = enabled
+        statusToast = enabled ? "正在写入容器白名单标记…" : "正在移除容器白名单标记…"
+        BrowserViewController.lockdownIOQueue.async { [weak self] in
+            let ok = JBBridgeSetSelfLockdownBypassIgnored(enabled)
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                if ok {
+                    self.statusToast = enabled
+                        ? "已写入 JetBrowser 应用白名单标记（与安全模式白名单 App 双向同步）"
+                        : "已移除应用级白名单标记（恢复按网站白名单精准豁免）"
+                } else {
+                    self.bypassMarkerFound = !enabled
+                    self.statusToast = "写入容器白名单标记失败，请检查容器权限"
+                }
+                self.refreshSystemDiagnostics(reloadSystemDomains: false) { [weak self] in
+                    self?.onLockdownWhitelistChanged?()
+                }
+            }
         }
-        onLockdownWhitelistChanged?()
     }
 
     func switchDefaultBrowser(to bundleID: String) {
@@ -158,14 +227,37 @@ final class BrowserSettingsBridgeModel: ObservableObject {
     }
 
     func commitChange() {
+        debouncedTextCommitWorkItem?.cancel()
+        debouncedTextCommitWorkItem = nil
         config.save()
-        refreshSystemDiagnostics()
+        processExemptActive = (JBLockdownPolicy.normalizeGlobal(config.lockdownGlobalPolicy) == JBLockdownPolicy.exempt)
+        whitelistedDomains = Self.mergedDomains(system: cachedSystemDomains, custom: config.effectiveCustomWhitelist)
+        onApplyConfig?(config)
+    }
+
+    func commitTextChangeDebounced() {
+        debouncedTextCommitWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.debouncedTextCommitWorkItem = nil
+            self.config.save()
+            self.onApplyConfig?(self.config)
+        }
+        debouncedTextCommitWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+    }
+
+    func flushPendingTextCommit() {
+        guard let work = debouncedTextCommitWorkItem else { return }
+        work.cancel()
+        debouncedTextCommitWorkItem = nil
+        config.save()
         onApplyConfig?(config)
     }
 
     func testTranslationChannel() {
         guard !isTestingTranslation else { return }
-        commitChange()
+        flushPendingTextCommit()
         isTestingTranslation = true
         statusToast = "正在测试「\(config.effectiveTranslateProvider.shortTitle)」连通性…"
         PageTranslationEngine.shared.probeConnectivity(config: config) { [weak self] result in
@@ -183,14 +275,55 @@ final class BrowserSettingsBridgeModel: ObservableObject {
 
 // MARK: - 1. Global Settings & TrollStore Diagnostics Sheet
 
+private struct IdentifiableShareURL: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct SettingsCategoryRow: View {
+    let icon: String
+    let tint: Color
+    let title: String
+    var detail: String = ""
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(tint.opacity(0.16))
+                    .frame(width: 28, height: 28)
+                Image(systemName: icon)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(tint)
+            }
+            Text(title)
+                .font(.system(size: 15))
+                .foregroundColor(.primary)
+            Spacer()
+            if !detail.isEmpty {
+                Text(detail)
+                    .font(.system(size: 13))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
 struct BrowserSettingsSheetView: View {
     @ObservedObject var model: BrowserSettingsBridgeModel
     var onOpenBookmarksHub: () -> Void
     var onOpenUserscriptsHub: () -> Void
     var onDismiss: () -> Void
 
-    @State private var showLogSheet = false
-    @State private var logText = ""
+    private var logLevelShortLabel: String {
+        switch model.config.effectiveLogLevel {
+        case .verbose: return "详细"
+        case .standard: return "标准"
+        case .off: return "关闭"
+        }
+    }
 
     var body: some View {
         NavigationView {
@@ -203,457 +336,100 @@ struct BrowserSettingsSheetView: View {
                     }
                 }
 
-                Section(
-                    header: Text("巨魔默认浏览器与快捷入口"),
-                    footer: Text("说明：TrollStore 安装的应用以 System 权限运行，iOS「系统设置」默认隐藏所有 System 应用。因此无需前往系统设置，可直接在上方一键写入 LaunchServices 默认浏览器绑定。")
-                ) {
-                    HStack {
-                        Text("当前系统默认浏览器")
-                        Spacer()
-                        Text(model.currentDefaultBrowserDisplay)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(model.isJetBrowserDefault ? .green : .secondary)
-                    }
-
-                    Button(action: {
-                        model.switchDefaultBrowser(to: "com.lili.jetbrowser")
-                    }) {
-                        HStack {
-                            Image(systemName: model.isJetBrowserDefault ? "checkmark.seal.fill" : "safari.fill")
-                                .foregroundColor(model.isJetBrowserDefault ? .green : .blue)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(model.isSwitchingDefaultBrowser
-                                     ? "正在写入 LaunchServices 默认绑定…"
-                                     : (model.isJetBrowserDefault ? "已设为系统默认浏览器（点击重新校验）" : "一键将 JetBrowser 设为系统默认浏览器"))
-                                    .font(.system(size: 14.5, weight: .semibold))
-                                    .foregroundColor(.primary)
-                                Text("免进系统设置，微信 / 短信 / 备忘录点击 http/https 链接直接拉起")
-                                    .font(.system(size: 11.5))
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-                    }
-                    .disabled(model.isSwitchingDefaultBrowser)
-
-                    if model.isJetBrowserDefault {
-                        Button(action: {
-                            model.switchDefaultBrowser(to: "com.apple.mobilesafari")
-                        }) {
-                            Label("恢复系统原厂 Safari 为默认浏览器", systemImage: "arrow.uturn.backward.circle")
-                        }
-                        .disabled(model.isSwitchingDefaultBrowser)
+                Section(header: Text("快捷入口")) {
+                    NavigationLink(destination: DiagnosticLogDetailView()) {
+                        SettingsCategoryRow(
+                            icon: "doc.text.magnifyingglass",
+                            tint: .purple,
+                            title: "查看与导出运行日志",
+                            detail: logLevelShortLabel
+                        )
                     }
 
                     Button(action: onOpenBookmarksHub) {
                         HStack {
-                            Image(systemName: "icloud.and.arrow.up").foregroundColor(.teal)
-                            Text("书签管理与 GitHub / Safari 同步")
-                                .foregroundColor(.primary)
-                            Spacer()
-                            Image(systemName: "chevron.right").font(.system(size: 12)).foregroundColor(.secondary)
+                            SettingsCategoryRow(
+                                icon: "icloud.and.arrow.up",
+                                tint: .teal,
+                                title: "书签管理与 GitHub / Safari 同步"
+                            )
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.secondary)
                         }
                     }
 
                     Button(action: onOpenUserscriptsHub) {
                         HStack {
-                            Image(systemName: "curlybraces.square.fill").foregroundColor(.orange)
-                            Text("油猴脚本管理器 (.user.js)")
-                                .foregroundColor(.primary)
-                            Spacer()
-                            Text("\(UserscriptManager.shared.scripts.filter { $0.isEnabled }.count) 个启用")
-                                .font(.system(size: 12.5))
-                                .foregroundColor(.secondary)
-                            Image(systemName: "chevron.right").font(.system(size: 12)).foregroundColor(.secondary)
-                        }
-                    }
-                }
-
-                Section(
-                    header: Text("单手交互与搜索引擎"),
-                    footer: Text("可在长按地址栏菜单随时手动「收缩为极窄底栏」并锁定；开启随滚动收缩时，下滑网页自动收窄，点按极窄条即可恢复。")
-                ) {
-                    Picker("地址栏布局", selection: $model.config.addressBarPosition) {
-                        ForEach(AddressBarPosition.allCases, id: \.self) { pos in
-                            Text(pos.displayName).tag(pos)
-                        }
-                    }
-                    .onChange(of: model.config.addressBarPosition) { _ in model.commitChange() }
-
-                    if model.config.addressBarPosition == .bottom {
-                        Toggle(isOn: $model.config.autoMinimizeBarOnScroll) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("随网页滚动自动收缩底栏")
-                                Text("默认关闭，避免网页反复重排跳动与额外耗电")
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-                        .onChange(of: model.config.autoMinimizeBarOnScroll) { _ in model.commitChange() }
-                    }
-
-                    Picker("默认搜索引擎", selection: $model.config.searchEngine) {
-                        ForEach(SearchEngine.allCases, id: \.self) { eng in
-                            Text(eng.displayName).tag(eng)
-                        }
-                    }
-                    .onChange(of: model.config.searchEngine) { _ in model.commitChange() }
-
-                    if model.config.searchEngine == .custom {
-                        TextField("自定义模板（用 %s 代表关键词）", text: $model.config.customSearchTemplate)
-                            .autocapitalization(.none)
-                            .disableAutocorrection(true)
-                            .onChange(of: model.config.customSearchTemplate) { _ in model.commitChange() }
-                    }
-
-                    Picker("外观模式", selection: $model.config.appearanceMode) {
-                        Text("跟随系统").tag("system")
-                        Text("始终浅色").tag("light")
-                        Text("始终深色").tag("dark")
-                    }
-                    .onChange(of: model.config.appearanceMode) { _ in model.commitChange() }
-                }
-
-                Section(
-                    header: Text("原生超轻量网页翻译引擎"),
-                    footer: Text("不点翻译时 0 MB 内存开销：轻点地址栏右侧气泡图标即可一键翻译/还原网页，长按该图标可实时切换「双语对照」与「仅显示译文」。原生 URLSession 免受网页 CSP 跨域拦截，代码块与命令参数自动原样保留。")
-                ) {
-                    Picker("翻译服务通道", selection: $model.config.effectiveTranslateProvider) {
-                        ForEach(TranslateProvider.allCases, id: \.self) { prov in
-                            Text(prov.displayName).tag(prov)
-                        }
-                    }
-                    .onChange(of: model.config.effectiveTranslateProvider) { _ in model.commitChange() }
-
-                    Picker("默认显示样式", selection: $model.config.effectiveTranslateDisplayMode) {
-                        ForEach(TranslateDisplayMode.allCases, id: \.self) { dm in
-                            Text(dm.displayName).tag(dm)
-                        }
-                    }
-                    .onChange(of: model.config.effectiveTranslateDisplayMode) { _ in model.commitChange() }
-
-                    Picker("目标翻译语言", selection: $model.config.effectiveTranslateTargetLang) {
-                        ForEach(TranslateTargetLanguage.allCases, id: \.self) { lang in
-                            Text(lang.displayName).tag(lang)
-                        }
-                    }
-                    .onChange(of: model.config.effectiveTranslateTargetLang) { _ in model.commitChange() }
-
-                    Toggle("自动检测并翻译外文网页", isOn: $model.config.isAutoTranslateEnabled)
-                        .onChange(of: model.config.isAutoTranslateEnabled) { _ in model.commitChange() }
-
-                    if model.config.effectiveTranslateProvider == .openAICompatible {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("API Base URL")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundColor(.secondary)
-                            TextField(
-                                "https://api.openai.com/v1",
-                                text: Binding(
-                                    get: { model.config.translateOpenAIBaseURL ?? "https://api.openai.com/v1" },
-                                    set: { val in
-                                        model.config.translateOpenAIBaseURL = val
-                                        model.commitChange()
-                                    }
-                                )
+                            SettingsCategoryRow(
+                                icon: "curlybraces.square.fill",
+                                tint: .orange,
+                                title: "油猴脚本管理器 (.user.js)",
+                                detail: "\(UserscriptManager.shared.scripts.filter { $0.isEnabled }.count) 个启用"
                             )
-                            .font(.system(size: 13.5, design: .monospaced))
-                            .autocapitalization(.none)
-                            .disableAutocorrection(true)
-                        }
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("API Key（仅保存在本机沙盒外私有目录）")
-                                .font(.system(size: 11.5, weight: .medium))
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(.secondary)
-                            SecureField(
-                                "sk-...",
-                                text: Binding(
-                                    get: { model.config.translateOpenAIKey ?? "" },
-                                    set: { val in
-                                        model.config.translateOpenAIKey = val
-                                        model.commitChange()
-                                    }
-                                )
-                            )
-                            .font(.system(size: 13.5, design: .monospaced))
-                            .autocapitalization(.none)
-                            .disableAutocorrection(true)
-                        }
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("模型名称 (Model)")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundColor(.secondary)
-                            TextField(
-                                "gpt-4o-mini / deepseek-chat",
-                                text: Binding(
-                                    get: { model.config.translateOpenAIModel ?? "gpt-4o-mini" },
-                                    set: { val in
-                                        model.config.translateOpenAIModel = val
-                                        model.commitChange()
-                                    }
-                                )
-                            )
-                            .font(.system(size: 13.5, design: .monospaced))
-                            .autocapitalization(.none)
-                            .disableAutocorrection(true)
                         }
                     }
-
-                    Button(action: {
-                        model.testTranslationChannel()
-                    }) {
-                        HStack {
-                            Image(systemName: model.isTestingTranslation ? "hourglass" : "bolt.horizontal.circle.fill")
-                                .foregroundColor(.blue)
-                            Text(model.isTestingTranslation ? "正在测试翻译通道…" : "一键测试当前翻译通道连通性")
-                                .font(.system(size: 14, weight: .semibold))
-                        }
-                    }
-                    .disabled(model.isTestingTranslation)
                 }
 
                 Section(
-                    header: Text("WebKit 软内核满血升级（iOS 15/16 兼容引擎）"),
-                    footer: Text("在 .atDocumentStart 以 0 额外物理内存补齐 ES2023~ES2026 标准接口（Promise.withResolvers、ReadableStream 异步迭代、Set 集合运算、Iterator 辅助链、scheduler.postTask 等），消除现代站点白屏。")
+                    header: Text("分类设置"),
+                    footer: Text("JetBrowser v\(JBBridgeVersion()) (\(JBBridgeGitCommit()))")
                 ) {
-                    Toggle("注入 ES2023~ES2026 标准兼容层", isOn: $model.config.webCompatEnabled)
-                        .onChange(of: model.config.webCompatEnabled) { _ in model.commitChange() }
-
-                    Toggle("解锁 WebKit 隐藏现代实验特性", isOn: $model.config.unlockExperimentalWebKit)
-                        .onChange(of: model.config.unlockExperimentalWebKit) { _ in model.commitChange() }
-
-                    HStack {
-                        Text("已解锁底层 WebKit 特性数")
-                        Spacer()
-                        Text("\(model.unlockedWebKitCount) 项")
-                            .font(.system(size: 13, design: .monospaced))
-                            .foregroundColor(.secondary)
-                    }
-
-                    Picker("默认 User-Agent 伪装", selection: $model.config.defaultUAMode) {
-                        ForEach(UAMode.allCases, id: \.self) { mode in
-                            Text(mode.displayName).tag(mode)
-                        }
-                    }
-                    .onChange(of: model.config.defaultUAMode) { _ in model.commitChange() }
-                }
-
-                Section(
-                    header: Text("网页「锁定模式」防护与白名单联动"),
-                    footer: Text("默认对全部网站开启「锁定模式」防护（禁用高危 JIT / WebAssembly / WebGL）；仅当站点位于「安全模式白名单 App」网站库（PerSitePreferences.db）或下方例外白名单时才放行满血 JIT，且新增/移出会双向同步至安全模式数据库。")
-                ) {
-                    Picker("全局锁定模式策略", selection: $model.config.lockdownGlobalPolicy) {
-                        Text("默认全部锁定 · 仅白名单例外满血").tag(JBLockdownPolicy.auto)
-                        Text("强制全部锁定（忽略所有白名单）").tag(JBLockdownPolicy.enforce)
-                        Text("全局关闭锁定（全部满血 JIT）").tag(JBLockdownPolicy.exempt)
-                    }
-                    .onChange(of: model.config.lockdownGlobalPolicy) { _ in model.commitChange() }
-
-                    HStack {
-                        Text("当前 WebKit 运行态")
-                        Spacer()
-                        let summary = model.effectiveWebKitModeSummary
-                        Text(summary.text)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundColor(summary.color)
-                    }
-
-                    HStack(spacing: 8) {
-                        TextField("输入例外域名，如 google.com", text: $model.newWhitelistDomainInput)
-                            .autocapitalization(.none)
-                            .disableAutocorrection(true)
-                            .keyboardType(.URL)
-                        Button("加入白名单") {
-                            model.addWhitelistDomain()
-                        }
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(.blue)
-                        .disabled(model.newWhitelistDomainInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-
-                    if model.whitelistedDomains.isEmpty {
-                        HStack {
-                            Text("锁定模式例外白名单")
-                            Spacer()
-                            Button {
-                                model.refreshSystemDiagnostics()
-                                model.onLockdownWhitelistChanged?()
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text("点击扫描同步")
-                                    Image(systemName: "arrow.clockwise")
-                                }
-                                .font(.system(size: 13))
-                                .foregroundColor(.blue)
-                            }
-                        }
-                    } else {
-                        DisclosureGroup {
-                            ForEach(model.whitelistedDomains, id: \.self) { dom in
-                                HStack {
-                                    Image(systemName: "checkmark.shield.fill")
-                                        .foregroundColor(.green)
-                                        .font(.system(size: 12))
-                                    Text(dom)
-                                        .font(.system(size: 13, design: .monospaced))
-                                    Spacer()
-                                    Button {
-                                        model.removeWhitelistDomain(dom)
-                                    } label: {
-                                        Image(systemName: "minus.circle.fill")
-                                            .foregroundColor(.red)
-                                            .font(.system(size: 16))
-                                    }
-                                    .buttonStyle(.borderless)
-                                }
-                            }
-                        } label: {
-                            HStack {
-                                Text("锁定模式例外白名单库")
-                                Spacer()
-                                Text("已放行 \(model.whitelistedDomains.count) 个域名")
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundColor(.green)
-                            }
-                        }
-                    }
-
-                    HStack {
-                        Text("iOS 系统级锁定模式状态")
-                        Spacer()
-                        Text(model.systemLockdownOn ? "系统已开启" : "系统未开启")
-                            .foregroundColor(model.systemLockdownOn ? .orange : .secondary)
-                    }
-
-                    Toggle(
-                        isOn: Binding(
-                            get: { model.bypassMarkerFound },
-                            set: { newVal in model.setSelfAppBypass(newVal) }
+                    NavigationLink(destination: GeneralAndAppearanceSettingsView(model: model)) {
+                        SettingsCategoryRow(
+                            icon: "safari.fill",
+                            tint: .blue,
+                            title: "常规与外观",
+                            detail: model.isJetBrowserDefault ? "默认浏览器" : model.config.searchEngine.displayName
                         )
-                    ) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("容器级标记同步 (cpmconfig_ignore)")
-                            Text(model.bypassMarkerFound ? "已写入容器（与安全模式白名单 App 显示同步）" : "未写入容器")
-                                .font(.system(size: 11.5))
-                                .foregroundColor(model.bypassMarkerFound ? .green : .secondary)
-                        }
-                    }
-                }
-
-                Section(
-                    header: Text("Loon 互补网页净化与弹窗控制"),
-                    footer: Text("绝不内置臃肿域名规则库；折叠广告被 Loon REJECT 后的空白占位框。新窗口弹窗默认「拦截时弹窗询问」，正常点击直接放行，可疑或延迟弹窗会弹出确认面板由您决定允许或始终信任。")
-                ) {
-                    Toggle("折叠残留广告空白占位框", isOn: $model.config.domPurifierEnabled)
-                        .onChange(of: model.config.domPurifierEnabled) { _ in model.commitChange() }
-
-                    Picker("新窗口弹窗策略", selection: $model.config.effectivePopupPolicy) {
-                        ForEach(PopupPolicy.allCases, id: \.self) { pol in
-                            Text(pol.displayName).tag(pol)
-                        }
-                    }
-                    .onChange(of: model.config.effectivePopupPolicy) { _ in model.commitChange() }
-
-                    Toggle("启用油猴脚本注入引擎", isOn: $model.config.userscriptsEnabled)
-                        .onChange(of: model.config.userscriptsEnabled) { _ in model.commitChange() }
-                }
-
-                Section(
-                    header: Text("4GB 内存闲置脱水与 0% 耗电 Jetsam 护航"),
-                    footer: Text("不使用后台静音音频，待机 0% 耗电；退后台仅通过短时 root 助手 jetbrowserctl --bg-guard 锁住 Jetsam 水位，防止切去微信再切回白屏重刷。")
-                ) {
-                    HStack {
-                        Text("Root 助手 (jetbrowserctl)")
-                        Spacer()
-                        Text(model.rootHelperOK ? "Persona(99/uid=0) 就绪" : "未激活（沙盒环境）")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundColor(model.rootHelperOK ? .green : .secondary)
                     }
 
-                    Picker("闲置标签自动无损脱水", selection: $model.config.idleDehydrateMinutes) {
-                        Text("不自动脱水").tag(0)
-                        Text("10 分钟未访问").tag(10)
-                        Text("20 分钟未访问（4GB 推荐）").tag(20)
-                        Text("30 分钟未访问").tag(30)
-                        Text("60 分钟未访问").tag(60)
-                    }
-                    .onChange(of: model.config.idleDehydrateMinutes) { _ in model.commitChange() }
-
-                    Toggle("退后台 Jetsam 提档防杀护航", isOn: $model.config.jetsamBgGuardEnabled)
-                        .onChange(of: model.config.jetsamBgGuardEnabled) { _ in model.commitChange() }
-
-                    Stepper(
-                        "保护优先级档位：\(model.config.targetJetsamBand)",
-                        value: $model.config.targetJetsamBand,
-                        in: 70...92,
-                        step: 2
-                    )
-                    .onChange(of: model.config.targetJetsamBand) { _ in model.commitChange() }
-
-                    Stepper(
-                        "单网页软内存上限：\(model.config.maxWebContentMB) MB",
-                        value: $model.config.maxWebContentMB,
-                        in: 300...750,
-                        step: 50
-                    )
-                    .onChange(of: model.config.maxWebContentMB) { _ in model.commitChange() }
-
-                    Button("立即脱水全部后台标签（保留滚动进度）") {
-                        let count = model.onDehydrateAllBackground?() ?? 0
-                        model.statusToast = "已无损脱水 \(count) 个后台标签，内存已释放"
+                    NavigationLink(destination: TranslationSettingsView(model: model)) {
+                        SettingsCategoryRow(
+                            icon: "character.bubble.fill",
+                            tint: .teal,
+                            title: "网页翻译引擎",
+                            detail: model.config.effectiveTranslateProvider.shortTitle
+                        )
                     }
 
-                    Button("强制全量脱水释放内存（含当前活动页面）") {
-                        let count = model.onDehydrateAllIncludingActive?() ?? 0
-                        model.statusToast = "已强制脱水 \(count) 个标签（含当前页），当前 WebContent 已挂起归零"
+                    NavigationLink(destination: EngineAndCompatSettingsView(model: model)) {
+                        SettingsCategoryRow(
+                            icon: "cpu.fill",
+                            tint: .indigo,
+                            title: "引擎与兼容",
+                            detail: model.config.webCompatEnabled ? "兼容开" : "极简"
+                        )
                     }
-                    .foregroundColor(.orange)
 
-                    Button("执行内核级无损内存回收 (jetbrowserctl --trim)") {
-                        model.onRunKernelMemoryTrim? { summary in
-                            model.statusToast = summary
-                        }
+                    NavigationLink(destination: SecurityAndLockdownSettingsView(model: model)) {
+                        SettingsCategoryRow(
+                            icon: "lock.shield.fill",
+                            tint: .orange,
+                            title: "安全与净化",
+                            detail: "\(model.whitelistedDomains.count) 站例外"
+                        )
                     }
-                }
 
-                Section(header: Text("多空间数据隔离与诊断日志")) {
-                    Button("清空「分身空间 1」登录态与缓存", role: .destructive) {
-                        model.onPurgePersonaSpace?(.persona1)
-                        model.statusToast = "分身空间 1 数据已清空"
+                    NavigationLink(destination: MemoryAndPowerSettingsView(model: model)) {
+                        SettingsCategoryRow(
+                            icon: "memorychip.fill",
+                            tint: .green,
+                            title: "内存与保活",
+                            detail: "\(model.config.maxWebContentMB) MB"
+                        )
                     }
-                    Button("清空「分身空间 2」登录态与缓存", role: .destructive) {
-                        model.onPurgePersonaSpace?(.persona2)
-                        model.statusToast = "分身空间 2 数据已清空"
-                    }
-                    Button("清理默认空间网页缓存（保留 Cookie 登录态）") {
-                        model.onClearStandardCache?()
-                        model.statusToast = "已清理网页离线与图片缓存"
-                    }
-                    Picker("诊断日志详细程度", selection: Binding(
-                        get: { model.config.effectiveLogLevel },
-                        set: { newLevel in
-                            model.config.effectiveLogLevel = newLevel
-                            JBLogger.shared.setLevel(newLevel)
-                            model.commitChange()
-                        }
-                    )) {
-                        Text("详细诊断（初期推荐）").tag(JBLogLevel.verbose)
-                        Text("标准精简").tag(JBLogLevel.standard)
-                        Text("关闭日志").tag(JBLogLevel.off)
-                    }
-                    Button("查看运行与诊断日志 (jetbrowser.log)") {
-                        JBLogger.shared.readCombinedLogs { txt in
-                            logText = txt.isEmpty ? "(暂无日志)" : txt
-                            showLogSheet = true
-                        }
-                    }
-                    HStack {
-                        Text("版本信息")
-                        Spacer()
-                        Text("v\(JBBridgeVersion()) (\(JBBridgeGitCommit()))")
-                            .font(.system(size: 12.5, design: .monospaced))
-                            .foregroundColor(.secondary)
+
+                    NavigationLink(destination: StorageAndDiagnosticsSettingsView(model: model)) {
+                        SettingsCategoryRow(
+                            icon: "internaldrive.fill",
+                            tint: .gray,
+                            title: "存储与诊断日志",
+                            detail: "日志 · 空间清理"
+                        )
                     }
                 }
             }
@@ -661,14 +437,572 @@ struct BrowserSettingsSheetView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成", action: onDismiss)
+                    Button("完成") {
+                        model.flushPendingTextCommit()
+                        onDismiss()
+                    }
                 }
             }
-            .sheet(isPresented: $showLogSheet) {
-                DiagnosticLogViewerSheet(logText: $logText)
+            .onDisappear {
+                model.flushPendingTextCommit()
             }
         }
         .navigationViewStyle(.stack)
+    }
+}
+
+private struct GeneralAndAppearanceSettingsView: View {
+    @ObservedObject var model: BrowserSettingsBridgeModel
+
+    var body: some View {
+        Form {
+            if !model.statusToast.isEmpty {
+                Section {
+                    Text(model.statusToast)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.blue)
+                }
+            }
+
+            Section(
+                header: Text("巨魔默认浏览器"),
+                footer: Text("说明：TrollStore 安装的应用以 System 权限运行，iOS「系统设置」默认隐藏所有 System 应用。因此无需前往系统设置，可直接在上方一键写入 LaunchServices 默认浏览器绑定。")
+            ) {
+                HStack {
+                    Text("当前系统默认浏览器")
+                    Spacer()
+                    Text(model.currentDefaultBrowserDisplay)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(model.isJetBrowserDefault ? .green : .secondary)
+                }
+
+                Button(action: {
+                    model.switchDefaultBrowser(to: "com.lili.jetbrowser")
+                }) {
+                    HStack {
+                        Image(systemName: model.isJetBrowserDefault ? "checkmark.seal.fill" : "safari.fill")
+                            .foregroundColor(model.isJetBrowserDefault ? .green : .blue)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(model.isSwitchingDefaultBrowser
+                                 ? "正在写入 LaunchServices 默认绑定…"
+                                 : (model.isJetBrowserDefault ? "已设为系统默认浏览器（点击重新校验）" : "一键将 JetBrowser 设为系统默认浏览器"))
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .foregroundColor(.primary)
+                            Text("免进系统设置，微信 / 短信 / 备忘录点击 http/https 链接直接拉起")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+                .disabled(model.isSwitchingDefaultBrowser)
+
+                if model.isJetBrowserDefault {
+                    Button(action: {
+                        model.switchDefaultBrowser(to: "com.apple.mobilesafari")
+                    }) {
+                        Label("恢复系统原厂 Safari 为默认浏览器", systemImage: "arrow.uturn.backward.circle")
+                    }
+                    .disabled(model.isSwitchingDefaultBrowser)
+                }
+            }
+
+            Section(
+                header: Text("单手交互与搜索引擎"),
+                footer: Text("可在长按地址栏菜单随时手动「收缩为极窄底栏」并锁定；开启随滚动收缩时，下滑网页自动收窄，点按极窄条即可恢复。")
+            ) {
+                Picker("地址栏布局", selection: $model.config.addressBarPosition) {
+                    ForEach(AddressBarPosition.allCases, id: \.self) { pos in
+                        Text(pos.displayName).tag(pos)
+                    }
+                }
+                .onChange(of: model.config.addressBarPosition) { _ in model.commitChange() }
+
+                if model.config.addressBarPosition == .bottom {
+                    Toggle(isOn: $model.config.autoMinimizeBarOnScroll) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("随网页滚动自动收缩底栏")
+                            Text("默认关闭，避免网页反复重排跳动与额外耗电")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .onChange(of: model.config.autoMinimizeBarOnScroll) { _ in model.commitChange() }
+                }
+
+                Picker("默认搜索引擎", selection: $model.config.searchEngine) {
+                    ForEach(SearchEngine.allCases, id: \.self) { eng in
+                        Text(eng.displayName).tag(eng)
+                    }
+                }
+                .onChange(of: model.config.searchEngine) { _ in model.commitChange() }
+
+                if model.config.searchEngine == .custom {
+                    TextField("自定义模板（用 %s 代表关键词）", text: $model.config.customSearchTemplate)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .onChange(of: model.config.customSearchTemplate) { _ in model.commitTextChangeDebounced() }
+                }
+
+                Picker("外观模式", selection: $model.config.appearanceMode) {
+                    Text("跟随系统").tag("system")
+                    Text("始终浅色").tag("light")
+                    Text("始终深色").tag("dark")
+                }
+                .onChange(of: model.config.appearanceMode) { _ in model.commitChange() }
+            }
+        }
+        .navigationTitle("常规与外观")
+        .navigationBarTitleDisplayMode(.inline)
+        .onDisappear {
+            model.flushPendingTextCommit()
+        }
+    }
+}
+
+private struct TranslationSettingsView: View {
+    @ObservedObject var model: BrowserSettingsBridgeModel
+
+    var body: some View {
+        Form {
+            if !model.statusToast.isEmpty {
+                Section {
+                    Text(model.statusToast)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.blue)
+                }
+            }
+
+            Section(
+                header: Text("原生超轻量网页翻译引擎"),
+                footer: Text("不点翻译时 0 MB 内存开销：轻点地址栏右侧气泡图标即可一键翻译/还原网页，长按该图标可实时切换「双语对照」与「仅显示译文」。原生 URLSession 免受网页 CSP 跨域拦截，代码块与命令参数自动原样保留。")
+            ) {
+                Picker("翻译服务通道", selection: $model.config.effectiveTranslateProvider) {
+                    ForEach(TranslateProvider.allCases, id: \.self) { prov in
+                        Text(prov.displayName).tag(prov)
+                    }
+                }
+                .onChange(of: model.config.effectiveTranslateProvider) { _ in model.commitChange() }
+
+                Picker("默认显示样式", selection: $model.config.effectiveTranslateDisplayMode) {
+                    ForEach(TranslateDisplayMode.allCases, id: \.self) { dm in
+                        Text(dm.displayName).tag(dm)
+                    }
+                }
+                .onChange(of: model.config.effectiveTranslateDisplayMode) { _ in model.commitChange() }
+
+                Picker("目标翻译语言", selection: $model.config.effectiveTranslateTargetLang) {
+                    ForEach(TranslateTargetLanguage.allCases, id: \.self) { lang in
+                        Text(lang.displayName).tag(lang)
+                    }
+                }
+                .onChange(of: model.config.effectiveTranslateTargetLang) { _ in model.commitChange() }
+
+                Toggle("自动检测并翻译外文网页", isOn: $model.config.isAutoTranslateEnabled)
+                    .onChange(of: model.config.isAutoTranslateEnabled) { _ in model.commitChange() }
+
+                if model.config.effectiveTranslateProvider == .openAICompatible {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("API Base URL")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(.secondary)
+                        TextField(
+                            "https://api.openai.com/v1",
+                            text: Binding(
+                                get: { model.config.translateOpenAIBaseURL ?? "https://api.openai.com/v1" },
+                                set: { val in
+                                    model.config.translateOpenAIBaseURL = val
+                                    model.commitTextChangeDebounced()
+                                }
+                            )
+                        )
+                        .font(.system(size: 13.5, design: .monospaced))
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("API Key（仅保存在本机沙盒外私有目录）")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(.secondary)
+                        SecureField(
+                            "sk-...",
+                            text: Binding(
+                                get: { model.config.translateOpenAIKey ?? "" },
+                                set: { val in
+                                    model.config.translateOpenAIKey = val
+                                    model.commitTextChangeDebounced()
+                                }
+                            )
+                        )
+                        .font(.system(size: 13.5, design: .monospaced))
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("模型名称 (Model)")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(.secondary)
+                        TextField(
+                            "gpt-4o-mini / deepseek-chat",
+                            text: Binding(
+                                get: { model.config.translateOpenAIModel ?? "gpt-4o-mini" },
+                                set: { val in
+                                    model.config.translateOpenAIModel = val
+                                    model.commitTextChangeDebounced()
+                                }
+                            )
+                        )
+                        .font(.system(size: 13.5, design: .monospaced))
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                    }
+                }
+
+                Button(action: {
+                    model.testTranslationChannel()
+                }) {
+                    HStack {
+                        Image(systemName: model.isTestingTranslation ? "hourglass" : "bolt.horizontal.circle.fill")
+                            .foregroundColor(.blue)
+                        Text(model.isTestingTranslation ? "正在测试翻译通道…" : "一键测试当前翻译通道连通性")
+                            .font(.system(size: 14, weight: .semibold))
+                    }
+                }
+                .disabled(model.isTestingTranslation)
+            }
+        }
+        .navigationTitle("网页翻译引擎")
+        .navigationBarTitleDisplayMode(.inline)
+        .onDisappear {
+            model.flushPendingTextCommit()
+        }
+    }
+}
+
+private struct EngineAndCompatSettingsView: View {
+    @ObservedObject var model: BrowserSettingsBridgeModel
+
+    var body: some View {
+        Form {
+            if !model.statusToast.isEmpty {
+                Section {
+                    Text(model.statusToast)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.blue)
+                }
+            }
+
+            Section(
+                header: Text("WebKit 软内核满血升级（iOS 15/16 兼容引擎）"),
+                footer: Text("在 .atDocumentStart 以 0 额外物理内存补齐 ES2023~ES2026 标准接口（Promise.withResolvers、ReadableStream 异步迭代、Set 集合运算、Iterator 辅助链、scheduler.postTask 等），消除现代站点白屏。")
+            ) {
+                Toggle("注入 ES2023~ES2026 标准兼容层", isOn: $model.config.webCompatEnabled)
+                    .onChange(of: model.config.webCompatEnabled) { _ in model.commitChange() }
+
+                Toggle(isOn: $model.config.unlockExperimentalWebKit) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("解锁 WebKit 隐藏现代实验特性")
+                        Text("修改后需关闭并重开标签页，或重启 App 生效")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .onChange(of: model.config.unlockExperimentalWebKit) { _ in model.commitChange() }
+
+                HStack {
+                    Text("已解锁底层 WebKit 特性数")
+                    Spacer()
+                    Text("\(model.unlockedWebKitCount) 项")
+                        .font(.system(size: 13, design: .monospaced))
+                        .foregroundColor(.secondary)
+                }
+
+                Picker("默认 User-Agent 伪装", selection: $model.config.defaultUAMode) {
+                    ForEach(UAMode.allCases, id: \.self) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .onChange(of: model.config.defaultUAMode) { _ in model.commitChange() }
+            }
+        }
+        .navigationTitle("引擎与兼容")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct SecurityAndLockdownSettingsView: View {
+    @ObservedObject var model: BrowserSettingsBridgeModel
+
+    var body: some View {
+        Form {
+            if !model.statusToast.isEmpty {
+                Section {
+                    Text(model.statusToast)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.blue)
+                }
+            }
+
+            Section(
+                header: Text("网页「锁定模式」防护与白名单联动"),
+                footer: Text("默认对全部网站开启「锁定模式」防护（禁用高危 JIT / WebAssembly / WebGL）；仅当站点位于「安全模式白名单 App」网站库（PerSitePreferences.db）或下方例外白名单时才放行满血 JIT，且新增/移出会双向同步至安全模式数据库。")
+            ) {
+                Picker("全局锁定模式策略", selection: $model.config.lockdownGlobalPolicy) {
+                    Text("默认全部锁定 · 仅白名单例外满血").tag(JBLockdownPolicy.auto)
+                    Text("强制全部锁定（忽略所有白名单）").tag(JBLockdownPolicy.enforce)
+                    Text("全局关闭锁定（全部满血 JIT）").tag(JBLockdownPolicy.exempt)
+                }
+                .onChange(of: model.config.lockdownGlobalPolicy) { _ in model.commitChange() }
+
+                HStack {
+                    Text("当前 WebKit 运行态")
+                    Spacer()
+                    let summary = model.effectiveWebKitModeSummary
+                    Text(summary.text)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(summary.color)
+                }
+
+                HStack(spacing: 8) {
+                    TextField("输入例外域名，如 google.com", text: $model.newWhitelistDomainInput)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .keyboardType(.URL)
+                    Button("加入白名单") {
+                        model.addWhitelistDomain()
+                    }
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.blue)
+                    .disabled(model.newWhitelistDomainInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                if model.whitelistedDomains.isEmpty {
+                    HStack {
+                        Text("锁定模式例外白名单")
+                        Spacer()
+                        Button {
+                            model.refreshSystemDiagnostics(reloadSystemDomains: true) {
+                                model.onLockdownWhitelistChanged?()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("点击扫描同步")
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            .font(.system(size: 13))
+                            .foregroundColor(.blue)
+                        }
+                    }
+                } else {
+                    DisclosureGroup {
+                        ForEach(model.whitelistedDomains, id: \.self) { dom in
+                            HStack {
+                                Image(systemName: "checkmark.shield.fill")
+                                    .foregroundColor(.green)
+                                    .font(.system(size: 12))
+                                Text(dom)
+                                    .font(.system(size: 13, design: .monospaced))
+                                Spacer()
+                                Button {
+                                    model.removeWhitelistDomain(dom)
+                                } label: {
+                                    Image(systemName: "minus.circle.fill")
+                                        .foregroundColor(.red)
+                                        .font(.system(size: 16))
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            Text("锁定模式例外白名单库")
+                            Spacer()
+                            Text("已放行 \(model.whitelistedDomains.count) 个域名")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(.green)
+                        }
+                    }
+                }
+
+                HStack {
+                    Text("iOS 系统级锁定模式状态")
+                    Spacer()
+                    Text(model.systemLockdownOn ? "系统已开启" : "系统未开启")
+                        .foregroundColor(model.systemLockdownOn ? .orange : .secondary)
+                }
+
+                Toggle(
+                    isOn: Binding(
+                        get: { model.bypassMarkerFound },
+                        set: { newVal in model.setSelfAppBypass(newVal) }
+                    )
+                ) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("容器级标记同步 (cpmconfig_ignore)")
+                        Text(model.bypassMarkerFound ? "已写入容器（与安全模式白名单 App 显示同步）" : "未写入容器")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(model.bypassMarkerFound ? .green : .secondary)
+                    }
+                }
+            }
+
+            Section(
+                header: Text("Loon 互补网页净化与弹窗控制"),
+                footer: Text("绝不内置臃肿域名规则库；折叠广告被 Loon REJECT 后的空白占位框。新窗口弹窗默认「拦截时弹窗询问」，正常点击直接放行，可疑或延迟弹窗会弹出确认面板由您决定允许或始终信任。")
+            ) {
+                Toggle("折叠残留广告空白占位框", isOn: $model.config.domPurifierEnabled)
+                    .onChange(of: model.config.domPurifierEnabled) { _ in model.commitChange() }
+
+                Picker("新窗口弹窗策略", selection: $model.config.effectivePopupPolicy) {
+                    ForEach(PopupPolicy.allCases, id: \.self) { pol in
+                        Text(pol.displayName).tag(pol)
+                    }
+                }
+                .onChange(of: model.config.effectivePopupPolicy) { _ in model.commitChange() }
+
+                Toggle("启用油猴脚本注入引擎", isOn: $model.config.userscriptsEnabled)
+                    .onChange(of: model.config.userscriptsEnabled) { _ in model.commitChange() }
+            }
+        }
+        .navigationTitle("安全与净化")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct MemoryAndPowerSettingsView: View {
+    @ObservedObject var model: BrowserSettingsBridgeModel
+
+    var body: some View {
+        Form {
+            if !model.statusToast.isEmpty {
+                Section {
+                    Text(model.statusToast)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.blue)
+                }
+            }
+
+            Section(
+                header: Text("4GB 内存闲置脱水与 0% 耗电 Jetsam 护航"),
+                footer: Text("不使用后台静音音频，待机 0% 耗电；退后台仅通过短时 root 助手 jetbrowserctl --bg-guard 锁住 Jetsam 水位，防止切去微信再切回白屏重刷。")
+            ) {
+                HStack {
+                    Text("Root 助手 (jetbrowserctl)")
+                    Spacer()
+                    Text(model.rootHelperOK ? "Persona(99/uid=0) 就绪" : "未激活（沙盒环境）")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(model.rootHelperOK ? .green : .secondary)
+                }
+
+                Picker("闲置标签自动无损脱水", selection: $model.config.idleDehydrateMinutes) {
+                    Text("不自动脱水").tag(0)
+                    Text("10 分钟未访问").tag(10)
+                    Text("20 分钟未访问（4GB 推荐）").tag(20)
+                    Text("30 分钟未访问").tag(30)
+                    Text("60 分钟未访问").tag(60)
+                }
+                .onChange(of: model.config.idleDehydrateMinutes) { _ in model.commitChange() }
+
+                Toggle("退后台 Jetsam 提档防杀护航", isOn: $model.config.jetsamBgGuardEnabled)
+                    .onChange(of: model.config.jetsamBgGuardEnabled) { _ in model.commitChange() }
+
+                Stepper(
+                    "保护优先级档位：\(model.config.targetJetsamBand)",
+                    value: $model.config.targetJetsamBand,
+                    in: 70...92,
+                    step: 2
+                )
+                .onChange(of: model.config.targetJetsamBand) { _ in model.commitChange() }
+
+                Stepper(
+                    "单网页软内存上限：\(model.config.maxWebContentMB) MB",
+                    value: $model.config.maxWebContentMB,
+                    in: 300...750,
+                    step: 50
+                )
+                .onChange(of: model.config.maxWebContentMB) { _ in model.commitChange() }
+
+                Button("立即脱水全部后台标签（保留滚动进度）") {
+                    let count = model.onDehydrateAllBackground?() ?? 0
+                    model.statusToast = "已无损脱水 \(count) 个后台标签，内存已释放"
+                }
+
+                Button("强制全量脱水释放内存（含当前活动页面）") {
+                    let count = model.onDehydrateAllIncludingActive?() ?? 0
+                    model.statusToast = "已强制脱水 \(count) 个标签（含当前页），当前 WebContent 已挂起归零"
+                }
+                .foregroundColor(.orange)
+
+                Button("执行内核级无损内存回收 (jetbrowserctl --trim)") {
+                    model.onRunKernelMemoryTrim? { summary in
+                        model.statusToast = summary
+                    }
+                }
+            }
+        }
+        .navigationTitle("内存与保活")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct StorageAndDiagnosticsSettingsView: View {
+    @ObservedObject var model: BrowserSettingsBridgeModel
+
+    var body: some View {
+        Form {
+            if !model.statusToast.isEmpty {
+                Section {
+                    Text(model.statusToast)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.blue)
+                }
+            }
+
+            Section(header: Text("诊断日志与版本")) {
+                NavigationLink(destination: DiagnosticLogDetailView()) {
+                    Label("查看与导出运行日志 (jetbrowser.log)", systemImage: "doc.text.magnifyingglass")
+                }
+
+                Picker("诊断日志详细程度", selection: Binding(
+                    get: { model.config.effectiveLogLevel },
+                    set: { newLevel in
+                        model.config.effectiveLogLevel = newLevel
+                        JBLogger.shared.setLevel(newLevel)
+                        model.commitChange()
+                    }
+                )) {
+                    Text("详细诊断（初期推荐）").tag(JBLogLevel.verbose)
+                    Text("标准精简").tag(JBLogLevel.standard)
+                    Text("关闭日志").tag(JBLogLevel.off)
+                }
+
+                HStack {
+                    Text("版本信息")
+                    Spacer()
+                    Text("v\(JBBridgeVersion()) (\(JBBridgeGitCommit()))")
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            Section(header: Text("多空间数据隔离与缓存清理")) {
+                Button("清空「分身空间 1」登录态与缓存", role: .destructive) {
+                    model.onPurgePersonaSpace?(.persona1)
+                    model.statusToast = "分身空间 1 数据已清空"
+                }
+                Button("清空「分身空间 2」登录态与缓存", role: .destructive) {
+                    model.onPurgePersonaSpace?(.persona2)
+                    model.statusToast = "分身空间 2 数据已清空"
+                }
+                Button("清理默认空间网页缓存（保留 Cookie 登录态）") {
+                    model.onClearStandardCache?()
+                    model.statusToast = "已清理网页离线与图片缓存"
+                }
+            }
+        }
+        .navigationTitle("存储与诊断日志")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -681,7 +1015,11 @@ private struct JBActivityShareSheet: UIViewControllerRepresentable {
             let scene = UIApplication.shared.connectedScenes
                 .compactMap { $0 as? UIWindowScene }
                 .first
-            let anchorView = scene?.windows.first(where: \.isKeyWindow)?.rootViewController?.view
+            var topVC = scene?.windows.first(where: \.isKeyWindow)?.rootViewController
+            while let presented = topVC?.presentedViewController, !presented.isBeingDismissed {
+                topVC = presented
+            }
+            let anchorView = topVC?.view
             pop.sourceView = anchorView
             if let anchorView = anchorView {
                 pop.sourceRect = CGRect(x: anchorView.bounds.midX, y: 64, width: 1, height: 1)
@@ -694,56 +1032,53 @@ private struct JBActivityShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
-private struct DiagnosticLogViewerSheet: View {
-    @Binding var logText: String
-    @Environment(\.presentationMode) private var presentationMode
-    @State private var exportFileURL: URL? = nil
-    @State private var showExportSheet: Bool = false
+private struct DiagnosticLogDetailView: View {
+    @State private var logText: String = "正在读取运行日志…"
+    @State private var exportShareItem: IdentifiableShareURL? = nil
+    @State private var didCopyFeedback: Bool = false
 
     var body: some View {
-        NavigationView {
-            ScrollView {
-                Text(logText)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(14)
-            }
-            .navigationTitle("运行诊断日志")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
+        ScrollView {
+            Text(logText)
+                .font(.system(size: 11.5, design: .monospaced))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+        }
+        .navigationTitle("运行诊断日志")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                HStack(spacing: 14) {
                     Button("清空") {
                         JBLogger.shared.clearLogs {
                             logText = "(已清空)"
                         }
                     }
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    HStack(spacing: 12) {
-                        Button("导出") {
-                            JBLogger.shared.exportLogFile { url in
-                                if let url = url {
-                                    exportFileURL = url
-                                    showExportSheet = true
-                                }
+                    Button(didCopyFeedback ? "已复制" : "复制") {
+                        UIPasteboard.general.string = logText
+                        didCopyFeedback = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                            didCopyFeedback = false
+                        }
+                    }
+                    Button("导出") {
+                        JBLogger.shared.exportLogFile { url in
+                            if let url = url {
+                                exportShareItem = IdentifiableShareURL(url: url)
                             }
-                        }
-                        Button("复制") {
-                            UIPasteboard.general.string = logText
-                        }
-                        Button("关闭") {
-                            presentationMode.wrappedValue.dismiss()
                         }
                     }
                 }
             }
-            .sheet(isPresented: $showExportSheet) {
-                if let url = exportFileURL {
-                    JBActivityShareSheet(items: [url])
-                }
+        }
+        .onAppear {
+            JBLogger.shared.readCombinedLogs { txt in
+                logText = txt.isEmpty ? "(暂无日志)" : txt
             }
         }
-        .navigationViewStyle(.stack)
+        .sheet(item: $exportShareItem) { item in
+            JBActivityShareSheet(items: [item.url])
+        }
     }
 }
 
@@ -760,6 +1095,7 @@ struct BookmarkHubSheetView: View {
     @State private var items: [BookmarkNode] = []
     @State private var syncSettings: GitHubSyncSettings = BookmarkSyncEngine.shared.syncSettings
     @State private var isSyncing: Bool = BookmarkSyncEngine.shared.isSyncing
+    @State private var isImportingSafari: Bool = false
     @State private var bannerMessage: String = ""
 
     @State private var showAddBookmark = false
@@ -959,8 +1295,12 @@ struct BookmarkHubSheetView: View {
 
                 Section(header: Text("本机 Safari 一键迁移与本地导入导出")) {
                     Button(action: runSafariImport) {
-                        Label("一键导入本机 Safari 书签 (Bookmarks.db)", systemImage: "safari.fill")
+                        Label(
+                            isImportingSafari ? "正在导入本机 Safari 书签…" : "一键导入本机 Safari 书签 (Bookmarks.db)",
+                            systemImage: "safari.fill"
+                        )
                     }
+                    .disabled(isImportingSafari)
                     Button(action: onRequestImportLocalFile) {
                         Label("从本地文件导入 (.html / .xbel / .json)", systemImage: "square.and.arrow.down")
                     }
@@ -1030,12 +1370,18 @@ struct BookmarkHubSheetView: View {
     }
 
     private func runSafariImport() {
-        switch BookmarkSyncEngine.shared.importSystemSafariBookmarks() {
-        case .success(let cnt):
-            bannerMessage = "成功从系统 Safari 导入 \(cnt) 条书签（已去重合并）"
-            refreshList()
-        case .failure(let err):
-            bannerMessage = err.localizedDescription
+        guard !isImportingSafari else { return }
+        isImportingSafari = true
+        bannerMessage = "正在后台读取本机 Safari 书签库…"
+        BookmarkSyncEngine.shared.importSystemSafariBookmarksAsync { result in
+            isImportingSafari = false
+            switch result {
+            case .success(let cnt):
+                bannerMessage = "成功从系统 Safari 导入 \(cnt) 条书签（已去重合并）"
+                refreshList()
+            case .failure(let err):
+                bannerMessage = err.localizedDescription
+            }
         }
     }
 }
@@ -1280,6 +1626,7 @@ struct HistoryAndDownloadsSheetView: View {
     var onShareDownloadedFile: (URL) -> Void
     var onDismiss: () -> Void
 
+    @ObservedObject private var downloadManager = DownloadManager.shared
     @State private var selectedSegment: Int
     @State private var searchQuery: String = ""
     @State private var historyItems: [HistoryEntry] = HistoryStore.shared.entries
@@ -1309,19 +1656,40 @@ struct HistoryAndDownloadsSheetView: View {
 
     var body: some View {
         NavigationView {
-            VStack(spacing: 0) {
-                Picker("视图", selection: $selectedSegment) {
-                    Text("浏览历史").tag(0)
-                    Text("下载文件").tag(1)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
+            ZStack(alignment: .top) {
+                VStack(spacing: 0) {
+                    Picker("视图", selection: $selectedSegment) {
+                        Text("浏览历史").tag(0)
+                        Text("下载文件").tag(1)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
 
-                if selectedSegment == 0 {
-                    historyListView
-                } else {
-                    downloadsListView
+                    if selectedSegment == 0 {
+                        historyListView
+                    } else {
+                        downloadsListView
+                    }
+                }
+
+                if let toastMsg = downloadManager.completionToastMessage, !toastMsg.isEmpty {
+                    HStack(spacing: 7) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundColor(.green)
+                        Text(toastMsg)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.primary)
+                            .lineLimit(2)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(Color(UIColor.secondarySystemBackground).opacity(0.96))
+                    .cornerRadius(16)
+                    .shadow(color: Color.black.opacity(0.16), radius: 10, x: 0, y: 4)
+                    .padding(.top, 54)
+                    .padding(.horizontal, 16)
+                    .transition(.opacity)
                 }
             }
             .navigationTitle(selectedSegment == 0 ? "浏览历史" : "下载管理")
@@ -1343,6 +1711,12 @@ struct HistoryAndDownloadsSheetView: View {
             .onAppear {
                 historyItems = HistoryStore.shared.entries
                 reloadDownloads()
+            }
+            .onChange(of: downloadManager.downloadsListVersion) { _ in
+                reloadDownloads()
+            }
+            .onDisappear {
+                downloadManager.clearCompletionToast()
             }
         }
         .navigationViewStyle(.stack)
@@ -1410,47 +1784,152 @@ struct HistoryAndDownloadsSheetView: View {
 
     private var downloadsListView: some View {
         List {
-            Section(footer: Text("下载文件同时保存在「文件 App → 我的 iPhone → JetBrowser → Downloads」，支持点击 HTML 文件直接预览或调用系统分享。")) {
-                if downloads.isEmpty {
-                    Text("暂无已下载文件")
-                        .foregroundColor(.secondary)
-                } else {
-                    ForEach(downloads) { file in
-                        let isHTML = Self.isPreviewableHTML(file.url)
-                        Button(action: {
-                            if isHTML, onPreviewHTMLFile != nil {
-                                selectedHTMLFile = file
-                                showHTMLActionSheet = true
-                            } else {
-                                onShareDownloadedFile(file.url)
-                            }
-                        }) {
-                            HStack {
-                                Image(systemName: isHTML ? "doc.richtext" : "doc.fill").foregroundColor(.blue)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(file.name)
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundColor(.primary)
-                                        .lineLimit(1)
-                                    Text(ByteCountFormatter.string(fromByteCount: file.sizeBytes, countStyle: .file))
-                                        .font(.system(size: 11.5))
-                                        .foregroundColor(.secondary)
-                                }
-                                Spacer()
-                                Image(systemName: isHTML ? "safari" : "square.and.arrow.up")
-                                    .foregroundColor(.blue)
-                            }
-                        }
+            if !downloadManager.activeDownloads.isEmpty {
+                Section(header: Text("正在下载 (\(downloadManager.activeDownloads.count))")) {
+                    ForEach(downloadManager.activeDownloads) { item in
+                        activeDownloadRow(item)
                     }
-                    .onDelete { offsets in
-                        for idx in offsets {
-                            try? FileManager.default.removeItem(at: downloads[idx].url)
-                        }
-                        reloadDownloads()
-                    }
+                }
+
+                Section(
+                    header: Text("已下载文件"),
+                    footer: Text("下载文件同时保存在「文件 App → 我的 iPhone → JetBrowser → Downloads」，支持点击 HTML 文件直接预览或调用系统分享。")
+                ) {
+                    completedDownloadsRows
+                }
+            } else {
+                Section(
+                    footer: Text("下载文件同时保存在「文件 App → 我的 iPhone → JetBrowser → Downloads」，支持点击 HTML 文件直接预览或调用系统分享。")
+                ) {
+                    completedDownloadsRows
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private var completedDownloadsRows: some View {
+        if downloads.isEmpty {
+            Text("暂无已下载文件")
+                .foregroundColor(.secondary)
+        } else {
+            ForEach(downloads) { file in
+                let isHTML = Self.isPreviewableHTML(file.url)
+                Button(action: {
+                    if isHTML, onPreviewHTMLFile != nil {
+                        selectedHTMLFile = file
+                        showHTMLActionSheet = true
+                    } else {
+                        onShareDownloadedFile(file.url)
+                    }
+                }) {
+                    HStack {
+                        Image(systemName: isHTML ? "doc.richtext" : "doc.fill").foregroundColor(.blue)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(file.name)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+                            Text(ByteCountFormatter.string(fromByteCount: file.sizeBytes, countStyle: .file))
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: isHTML ? "safari" : "square.and.arrow.up")
+                            .foregroundColor(.blue)
+                    }
+                }
+            }
+            .onDelete { offsets in
+                for idx in offsets {
+                    try? FileManager.default.removeItem(at: downloads[idx].url)
+                }
+                reloadDownloads()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func activeDownloadRow(_ item: ActiveDownloadItem) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(item.filename)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+
+                if item.expectedBytes > 0 {
+                    ProgressView(value: min(1.0, max(0.0, item.progress ?? 0.0)))
+                        .progressViewStyle(.linear)
+                } else {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .scaleEffect(0.8)
+                        Text("正在接收数据…")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Text(formattedProgressBytes(item))
+                        .font(.caption.monospacedDigit())
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Spacer(minLength: 8)
+                    HStack(spacing: 8) {
+                        Text(formattedDownloadSpeed(item.bytesPerSecond))
+                            .font(.caption.monospacedDigit())
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                        if item.expectedBytes > 0, let p = item.progress {
+                            Text("\(Int((p * 100).rounded()))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundColor(.blue)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .frame(minWidth: 34, alignment: .trailing)
+                        }
+                    }
+                    .layoutPriority(1)
+                }
+            }
+
+            Button(action: {
+                downloadManager.cancelDownload(id: item.id)
+            }) {
+                Text("取消")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(.red)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.red.opacity(0.12))
+                    .cornerRadius(8)
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func formattedProgressBytes(_ item: ActiveDownloadItem) -> String {
+        let received = ByteCountFormatter.string(fromByteCount: max(0, item.receivedBytes), countStyle: .file)
+        if item.expectedBytes > 0 {
+            let total = ByteCountFormatter.string(fromByteCount: item.expectedBytes, countStyle: .file)
+            return "\(received) / \(total)"
+        }
+        return received
+    }
+
+    private func formattedDownloadSpeed(_ bytesPerSecond: Double) -> String {
+        guard bytesPerSecond > 0 else { return "--" }
+        let rounded = Int64(bytesPerSecond.rounded())
+        if rounded < 1000 {
+            return "\(max(1, rounded)) B/s"
+        }
+        return "\(ByteCountFormatter.string(fromByteCount: rounded, countStyle: .file))/s"
     }
 
     private func reloadDownloads() {
@@ -1463,8 +1942,17 @@ struct HistoryAndDownloadsSheetView: View {
             downloads = []
             return
         }
+        let activePaths = Set(downloadManager.activeDownloads.map {
+            $0.destinationURL.standardizedFileURL.path
+        })
         var items: [DownloadedFileEntry] = []
         for u in urls {
+            if activePaths.contains(u.standardizedFileURL.path) {
+                continue
+            }
+            if u.pathExtension.lowercased() == "wkdownload" {
+                continue
+            }
             let vals = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             items.append(DownloadedFileEntry(
                 id: u.lastPathComponent,

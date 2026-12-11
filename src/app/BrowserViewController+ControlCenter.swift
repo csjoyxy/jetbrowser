@@ -704,6 +704,17 @@ extension BrowserViewController: UIContextMenuInteractionDelegate {
 
         switch target {
         case .translate:
+            if DownloadManager.shared.hasActiveDownloads {
+                let openDownloadsAction = UIAction(
+                    title: "打开下载管理",
+                    image: UIImage(systemName: "arrow.down.circle.fill")
+                ) { [weak self] _ in
+                    self?.presentHistoryAndDownloads(initialTab: 1)
+                }
+                return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+                    UIMenu(title: "正在下载 (\(DownloadManager.shared.activeDownloads.count))", children: [openDownloadsAction])
+                }
+            }
             guard !liveURLStr.isEmpty else { return nil }
             let wv = currentWebView
             let isTranslated = PageTranslationEngine.shared.isTranslated(webView: wv)

@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <dirent.h>
 #include <ctype.h>
+#include <limits.h>
 #include <sqlite3.h>
 #include <signal.h>
 #include <time.h>
@@ -331,10 +332,83 @@ static int parse_ulong_str(const char *s, unsigned long *out_val) {
     return 0;
 }
 
+static int is_canonical_jetbrowser_subpath(const char *resolved) {
+    if (!resolved || resolved[0] != '/' || strlen(resolved) >= 896) return 0;
+    if (strstr(resolved, "..") != NULL) return 0;
+    if (has_prefix(resolved, "/private/var/mobile/Library/JetBrowser/") ||
+        has_prefix(resolved, "/var/mobile/Library/JetBrowser/")) {
+        return 1;
+    }
+    const char *app_prefixes[2] = {
+        "/private/var/mobile/Containers/Data/Application/",
+        "/var/mobile/Containers/Data/Application/"
+    };
+    const char *app_tail = "/Library/Application Support/JetBrowser/";
+    for (int i = 0; i < 2; i++) {
+        if (!has_prefix(resolved, app_prefixes[i])) continue;
+        const char *mid = resolved + strlen(app_prefixes[i]);
+        const char *slash = strchr(mid, '/');
+        if (!slash || slash == mid || mid[0] == '.') return 0;
+        if (has_prefix(slash, app_tail)) {
+            return 1;
+        }
+        return 0;
+    }
+#ifdef JB_TEST_BUILD
+    if (has_prefix(resolved, "/tmp/") || has_prefix(resolved, "/private/tmp/")) {
+        return 1;
+    }
+#endif
+    return 0;
+}
+
+static int resolve_allowed_jetbrowser_file(const char *path,
+                                           const char *required_suffix,
+                                           char *resolved_out,
+                                           size_t resolved_cap) {
+    if (!path || path[0] != '/' || strcmp(path, "-") == 0 || strlen(path) >= 896) return 0;
+    if (strstr(path, "..") != NULL) return 0;
+    struct stat lst;
+    memset(&lst, 0, sizeof(lst));
+    if (lstat(path, &lst) != 0 || !S_ISREG(lst.st_mode)) return 0;
+#ifndef JB_TEST_BUILD
+    if (lst.st_uid != 501 && lst.st_uid != 0) return 0;
+#endif
+    char resolved[PATH_MAX];
+    if (!realpath(path, resolved)) return 0;
+    if (!is_canonical_jetbrowser_subpath(resolved)) return 0;
+    if (required_suffix && !has_suffix(resolved, required_suffix)) return 0;
+    if (resolved_out && resolved_cap > 0) {
+        if (strlen(resolved) >= resolved_cap) return 0;
+        snprintf(resolved_out, resolved_cap, "%s", resolved);
+    }
+    return 1;
+}
+
+static int is_allowed_epoch_path(const char *path, char *resolved_out, size_t resolved_cap) {
+#ifdef JB_TEST_BUILD
+    return resolve_allowed_jetbrowser_file(path, ".txt", resolved_out, resolved_cap);
+#else
+    return resolve_allowed_jetbrowser_file(path, "/bg_epoch.txt", resolved_out, resolved_cap);
+#endif
+}
+
+static int is_allowed_log_path(const char *path, char *resolved_out, size_t resolved_cap) {
+    return resolve_allowed_jetbrowser_file(path, ".log", resolved_out, resolved_cap);
+}
+
 static int read_epoch_file(const char *path, unsigned long *out_epoch) {
     if (!path || !out_epoch) return -1;
-    int fd = open(path, O_RDONLY);
+    char resolved[PATH_MAX];
+    if (!is_allowed_epoch_path(path, resolved, sizeof(resolved))) return -1;
+    int fd = open(resolved, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
     if (fd < 0) return -1;
+    struct stat st;
+    memset(&st, 0, sizeof(st));
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 128) {
+        close(fd);
+        return -1;
+    }
     char buf[64];
     ssize_t n = read(fd, buf, sizeof(buf) - 1);
     close(fd);
@@ -343,27 +417,20 @@ static int read_epoch_file(const char *path, unsigned long *out_epoch) {
     return parse_ulong_str(buf, out_epoch);
 }
 
-static int is_allowed_log_path(const char *path) {
-    if (!path || path[0] == '\0' || strcmp(path, "-") == 0) return 0;
-    if (strstr(path, "..") != NULL) return 0;
-    if (has_prefix(path, "/var/mobile/Library/JetBrowser/") ||
-        has_prefix(path, "/private/var/mobile/Library/JetBrowser/") ||
-        has_prefix(path, "/var/mobile/Containers/Data/Application/") ||
-        has_prefix(path, "/private/var/mobile/Containers/Data/Application/")) {
-        return 1;
-    }
-#ifdef JB_TEST_BUILD
-    if (has_prefix(path, "/tmp/")) return 1;
-#endif
-    return 0;
-}
-
 static void append_guard_log_line(const char *log_path, const char *msg) {
-    if (!is_allowed_log_path(log_path) || !msg || !*msg) return;
-    int fd = open(log_path, O_WRONLY | O_APPEND | O_NOFOLLOW);
+    if (!msg || !*msg) return;
+    char resolved[PATH_MAX];
+    if (!is_allowed_log_path(log_path, resolved, sizeof(resolved))) return;
+    int fd = open(resolved, O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return;
     struct stat st;
     if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size < (256 * 1024)) {
+#ifndef JB_TEST_BUILD
+        if (st.st_uid != 501 && st.st_uid != 0) {
+            close(fd);
+            return;
+        }
+#endif
         time_t now = time(NULL);
         struct tm tm_now;
         memset(&tm_now, 0, sizeof(tm_now));
@@ -659,30 +726,72 @@ static int run_memory_trim(int is_deep, int pid_argc, char *pid_argv[]) {
     return 0;
 }
 
-static int is_allowed_safari_stage_dir(const char *dir) {
-    if (!dir || dir[0] == '\0' || strlen(dir) >= 768) return 0;
-    if (strstr(dir, "..") != NULL) return 0;
-    if (has_prefix(dir, "/var/mobile/Library/JetBrowser/") ||
-        has_prefix(dir, "/private/var/mobile/Library/JetBrowser/") ||
-        has_prefix(dir, "/var/mobile/Containers/Data/Application/") ||
-        has_prefix(dir, "/private/var/mobile/Containers/Data/Application/") ||
-        has_prefix(dir, "/private/var/tmp/") ||
-        has_prefix(dir, "/var/tmp/")) {
-        return 1;
+static int open_verified_stage_dir(const char *dir, struct stat *st_out) {
+    if (!dir || dir[0] != '/' || strlen(dir) >= 768 || strstr(dir, "..") != NULL) {
+        errno = EINVAL;
+        return -1;
     }
-#ifdef JB_TEST_BUILD
-    if (has_prefix(dir, "/tmp/")) return 1;
+    struct stat lst;
+    memset(&lst, 0, sizeof(lst));
+    if (lstat(dir, &lst) != 0 || !S_ISDIR(lst.st_mode)) {
+        return -1;
+    }
+    char resolved[PATH_MAX];
+    if (!realpath(dir, resolved)) {
+        return -1;
+    }
+    if (!is_canonical_jetbrowser_subpath(resolved)) {
+        errno = EACCES;
+        return -1;
+    }
+    int dir_fd = open(resolved, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dir_fd < 0) {
+        return -1;
+    }
+    struct stat fst;
+    memset(&fst, 0, sizeof(fst));
+    if (fstat(dir_fd, &fst) != 0 || !S_ISDIR(fst.st_mode) ||
+        fst.st_dev != lst.st_dev || fst.st_ino != lst.st_ino) {
+        close(dir_fd);
+        errno = EACCES;
+        return -1;
+    }
+#ifndef JB_TEST_BUILD
+    if (fst.st_uid != 501 && fst.st_uid != 0) {
+        close(dir_fd);
+        errno = EACCES;
+        return -1;
+    }
 #endif
-    return 0;
+    if (st_out) *st_out = fst;
+    return dir_fd;
 }
 
-static int copy_single_file_readonly(const char *src_path, const char *dst_path,
-                                     uid_t owner_uid, gid_t owner_gid, uint64_t *bytes_out) {
-    int in_fd = open(src_path, O_RDONLY);
+static int is_safe_single_filename(const char *name) {
+    if (!name || name[0] == '\0' || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return 0;
+    if (strchr(name, '/') != NULL) return 0;
+    return 1;
+}
+
+static int copy_single_file_readonly_at(const char *src_path, int dst_dir_fd, const char *dst_name,
+                                        uid_t owner_uid, gid_t owner_gid, uint64_t *bytes_out) {
+    if (!src_path || dst_dir_fd < 0 || !is_safe_single_filename(dst_name)) {
+        errno = EINVAL;
+        return -1;
+    }
+    int in_fd = open(src_path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
     if (in_fd < 0) return -1;
 
-    (void)unlink(dst_path);
-    int out_fd = open(dst_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    struct stat in_st;
+    memset(&in_st, 0, sizeof(in_st));
+    if (fstat(in_fd, &in_st) != 0 || !S_ISREG(in_st.st_mode)) {
+        close(in_fd);
+        errno = EINVAL;
+        return -1;
+    }
+
+    (void)unlinkat(dst_dir_fd, dst_name, 0);
+    int out_fd = openat(dst_dir_fd, dst_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
     if (out_fd < 0) {
         int saved = errno;
         close(in_fd);
@@ -728,7 +837,7 @@ static int copy_single_file_readonly(const char *src_path, const char *dst_path,
     close(in_fd);
 
     if (copy_err != 0) {
-        (void)unlink(dst_path);
+        (void)unlinkat(dst_dir_fd, dst_name, 0);
         errno = copy_err;
         return -1;
     }
@@ -737,14 +846,11 @@ static int copy_single_file_readonly(const char *src_path, const char *dst_path,
 }
 
 static int run_copy_safari_db(const char *dest_dir) {
-    if (!is_allowed_safari_stage_dir(dest_dir)) {
-        printf("ERR invalid_dest_dir\n");
-        return 4;
-    }
     struct stat dir_st;
     memset(&dir_st, 0, sizeof(dir_st));
-    if (stat(dest_dir, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
-        printf("ERR missing_dest_dir errno=%d\n", errno);
+    int dir_fd = open_verified_stage_dir(dest_dir, &dir_st);
+    if (dir_fd < 0) {
+        printf("ERR invalid_dest_dir errno=%d\n", errno);
         return 4;
     }
 
@@ -759,64 +865,62 @@ static int run_copy_safari_db(const char *dest_dir) {
     candidates[cand_count++] = "/private/var/mobile/Library/Safari/Bookmarks.db";
     candidates[cand_count++] = "/var/mobile/Library/Safari/Bookmarks.db";
 
-    char dst_main[1024];
-    snprintf(dst_main, sizeof(dst_main), "%s/Bookmarks.db", dest_dir);
-
     int last_err = ENOENT;
     for (int i = 0; i < cand_count; i++) {
         uint64_t main_bytes = 0;
-        if (copy_single_file_readonly(candidates[i], dst_main, dir_st.st_uid, dir_st.st_gid, &main_bytes) == 0 &&
+        if (copy_single_file_readonly_at(candidates[i], dir_fd, "Bookmarks.db",
+                                         dir_st.st_uid, dir_st.st_gid, &main_bytes) == 0 &&
             main_bytes > 0) {
             const char *suffixes[2] = { "-wal", "-shm" };
             for (int s = 0; s < 2; s++) {
                 char src_aux[1024];
-                char dst_aux[1024];
+                char dst_aux[64];
                 snprintf(src_aux, sizeof(src_aux), "%s%s", candidates[i], suffixes[s]);
-                snprintf(dst_aux, sizeof(dst_aux), "%s/Bookmarks.db%s", dest_dir, suffixes[s]);
-                (void)copy_single_file_readonly(src_aux, dst_aux, dir_st.st_uid, dir_st.st_gid, NULL);
+                snprintf(dst_aux, sizeof(dst_aux), "Bookmarks.db%s", suffixes[s]);
+                (void)copy_single_file_readonly_at(src_aux, dir_fd, dst_aux,
+                                                   dir_st.st_uid, dir_st.st_gid, NULL);
             }
+            close(dir_fd);
             printf("OK src=%s bytes=%llu\n", candidates[i], (unsigned long long)main_bytes);
             return 0;
         }
         if (errno != 0) last_err = errno;
     }
 
+    close(dir_fd);
     printf("ERR open_safari_db errno=%d\n", last_err);
     return 4;
 }
 
-static void stage_single_ldm_db(const char *src_db, const char *dest_dir,
+static void stage_single_ldm_db(const char *src_db, int dst_dir_fd,
                                 uid_t uid, gid_t gid, int *idx_io) {
     struct stat st;
-    if (!src_db || !dest_dir || !idx_io || *idx_io >= 24) return;
-    if (stat(src_db, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return;
+    if (!src_db || dst_dir_fd < 0 || !idx_io || *idx_io >= 24) return;
+    if (lstat(src_db, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return;
 
     int cur = *idx_io;
-    char dst_main[1024];
-    snprintf(dst_main, sizeof(dst_main), "%s/ldm_%d.db", dest_dir, cur);
+    char dst_name[64];
+    snprintf(dst_name, sizeof(dst_name), "ldm_%d.db", cur);
     uint64_t copied = 0;
-    if (copy_single_file_readonly(src_db, dst_main, uid, gid, &copied) == 0 && copied > 0) {
+    if (copy_single_file_readonly_at(src_db, dst_dir_fd, dst_name, uid, gid, &copied) == 0 && copied > 0) {
         const char *suffixes[2] = { "-wal", "-shm" };
         for (int s = 0; s < 2; s++) {
             char src_aux[1024];
-            char dst_aux[1024];
+            char dst_aux[64];
             snprintf(src_aux, sizeof(src_aux), "%s%s", src_db, suffixes[s]);
-            snprintf(dst_aux, sizeof(dst_aux), "%s/ldm_%d.db%s", dest_dir, cur, suffixes[s]);
-            (void)copy_single_file_readonly(src_aux, dst_aux, uid, gid, NULL);
+            snprintf(dst_aux, sizeof(dst_aux), "ldm_%d.db%s", cur, suffixes[s]);
+            (void)copy_single_file_readonly_at(src_aux, dst_dir_fd, dst_aux, uid, gid, NULL);
         }
         *idx_io = cur + 1;
     }
 }
 
 static int run_stage_safari_ldm(const char *dest_dir) {
-    if (!is_allowed_safari_stage_dir(dest_dir)) {
-        printf("ERR invalid_dest_dir\n");
-        return 4;
-    }
     struct stat dir_st;
     memset(&dir_st, 0, sizeof(dir_st));
-    if (stat(dest_dir, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
-        printf("ERR missing_dest_dir errno=%d\n", errno);
+    int dir_fd = open_verified_stage_dir(dest_dir, &dir_st);
+    if (dir_fd < 0) {
+        printf("ERR invalid_dest_dir errno=%d\n", errno);
         return 4;
     }
 
@@ -834,27 +938,65 @@ static int run_stage_safari_ldm(const char *dest_dir) {
             if (de->d_name[0] == '.') continue;
             char cand[1024];
             snprintf(cand, sizeof(cand), "%s/%s/Library/Safari/PerSitePreferences.db", roots[r], de->d_name);
-            stage_single_ldm_db(cand, dest_dir, dir_st.st_uid, dir_st.st_gid, &count);
+            stage_single_ldm_db(cand, dir_fd, dir_st.st_uid, dir_st.st_gid, &count);
         }
         closedir(dp);
     }
 
     stage_single_ldm_db("/private/var/mobile/Library/Safari/PerSitePreferences.db",
-                        dest_dir, dir_st.st_uid, dir_st.st_gid, &count);
+                        dir_fd, dir_st.st_uid, dir_st.st_gid, &count);
     if (count == 0) {
         stage_single_ldm_db("/var/mobile/Library/Safari/PerSitePreferences.db",
-                            dest_dir, dir_st.st_uid, dir_st.st_gid, &count);
+                            dir_fd, dir_st.st_uid, dir_st.st_gid, &count);
     }
 
+    close(dir_fd);
     printf("OK count=%d\n", count);
     return 0;
 }
 
+static int is_valid_ldm_safari_dir(const char *dir) {
+    if (!dir || dir[0] != '/' || strlen(dir) >= 860 || strstr(dir, "..") != NULL) return 0;
+    if (strcmp(dir, "/var/mobile/Library/Safari") == 0 ||
+        strcmp(dir, "/private/var/mobile/Library/Safari") == 0) {
+        return 1;
+    }
+    const char *container_prefixes[6] = {
+        "/var/mobile/Containers/Shared/AppGroup/",
+        "/private/var/mobile/Containers/Shared/AppGroup/",
+        "/var/mobile/Containers/Shared/SystemGroup/",
+        "/private/var/mobile/Containers/Shared/SystemGroup/",
+        "/var/mobile/Containers/Data/Application/",
+        "/private/var/mobile/Containers/Data/Application/"
+    };
+    const char *tail_suffix = "/Library/Safari";
+    size_t suffix_len = strlen(tail_suffix);
+    for (int i = 0; i < 6; i++) {
+        if (!has_prefix(dir, container_prefixes[i])) continue;
+        const char *mid = dir + strlen(container_prefixes[i]);
+        if (!has_suffix(mid, tail_suffix)) return 0;
+        size_t mid_len = strlen(mid);
+        if (mid_len <= suffix_len) return 0;
+        size_t seg_len = mid_len - suffix_len;
+        if (seg_len == 0 || mid[0] == '.') return 0;
+        for (size_t k = 0; k < seg_len; k++) {
+            if (mid[k] == '/') return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static int is_valid_ldm_db_hint(const char *p) {
-    if (!p || p[0] == '\0' || strlen(p) >= 900) return 0;
-    if (strstr(p, "..") != NULL) return 0;
-    if (!has_prefix(p, "/var/mobile/") && !has_prefix(p, "/private/var/mobile/")) return 0;
-    return has_suffix(p, "/Library/Safari/PerSitePreferences.db");
+    if (!p || p[0] != '/' || strlen(p) >= 900 || strstr(p, "..") != NULL) return 0;
+    const char *file_suffix = "/PerSitePreferences.db";
+    if (!has_suffix(p, file_suffix)) return 0;
+    size_t dir_len = strlen(p) - strlen(file_suffix);
+    if (dir_len == 0 || dir_len >= 860) return 0;
+    char dir_buf[864];
+    memcpy(dir_buf, p, dir_len);
+    dir_buf[dir_len] = '\0';
+    return is_valid_ldm_safari_dir(dir_buf);
 }
 
 static void add_unique_db_path(char paths[][1024], int *count_io, const char *cand) {
@@ -869,28 +1011,58 @@ static void add_unique_db_path(char paths[][1024], int *count_io, const char *ca
 
 static void fix_mobile_owner(const char *path) {
     if (!path || path[0] == '\0') return;
-    (void)chown(path, 501, 501);
-    (void)chmod(path, 0644);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return;
+    struct stat st;
+    memset(&st, 0, sizeof(st));
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        (void)fchown(fd, 501, 501);
+        (void)fchmod(fd, 0644);
+    }
+    close(fd);
 }
 
-static void ensure_mobile_dir_recursive(const char *dir) {
-    if (!dir || dir[0] != '/' || strlen(dir) >= 960) return;
+static int ensure_mobile_dir_recursive(const char *dir) {
+    if (!dir || dir[0] != '/' || strlen(dir) >= 960) return 0;
     char buf[1024];
     snprintf(buf, sizeof(buf), "%s", dir);
     for (char *p = buf + 1; *p; p++) {
         if (*p == '/') {
             *p = '\0';
+            int check_symlink = has_prefix(buf, "/var/mobile/") || has_prefix(buf, "/private/var/mobile/");
+            if (check_symlink) {
+                struct stat cst;
+                memset(&cst, 0, sizeof(cst));
+                if (lstat(buf, &cst) == 0 && !S_ISDIR(cst.st_mode)) {
+                    return 0;
+                }
+            }
             if (mkdir(buf, 0755) == 0) {
-                (void)chown(buf, 501, 501);
-                (void)chmod(buf, 0755);
+                int dfd = open(buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+                if (dfd >= 0) {
+                    (void)fchown(dfd, 501, 501);
+                    (void)fchmod(dfd, 0755);
+                    close(dfd);
+                }
             }
             *p = '/';
         }
     }
-    if (mkdir(buf, 0755) == 0) {
-        (void)chown(buf, 501, 501);
-        (void)chmod(buf, 0755);
+    struct stat lst;
+    memset(&lst, 0, sizeof(lst));
+    if (lstat(buf, &lst) == 0) {
+        return S_ISDIR(lst.st_mode) ? 1 : 0;
     }
+    if (mkdir(buf, 0755) == 0) {
+        int dfd = open(buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        if (dfd >= 0) {
+            (void)fchown(dfd, 501, 501);
+            (void)fchmod(dfd, 0755);
+            close(dfd);
+        }
+        return 1;
+    }
+    return 0;
 }
 
 static int ldm_sqlite_table_exists(sqlite3 *db, const char *table_name) {
@@ -927,16 +1099,51 @@ static int ldm_table_has_column(sqlite3 *db, const char *table_name, const char 
 
 static int apply_ldm_to_single_db(const char *db_path, const char *clean_domain,
                                   int whitelisted, const char *utc_ts) {
+    if (!is_valid_ldm_db_hint(db_path)) return 0;
+
     char dir_buf[1024];
     snprintf(dir_buf, sizeof(dir_buf), "%s", db_path);
     char *slash = strrchr(dir_buf, '/');
-    if (slash) {
-        *slash = '\0';
-        ensure_mobile_dir_recursive(dir_buf);
+    if (!slash) return 0;
+    *slash = '\0';
+    if (!ensure_mobile_dir_recursive(dir_buf)) {
+        return 0;
+    }
+
+    struct stat dir_lst;
+    memset(&dir_lst, 0, sizeof(dir_lst));
+    if (lstat(dir_buf, &dir_lst) != 0 || !S_ISDIR(dir_lst.st_mode)) {
+        return 0;
+    }
+    char resolved_dir[PATH_MAX];
+    if (!realpath(dir_buf, resolved_dir) || !is_valid_ldm_safari_dir(resolved_dir)) {
+        return 0;
+    }
+
+    char safe_db_path[PATH_MAX + 32];
+    int path_len = snprintf(safe_db_path, sizeof(safe_db_path), "%s/PerSitePreferences.db", resolved_dir);
+    if (path_len <= 0 || (size_t)path_len >= sizeof(safe_db_path)) {
+        return 0;
+    }
+
+    struct stat db_lst;
+    memset(&db_lst, 0, sizeof(db_lst));
+    if (lstat(safe_db_path, &db_lst) == 0 && !S_ISREG(db_lst.st_mode)) {
+        return 0;
+    }
+    const char *aux_suffixes[2] = { "-wal", "-shm" };
+    for (int s = 0; s < 2; s++) {
+        char aux_chk[PATH_MAX + 48];
+        snprintf(aux_chk, sizeof(aux_chk), "%s%s", safe_db_path, aux_suffixes[s]);
+        struct stat aux_lst;
+        memset(&aux_lst, 0, sizeof(aux_lst));
+        if (lstat(aux_chk, &aux_lst) == 0 && !S_ISREG(aux_lst.st_mode)) {
+            return 0;
+        }
     }
 
     sqlite3 *db = NULL;
-    int rc = sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
+    int rc = sqlite3_open_v2(safe_db_path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
     if (rc != SQLITE_OK || !db) {
         if (db) sqlite3_close(db);
         return 0;
@@ -1004,11 +1211,11 @@ static int apply_ldm_to_single_db(const char *db_path, const char *clean_domain,
     (void)sqlite3_exec(db, "PRAGMA wal_checkpoint(PASSIVE);", NULL, NULL, NULL);
     sqlite3_close(db);
 
-    fix_mobile_owner(db_path);
-    char aux[1040];
-    snprintf(aux, sizeof(aux), "%s-wal", db_path);
+    fix_mobile_owner(safe_db_path);
+    char aux[PATH_MAX + 48];
+    snprintf(aux, sizeof(aux), "%s-wal", safe_db_path);
     fix_mobile_owner(aux);
-    snprintf(aux, sizeof(aux), "%s-shm", db_path);
+    snprintf(aux, sizeof(aux), "%s-shm", safe_db_path);
     fix_mobile_owner(aux);
     return ok;
 }
@@ -1056,7 +1263,7 @@ static int run_set_safari_ldm(const char *raw_domain, const char *mode_str, cons
             char cand[1024];
             snprintf(cand, sizeof(cand), "%s/%s/Library/Safari/PerSitePreferences.db", roots[r], de->d_name);
             struct stat st;
-            if (stat(cand, &st) == 0 && S_ISREG(st.st_mode)) {
+            if (lstat(cand, &st) == 0 && S_ISREG(st.st_mode)) {
                 add_unique_db_path(db_paths, &db_count, cand);
             }
         }
@@ -1069,7 +1276,7 @@ static int run_set_safari_ldm(const char *raw_domain, const char *mode_str, cons
     };
     for (int i = 0; i < 2; i++) {
         struct stat st;
-        if (stat(shared_candidates[i], &st) == 0 && S_ISREG(st.st_mode)) {
+        if (lstat(shared_candidates[i], &st) == 0 && S_ISREG(st.st_mode)) {
             add_unique_db_path(db_paths, &db_count, shared_candidates[i]);
             break;
         }
@@ -1077,7 +1284,7 @@ static int run_set_safari_ldm(const char *raw_domain, const char *mode_str, cons
 
     if (db_hint && is_valid_ldm_db_hint(db_hint)) {
         struct stat st;
-        if (stat(db_hint, &st) == 0 && S_ISREG(st.st_mode)) {
+        if (lstat(db_hint, &st) == 0 && S_ISREG(st.st_mode)) {
             add_unique_db_path(db_paths, &db_count, db_hint);
         }
     }
@@ -1107,17 +1314,59 @@ static int run_set_safari_ldm(const char *raw_domain, const char *mode_str, cons
     return (updated > 0 || !whitelisted) ? 0 : 1;
 }
 
+#define JB_MAX_REAP_PIDS 32
+
+static int is_parent_jetbrowser_host(void) {
+#ifdef JB_TEST_BUILD
+    return 1;
+#else
+    pid_t ppid = getppid();
+    if (ppid <= 1) return 0;
+    char parent_path[PROC_PIDPATHINFO_MAXSIZE] = {0};
+    if (proc_pidpath((int)ppid, parent_path, sizeof(parent_path)) <= 0) return 0;
+    return classify_allowed_path(parent_path) == JB_TARGET_HOST_APP;
+#endif
+}
+
 static int run_reap_webcontent(int count, char **specs) {
+    if (!is_parent_jetbrowser_host()) {
+        printf("ERR unauthorized_caller\n");
+        return 3;
+    }
+    pid_t seen[JB_MAX_REAP_PIDS];
+    int seen_count = 0;
     int killed = 0;
     uint64_t freed_mb = 0;
-    for (int i = 0; i < count; i++) {
+    pid_t self_pid = getpid();
+    pid_t parent_pid = getppid();
+
+    for (int i = 0; i < count && seen_count < JB_MAX_REAP_PIDS; i++) {
         pid_t pid = 0;
         int unused_band = 85;
-        if (parse_pid_spec(specs[i], 85, &pid, &unused_band) != 0 || pid <= 1) continue;
+        if (parse_pid_spec(specs[i], 85, &pid, &unused_band) != 0) continue;
+        if (pid <= 1 || pid == self_pid || pid == parent_pid) continue;
+
+        int dup = 0;
+        for (int k = 0; k < seen_count; k++) {
+            if (seen[k] == pid) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup) continue;
+        seen[seen_count++] = pid;
+
         char path[PROC_PIDPATHINFO_MAXSIZE] = {0};
         if (proc_pidpath((int)pid, path, sizeof(path)) <= 0) continue;
         if (classify_allowed_path(path) != JB_TARGET_WEBCONTENT) continue;
+
         uint64_t fp = read_phys_footprint_mb(pid);
+
+        // Re-verify target executable path immediately before SIGKILL to narrow PID reuse window
+        char path_recheck[PROC_PIDPATHINFO_MAXSIZE] = {0};
+        if (proc_pidpath((int)pid, path_recheck, sizeof(path_recheck)) <= 0) continue;
+        if (classify_allowed_path(path_recheck) != JB_TARGET_WEBCONTENT) continue;
+
         if (kill(pid, SIGKILL) == 0) {
             killed++;
             freed_mb += fp;
@@ -1210,13 +1459,28 @@ int main(int argc, char *argv[]) {
         clamp_policy_params(&band, &max_mb);
 
         const char *epoch_file = argv[4];
+        char resolved_epoch[PATH_MAX];
+        if (!is_allowed_epoch_path(epoch_file, resolved_epoch, sizeof(resolved_epoch))) {
+            fprintf(stderr, "ERR invalid_epoch_path\n");
+            return 1;
+        }
         unsigned long expected_epoch = 0;
         if (parse_ulong_str(argv[5], &expected_epoch) != 0) return 1;
 
         int host_pid_i = 0;
         if (parse_positive_int(argv[6], &host_pid_i) != 0) return 1;
         pid_t host_pid = (pid_t)host_pid_i;
+#ifndef JB_TEST_BUILD
+        char host_path[PROC_PIDPATHINFO_MAXSIZE] = {0};
+        if (proc_pidpath((int)host_pid, host_path, sizeof(host_path)) <= 0 ||
+            classify_allowed_path(host_path) != JB_TARGET_HOST_APP) {
+            fprintf(stderr, "ERR invalid_host_pid\n");
+            return 1;
+        }
+#endif
         const char *log_path = argv[7];
+        char resolved_log[PATH_MAX];
+        int has_valid_log = is_allowed_log_path(log_path, resolved_log, sizeof(resolved_log));
 
         // Keep this tiny ~400KB guard alive across the 55s transition waves without setting sticky 40 floor
         (void)set_priority_band(getpid(), band, 0);
@@ -1230,27 +1494,27 @@ int main(int argc, char *argv[]) {
         int completed_waves = 0;
         for (int w = 0; w < num_waves; w++) {
             if (wave_delays[w] > 0) {
-                if (!sleep_interruptible_seconds(wave_delays[w], epoch_file, expected_epoch, host_pid)) {
+                if (!sleep_interruptible_seconds(wave_delays[w], resolved_epoch, expected_epoch, host_pid)) {
                     break;
                 }
-            } else if (!bg_guard_should_continue(epoch_file, expected_epoch, host_pid)) {
+            } else if (!bg_guard_should_continue(resolved_epoch, expected_epoch, host_pid)) {
                 break;
             }
             char sum[420];
             apply_protection_batch(band, max_mb, argc - 8, &argv[8], 1, sum, sizeof(sum));
             completed_waves = w + 1;
-            if (is_allowed_log_path(log_path)) {
+            if (has_valid_log) {
                 char msg[512];
                 snprintf(msg, sizeof(msg), "wave=%d/%d ep=%lu [%s]", w + 1, num_waves, expected_epoch, sum);
-                append_guard_log_line(log_path, msg);
+                append_guard_log_line(resolved_log, msg);
             }
         }
-        if (is_allowed_log_path(log_path)) {
+        if (has_valid_log) {
             char end_msg[128];
             snprintf(end_msg, sizeof(end_msg), "exit waves=%d/%d ep=%lu (%s)",
                      completed_waves, num_waves, expected_epoch,
                      (completed_waves == num_waves ? "completed" : "cancelled_by_fg_or_exit"));
-            append_guard_log_line(log_path, end_msg);
+            append_guard_log_line(resolved_log, end_msg);
         }
         return 0;
     }

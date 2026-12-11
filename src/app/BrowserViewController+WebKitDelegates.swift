@@ -60,41 +60,50 @@ private final class JSPromptGuard {
     deinit { invoke(nil) }
 }
 
+private final class DownloadDestinationGuard {
+    private let lock = NSLock()
+    private var isCompleted = false
+    private var handler: ((URL?) -> Void)?
+
+    init(_ handler: @escaping (URL?) -> Void) {
+        self.handler = handler
+    }
+
+    func invoke(_ url: URL?) {
+        lock.lock()
+        guard !isCompleted else {
+            lock.unlock()
+            return
+        }
+        isCompleted = true
+        let block = handler
+        handler = nil
+        lock.unlock()
+
+        guard let block = block else { return }
+        if Thread.isMainThread {
+            block(url)
+        } else {
+            DispatchQueue.main.async {
+                block(url)
+            }
+        }
+    }
+
+    deinit {
+        invoke(nil)
+    }
+}
+
 extension BrowserViewController:
     WKNavigationDelegate,
     WKUIDelegate,
     WKDownloadDelegate,
     WKScriptMessageHandler
 {
-    // MARK: - WKScriptMessageHandler (Unthrottled Gesture, Safari Scroll & Userscript GM_* Bridge)
+    // MARK: - WKScriptMessageHandler (Native CSS Fetch, Diagnostics, Translation & Userscript GM_* Bridge)
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        if message.name == WebCompatEngine.interactionMessageHandlerName {
-            let now = Date().timeIntervalSince1970
-            let kind = (message.body as? String) ?? ""
-            if kind == "gesture" {
-                lastUserTouchTime = now
-                return
-            }
-            guard config.autoMinimizeBarOnScroll && !isAddressBarManuallyLockedMinimized else {
-                return
-            }
-            guard config.addressBarPosition == .bottom,
-                  currentTab?.isStartPage == false,
-                  omnibarOverlay.isHidden,
-                  findBar.isHidden,
-                  presentedViewController == nil,
-                  (now - lastBarTransitionAt) > 0.26 else {
-                return
-            }
-            if kind == "bar:collapse" && !isAddressBarMinimized {
-                setAddressBarMinimized(true, animated: true)
-            } else if kind == "bar:expand" && isAddressBarMinimized {
-                setAddressBarMinimized(false, animated: true)
-            }
-            return
-        }
-
         if message.name == WebCompatEngine.cssFetchMessageHandlerName {
             handleNativeCSSFetchMessage(message)
             return
@@ -186,56 +195,75 @@ extension BrowserViewController:
     }
 
     private func handleNativeCSSFetchMessage(_ message: WKScriptMessage) {
-        guard let dict = message.body as? [String: Any],
+        guard message.frameInfo.isMainFrame,
+              let dict = message.body as? [String: Any],
+              let token = dict["token"] as? String,
+              token == WebCompatEngine.cssFetchSecretToken,
               let reqId = dict["id"] as? String,
               let urlStr = dict["url"] as? String,
               let url = URL(string: urlStr),
               let scheme = url.scheme?.lowercased(),
               (scheme == "http" || scheme == "https"),
+              let targetHost = url.host,
+              !targetHost.isEmpty,
               let webView = message.webView else {
             return
         }
         let frameInfo = message.frameInfo
-        var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 8.0)
-        req.setValue("text/css,*/*;q=0.1", forHTTPHeaderField: "Accept")
-        if let ua = webView.customUserAgent, !ua.isEmpty {
-            req.setValue(ua, forHTTPHeaderField: "User-Agent")
-        }
+        let pageHost = message.frameInfo.request.url?.host ?? webView.url?.host ?? ""
+        let pageIsPrivate = !pageHost.isEmpty && JBURLHelper.isPrivateOrLocalHost(pageHost)
 
-        URLSession.shared.dataTask(with: req) { [weak webView] data, response, error in
-            guard let webView = webView else { return }
-            var cssPayloadLit = "null"
-            if error == nil,
-               let http = response as? HTTPURLResponse,
-               (200...299).contains(http.statusCode),
-               let data = data,
-               data.count > 0 && data.count <= 2_097_152 {
-                let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
-                if let text = text,
-                   let encoded = try? JSONSerialization.data(withJSONObject: [text], options: []),
-                   let arrStr = String(data: encoded, encoding: .utf8),
-                   arrStr.count >= 2 {
-                    let sIdx = arrStr.index(after: arrStr.startIndex)
-                    let eIdx = arrStr.index(before: arrStr.endIndex)
-                    cssPayloadLit = String(arrStr[sIdx..<eIdx])
-                }
-            }
-            guard let idData = try? JSONSerialization.data(withJSONObject: [reqId], options: []),
-                  let idArrStr = String(data: idData, encoding: .utf8),
-                  idArrStr.count >= 2 else { return }
-            let idStart = idArrStr.index(after: idArrStr.startIndex)
-            let idEnd = idArrStr.index(before: idArrStr.endIndex)
-            let idLit = String(idArrStr[idStart..<idEnd])
-
+        let deliverResult: (WKWebView, String?) -> Void = { wv, cssText in
             DispatchQueue.main.async {
-                webView.evaluateJavaScript(
-                    "window.__jbResolveCSSFetch && window.__jbResolveCSSFetch(\(idLit), \(cssPayloadLit));",
+                let cssArg: Any = cssText ?? NSNull()
+                wv.callAsyncJavaScript(
+                    "if (window.__jbResolveCSSFetch) { window.__jbResolveCSSFetch(id, cssText); }",
+                    arguments: ["id": reqId, "cssText": cssArg],
                     in: frameInfo,
                     in: .page,
                     completionHandler: nil
                 )
             }
-        }.resume()
+        }
+
+        if !pageIsPrivate && JBURLHelper.isPrivateOrLocalHost(targetHost) {
+            deliverResult(webView, nil)
+            return
+        }
+
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8.0)
+        req.httpShouldHandleCookies = false
+        req.setValue("text/css,*/*;q=0.1", forHTTPHeaderField: "Accept")
+        if let ua = webView.customUserAgent, !ua.isEmpty {
+            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        }
+
+        let task = WebCompatEngine.cssFetchSession.dataTask(with: req) { [weak webView] data, response, error in
+            guard let webView = webView else { return }
+            var resolvedCSS: String? = nil
+            if error == nil,
+               let http = response as? HTTPURLResponse,
+               (200...299).contains(http.statusCode),
+               let data = data,
+               data.count > 0 && data.count <= 2_097_152 {
+                let finalHost = http.url?.host ?? targetHost
+                let finalBlocked = (!pageIsPrivate && JBURLHelper.isPrivateOrLocalHost(finalHost))
+                let ct = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                let isCSSContentType = ct.contains("text/css")
+                    || (ct.isEmpty && url.pathExtension.lowercased() == "css")
+                if !finalBlocked && isCSSContentType,
+                   let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
+                    let headTrim = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let looksNonCSS = headTrim.hasPrefix("<") || headTrim.hasPrefix("{") || headTrim.hasPrefix("[")
+                    if !looksNonCSS {
+                        resolvedCSS = text
+                    }
+                }
+            }
+            deliverResult(webView, resolvedCSS)
+        }
+        task.taskDescription = pageIsPrivate ? "priv" : "pub"
+        task.resume()
     }
 
     // MARK: - WKNavigationDelegate & WKDownloadDelegate
@@ -248,6 +276,16 @@ extension BrowserViewController:
     ) {
         if navigationAction.navigationType == .linkActivated {
             lastUserTouchTime = Date().timeIntervalSince1970
+        }
+        if navigationAction.targetFrame?.isMainFrame ?? true {
+            switch navigationAction.navigationType {
+            case .linkActivated, .formSubmitted, .backForward, .reload, .formResubmitted:
+                if let (tid, _) = webViews.first(where: { $0.value === webView }) {
+                    pendingColdCookieReplayByTabId.removeValue(forKey: tid)
+                }
+            default:
+                break
+            }
         }
 
         if let url = navigationAction.request.url {
@@ -290,6 +328,10 @@ extension BrowserViewController:
             JBBridgeApplyWebpageLockdownPreference(preferences, enforceLockdown)
 
             if (navigationAction.targetFrame?.isMainFrame ?? true) && (scheme == "http" || scheme == "https") {
+                let desiredUA = WebCompatEngine.customUserAgentString(for: uaMode)
+                if webView.customUserAgent != desiredUA {
+                    webView.customUserAgent = desiredUA
+                }
                 let targetHost = JBURLHelper.hostKey(url.absoluteString)
                 let curHost = JBURLHelper.hostKey(webView.url?.absoluteString)
                 if !targetHost.isEmpty && targetHost != curHost {
@@ -323,12 +365,109 @@ extension BrowserViewController:
         decisionHandler(.allow)
     }
 
+    private func sanitizeTabURLAfterDownloadHandoff(for webView: WKWebView) {
+        guard let (tid, _) = webViews.first(where: { $0.value === webView }),
+              let idx = config.tabs.firstIndex(where: { $0.id == tid }) else {
+            return
+        }
+        pendingColdCookieReplayByTabId.removeValue(forKey: tid)
+        if let committed = webView.backForwardList.currentItem {
+            let committedURL = JBURLHelper.sanitizePersistedURL(committed.url.absoluteString)
+            if !committedURL.isEmpty {
+                config.tabs[idx].urlString = committedURL
+            }
+            if let title = committed.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+                config.tabs[idx].title = title
+            }
+            downloadOnlyTabIds.remove(tid)
+        } else {
+            // Pure download tab (never committed a normal webpage): clear persisted download URL
+            // so restarting the app never re-triggers the same download link automatically.
+            downloadOnlyTabIds.insert(tid)
+            config.tabs[idx].urlString = ""
+            config.tabs[idx].title = "起始页"
+            config.tabs[idx].isHibernated = false
+        }
+        config.save()
+        if tid == currentTab?.id {
+            refreshAddressBarState()
+        }
+    }
+
+    private func cleanupDownloadOnlyWebViewIfNeeded(for download: WKDownload) {
+        let key = ObjectIdentifier(download)
+        guard let tid = downloadOriginTabIds.removeValue(forKey: key) else { return }
+        guard downloadOnlyTabIds.contains(tid) else { return }
+        if downloadOriginTabIds.values.contains(tid) {
+            return
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.downloadOnlyTabIds.contains(tid) else { return }
+            self.destroyWebView(forTabId: tid, reapProcess: false)
+            if tid == self.currentTab?.id {
+                self.renderActiveTab()
+            }
+        }
+    }
+
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
         download.delegate = self
+        if let (tid, _) = webViews.first(where: { $0.value === webView }) {
+            downloadOriginTabIds[ObjectIdentifier(download)] = tid
+        }
+        if navigationAction.targetFrame?.isMainFrame ?? true {
+            sanitizeTabURLAfterDownloadHandoff(for: webView)
+        }
     }
 
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
         download.delegate = self
+        if let (tid, _) = webViews.first(where: { $0.value === webView }) {
+            downloadOriginTabIds[ObjectIdentifier(download)] = tid
+        }
+        if navigationResponse.isForMainFrame {
+            sanitizeTabURLAfterDownloadHandoff(for: webView)
+        }
+    }
+
+    private func makeUniqueDownloadDestinationURL(suggestedFilename: String) -> URL {
+        let rawSuggested = suggestedFilename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackName = "download-\(Int(Date().timeIntervalSince1970))"
+        var baseName = rawSuggested
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+        if baseName.isEmpty || baseName == "." || baseName == ".." {
+            baseName = fallbackName
+        }
+
+        let dir = JBStoragePaths.downloadsDir
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: nil)
+
+        var candidate = (dir as NSString).appendingPathComponent(baseName)
+        var seq = 1
+        while FileManager.default.fileExists(atPath: candidate)
+            || DownloadManager.shared.isDestinationPathReserved(candidate) {
+            let ns = baseName as NSString
+            let ext = ns.pathExtension
+            let stem = ns.deletingPathExtension
+            let numbered = ext.isEmpty ? "\(stem) (\(seq))" : "\(stem) (\(seq)).\(ext)"
+            candidate = (dir as NSString).appendingPathComponent(numbered)
+            seq += 1
+        }
+        return URL(fileURLWithPath: candidate)
+    }
+
+    private func enqueueDownloadConfirmation(_ presentWork: @escaping () -> Void) {
+        pendingDownloadConfirmations.append(presentWork)
+        drainPendingDownloadConfirmations()
+    }
+
+    private func drainPendingDownloadConfirmations() {
+        guard !isPresentingDownloadConfirmation else { return }
+        guard !pendingDownloadConfirmations.isEmpty else { return }
+        let next = pendingDownloadConfirmations.removeFirst()
+        isPresentingDownloadConfirmation = true
+        next()
     }
 
     func download(
@@ -337,50 +476,365 @@ extension BrowserViewController:
         suggestedFilename: String,
         completionHandler: @escaping (URL?) -> Void
     ) {
-        let baseName = suggestedFilename.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "download-\(Int(Date().timeIntervalSince1970))"
-            : suggestedFilename.replacingOccurrences(of: "/", with: "_")
-        let dir = JBStoragePaths.downloadsDir
-        var candidate = (dir as NSString).appendingPathComponent(baseName)
-        var seq = 1
-        while FileManager.default.fileExists(atPath: candidate) {
-            let ns = baseName as NSString
-            let ext = ns.pathExtension
-            let stem = ns.deletingPathExtension
-            let numbered = ext.isEmpty ? "\(stem) (\(seq))" : "\(stem) (\(seq)).\(ext)"
-            candidate = (dir as NSString).appendingPathComponent(numbered)
-            seq += 1
+        let destGuard = DownloadDestinationGuard(completionHandler)
+        if let rawURL = response.url?.absoluteString, !rawURL.isEmpty {
+            let now = ProcessInfo.processInfo.systemUptime
+            if let prevAt = recentDownloadPromptAt[rawURL], (now - prevAt) < 2.0 {
+                JBLogVerbose("DOWNLOAD", "Deduplicated rapid duplicate download prompt url=\(JBLogger.maskURL(response.url))")
+                destGuard.invoke(nil)
+                cleanupDownloadOnlyWebViewIfNeeded(for: download)
+                return
+            }
+            if recentDownloadPromptAt.count >= 32 {
+                recentDownloadPromptAt = recentDownloadPromptAt.filter { (now - $0.value) < 10.0 }
+            }
+            recentDownloadPromptAt[rawURL] = now
         }
-        let destURL = URL(fileURLWithPath: candidate)
-        downloadDestinations[ObjectIdentifier(download)] = destURL
-        JBToastBanner.show(in: view, message: "开始下载：\(destURL.lastPathComponent)", symbol: "arrow.down.circle.fill")
-        completionHandler(destURL)
+        let rawSuggested = suggestedFilename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayFilename: String = {
+            let cleaned = rawSuggested
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: ":", with: "_")
+            if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+                return "download-\(Int(Date().timeIntervalSince1970))"
+            }
+            return cleaned
+        }()
+
+        let expectedLength = response.expectedContentLength
+        let sizeText = expectedLength > 0
+            ? ByteCountFormatter.string(fromByteCount: expectedLength, countStyle: .file)
+            : "未知大小"
+        let sourceDomain: String = {
+            if let host = response.url?.host?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty {
+                return host
+            }
+            if response.url?.isFileURL == true {
+                return "本地文件"
+            }
+            return "未知来源"
+        }()
+
+        enqueueDownloadConfirmation { [weak self] in
+            let releaseQueueAfterDismiss: () -> Void = { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self] in
+                    guard let self = self else { return }
+                    self.isPresentingDownloadConfirmation = false
+                    self.drainPendingDownloadConfirmations()
+                }
+            }
+
+            guard let self = self, self.view.window != nil else {
+                destGuard.invoke(nil)
+                self?.cleanupDownloadOnlyWebViewIfNeeded(for: download)
+                self?.isPresentingDownloadConfirmation = false
+                self?.drainPendingDownloadConfirmations()
+                return
+            }
+
+            func attemptPresent(remainingRetries: Int) {
+                guard self.view.window != nil else {
+                    destGuard.invoke(nil)
+                    self.cleanupDownloadOnlyWebViewIfNeeded(for: download)
+                    self.isPresentingDownloadConfirmation = false
+                    self.drainPendingDownloadConfirmations()
+                    return
+                }
+
+                var presenter: UIViewController = self
+                while let presented = presenter.presentedViewController, !presented.isBeingDismissed {
+                    presenter = presented
+                }
+                if presenter is UIAlertController || presenter is UIActivityViewController || presenter.isBeingDismissed || presenter.presentedViewController != nil {
+                    if remainingRetries > 0 {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                            guard self != nil else {
+                                destGuard.invoke(nil)
+                                return
+                            }
+                            attemptPresent(remainingRetries: remainingRetries - 1)
+                        }
+                        return
+                    }
+                    destGuard.invoke(nil)
+                    self.cleanupDownloadOnlyWebViewIfNeeded(for: download)
+                    JBToastBanner.show(
+                        in: self.view,
+                        message: "当前弹窗未关闭，已跳过下载：\(displayFilename)",
+                        symbol: "exclamationmark.triangle.fill",
+                        tint: .systemOrange
+                    )
+                    releaseQueueAfterDismiss()
+                    return
+                }
+
+                let alert = UIAlertController(
+                    title: "下载文件",
+                    message: "文件名：\(displayFilename)\n预估大小：\(sizeText)\n来源域名：\(sourceDomain)",
+                    preferredStyle: .alert
+                )
+                alert.addAction(UIAlertAction(title: "取消", style: .cancel) { [weak self] _ in
+                    destGuard.invoke(nil)
+                    self?.cleanupDownloadOnlyWebViewIfNeeded(for: download)
+                    releaseQueueAfterDismiss()
+                })
+                alert.addAction(UIAlertAction(title: "下载", style: .default) { [weak self] _ in
+                    guard let self = self else {
+                        destGuard.invoke(nil)
+                        return
+                    }
+                    let destURL = self.makeUniqueDownloadDestinationURL(suggestedFilename: displayFilename)
+                    DownloadManager.shared.startDownload(
+                        download,
+                        filename: destURL.lastPathComponent,
+                        sourceDomain: sourceDomain,
+                        destinationURL: destURL,
+                        expectedBytes: expectedLength
+                    )
+                    destGuard.invoke(destURL)
+                    JBToastBanner.show(
+                        in: self.view,
+                        message: "开始下载：\(destURL.lastPathComponent)",
+                        symbol: "arrow.down.circle.fill",
+                        duration: 1.5
+                    )
+                    releaseQueueAfterDismiss()
+                })
+                presenter.present(alert, animated: true)
+            }
+
+            attemptPresent(remainingRetries: 12)
+        }
     }
 
     func downloadDidFinish(_ download: WKDownload) {
-        guard let destURL = downloadDestinations.removeValue(forKey: ObjectIdentifier(download)) else { return }
-        JBLog("DOWNLOAD", "Completed \(destURL.lastPathComponent)")
-        let alert = UIAlertController(
-            title: "文件下载完成",
-            message: destURL.lastPathComponent,
-            preferredStyle: .alert
-        )
-        alert.addAction(UIAlertAction(title: "稍后查看", style: .cancel))
-        let ext = destURL.pathExtension.lowercased()
-        if ext == "html" || ext == "htm" || ext == "xhtml" {
-            alert.addAction(UIAlertAction(title: "在浏览器中预览", style: .default) { [weak self] _ in
-                self?.previewLocalHTMLFile(destURL)
-            })
+        cleanupDownloadOnlyWebViewIfNeeded(for: download)
+        guard let item = DownloadManager.shared.completeDownload(download) else { return }
+        JBLog("DOWNLOAD", "Completed \(item.filename)")
+        if presentedViewController is UIHostingController<HistoryAndDownloadsSheetView> {
+            return
         }
-        alert.addAction(UIAlertAction(title: "导出 / 分享文件", style: .default) { [weak self] _ in
-            self?.presentSystemShare(items: [destURL])
-        })
-        present(alert, animated: true)
+        guard UIApplication.shared.applicationState == .active, view.window != nil else {
+            return
+        }
+
+        let fileURL = item.destinationURL
+        let fileExt = fileURL.pathExtension.lowercased()
+        let isHTML = (fileExt == "html" || fileExt == "htm" || fileExt == "xhtml")
+        let actualBytes: Int64 = {
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+               let sz = attrs[.size] as? NSNumber,
+               sz.int64Value > 0 {
+                return sz.int64Value
+            }
+            return max(item.receivedBytes, item.expectedBytes)
+        }()
+        let sizeText = actualBytes > 0
+            ? ByteCountFormatter.string(fromByteCount: actualBytes, countStyle: .file)
+            : "已完成"
+
+        enqueueDownloadConfirmation { [weak self] in
+            let releaseQueueAfterDismiss: () -> Void = { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self] in
+                    guard let self = self else { return }
+                    self.isPresentingDownloadConfirmation = false
+                    self.drainPendingDownloadConfirmations()
+                }
+            }
+
+            guard let self = self,
+                  self.view.window != nil,
+                  UIApplication.shared.applicationState == .active else {
+                self?.isPresentingDownloadConfirmation = false
+                self?.drainPendingDownloadConfirmations()
+                return
+            }
+
+            func attemptPresentCompletion(remainingRetries: Int) {
+                guard self.view.window != nil, UIApplication.shared.applicationState == .active else {
+                    self.isPresentingDownloadConfirmation = false
+                    self.drainPendingDownloadConfirmations()
+                    return
+                }
+                if self.presentedViewController is UIHostingController<HistoryAndDownloadsSheetView> {
+                    releaseQueueAfterDismiss()
+                    return
+                }
+
+                var presenter: UIViewController = self
+                while let presented = presenter.presentedViewController, !presented.isBeingDismissed {
+                    presenter = presented
+                }
+                if presenter is UIAlertController || presenter is UIActivityViewController || presenter.isBeingDismissed || presenter.presentedViewController != nil {
+                    if remainingRetries > 0 {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                            guard self != nil else { return }
+                            attemptPresentCompletion(remainingRetries: remainingRetries - 1)
+                        }
+                        return
+                    }
+                    let toastHost: UIView = (self.presentedViewController != nil && !(self.presentedViewController is UIAlertController))
+                        ? self.presentedViewController!.view
+                        : self.view
+                    JBToastBanner.show(
+                        in: toastHost,
+                        message: "下载完成：\(item.filename)",
+                        symbol: "checkmark.circle.fill",
+                        tint: .systemGreen,
+                        duration: 2.0
+                    )
+                    releaseQueueAfterDismiss()
+                    return
+                }
+
+                let alert = UIAlertController(
+                    title: "下载完成",
+                    message: "文件名：\(item.filename)\n大小：\(sizeText)",
+                    preferredStyle: .alert
+                )
+                alert.addAction(UIAlertAction(title: "稍后查看", style: .cancel) { _ in
+                    releaseQueueAfterDismiss()
+                })
+                if isHTML {
+                    let previewAction = UIAlertAction(title: "立即预览 HTML", style: .default) { [weak self] _ in
+                        releaseQueueAfterDismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                            guard let self = self else { return }
+                            if self.presentedViewController != nil {
+                                self.dismiss(animated: true) { [weak self] in
+                                    self?.previewLocalHTMLFile(fileURL)
+                                }
+                            } else {
+                                self.previewLocalHTMLFile(fileURL)
+                            }
+                        }
+                    }
+                    alert.addAction(previewAction)
+                    alert.addAction(UIAlertAction(title: "打开 / 分享", style: .default) { [weak self] _ in
+                        releaseQueueAfterDismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                            self?.presentSystemShare(items: [fileURL])
+                        }
+                    })
+                    alert.preferredAction = previewAction
+                } else {
+                    let openAction = UIAlertAction(title: "立即打开 / 分享", style: .default) { [weak self] _ in
+                        releaseQueueAfterDismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                            self?.presentSystemShare(items: [fileURL])
+                        }
+                    }
+                    alert.addAction(openAction)
+                    alert.preferredAction = openAction
+                }
+                presenter.present(alert, animated: true)
+            }
+
+            attemptPresentCompletion(remainingRetries: 10)
+        }
     }
 
     func download(_ download: WKDownload, didFailWithError error: any Error, resumeData: Data?) {
-        downloadDestinations.removeValue(forKey: ObjectIdentifier(download))
-        JBToastBanner.show(in: view, message: "下载失败：\(error.localizedDescription)", symbol: "xmark.octagon.fill")
+        cleanupDownloadOnlyWebViewIfNeeded(for: download)
+        let res = DownloadManager.shared.failDownload(download)
+        guard let item = res.item else { return }
+        try? FileManager.default.removeItem(at: item.destinationURL)
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+            JBLog("DOWNLOAD", "Cancelled \(item.filename)")
+            return
+        }
+        JBLog("DOWNLOAD", "Failed \(item.filename): \(error.localizedDescription)")
+        let toastHost: UIView = (presentedViewController != nil && !(presentedViewController is UIAlertController))
+            ? presentedViewController!.view
+            : view
+        JBToastBanner.show(
+            in: toastHost,
+            message: "下载失败：\(error.localizedDescription)",
+            symbol: "xmark.octagon.fill",
+            tint: .systemRed
+        )
+    }
+
+    private func checkAndReplayColdZeroCookieNavigationIfNeeded(for webView: WKWebView, stage: String) {
+        guard let (tid, _) = webViews.first(where: { $0.value === webView }),
+              var pending = pendingColdCookieReplayByTabId[tid] else {
+            return
+        }
+        let store = webView.configuration.websiteDataStore
+        let storeKey = ObjectIdentifier(store)
+        guard store.isPersistent,
+              storeKey == pending.storeKey,
+              tabLoadGeneration[tid] == pending.loadGeneration else {
+            pendingColdCookieReplayByTabId.removeValue(forKey: tid)
+            return
+        }
+        if pending.checking {
+            if stage == "finish" {
+                pending.recheckOnFinish = true
+                pendingColdCookieReplayByTabId[tid] = pending
+            }
+            return
+        }
+        pending.checking = true
+        pendingColdCookieReplayByTabId[tid] = pending
+        let expectedGen = pending.loadGeneration
+        store.httpCookieStore.getAllCookies { [weak self, weak webView] cookies in
+            DispatchQueue.main.async {
+                guard let self = self,
+                      let webView = webView,
+                      var current = self.pendingColdCookieReplayByTabId[tid],
+                      current.loadGeneration == expectedGen,
+                      self.webViews[tid] === webView,
+                      self.tabLoadGeneration[tid] == expectedGen else {
+                    return
+                }
+                let count = self.effectiveCookieCount(in: cookies)
+                let liveNet = JBBridgeWebViewNetworkingPID(webView)
+                if count > 0 {
+                    self.markStoreKnownToHaveCookies(store)
+                    if liveNet > 0 {
+                        self.warmedStoreNetPIDs[current.storeKey] = liveNet
+                    }
+                    self.pendingColdCookieReplayByTabId.removeValue(forKey: tid)
+                    let alreadyReplayed = (liveNet > 0 && self.coldCookieReplayedNetPIDByTabId[tid] == liveNet)
+                    if !alreadyReplayed {
+                        if liveNet > 0 {
+                            self.coldCookieReplayedNetPIDByTabId[tid] = liveNet
+                        }
+                        if let idx = self.config.tabs.firstIndex(where: { $0.id == tid }) {
+                            let cleanOrig = JBURLHelper.sanitizePersistedURL(current.originalURL.absoluteString)
+                            if !cleanOrig.isEmpty {
+                                self.config.tabs[idx].urlString = cleanOrig
+                            }
+                        }
+                        let hostLabel = JBURLHelper.hostKey(current.originalURL.absoluteString)
+                        JBLog(
+                            "COOKIE",
+                            "Hydrated 0->\(count) at \(stage) netPID=\(liveNet) -> replaying original host=\(hostLabel.isEmpty ? "-" : hostLabel)"
+                        )
+                        webView.stopLoading()
+                        self.performCookieSafeLoad(current.originalURL, forTabId: tid, on: webView, allowColdZeroReplay: false)
+                    }
+                    return
+                }
+                if current.recheckOnFinish && stage != "finish" {
+                    current.checking = false
+                    current.recheckOnFinish = false
+                    self.pendingColdCookieReplayByTabId[tid] = current
+                    self.checkAndReplayColdZeroCookieNavigationIfNeeded(for: webView, stage: "finish")
+                } else if stage == "finish" {
+                    self.pendingColdCookieReplayByTabId.removeValue(forKey: tid)
+                } else {
+                    current.checking = false
+                    self.pendingColdCookieReplayByTabId[tid] = current
+                }
+            }
+        }
+    }
+
+    func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+        checkAndReplayColdZeroCookieNavigationIfNeeded(for: webView, stage: "redirect")
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -393,6 +847,9 @@ extension BrowserViewController:
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if let (tid, _) = webViews.first(where: { $0.value === webView }) {
+            downloadOnlyTabIds.remove(tid)
+        }
         applyPageZoom(to: webView, url: webView.url)
         if webView === currentWebView {
             reconcileAutoLowPowerMode()
@@ -403,10 +860,22 @@ extension BrowserViewController:
         syncTabMetadata(from: webView)
         applyPageZoom(to: webView, url: webView.url)
         let store = webView.configuration.websiteDataStore
+        let storeKey = ObjectIdentifier(store)
         let netPID = JBBridgeWebViewNetworkingPID(webView)
-        if store.isPersistent && netPID > 0 {
-            warmedStoreNetPIDs[ObjectIdentifier(store)] = netPID
+        if store.isPersistent && netPID > 0 && warmedStoreNetPIDs[storeKey] != netPID {
+            store.httpCookieStore.getAllCookies { [weak self] cookies in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    if self.effectiveCookieCount(in: cookies) > 0 {
+                        self.markStoreKnownToHaveCookies(store)
+                        self.warmedStoreNetPIDs[storeKey] = netPID
+                    } else if !self.isStoreKnownToHaveCookies(store) {
+                        self.warmedStoreNetPIDs[storeKey] = netPID
+                    }
+                }
+            }
         }
+        checkAndReplayColdZeroCookieNavigationIfNeeded(for: webView, stage: "finish")
         var finishedTabKeepAliveLocked = false
         if let (tid, _) = webViews.first(where: { $0.value === webView }),
            let idx = config.tabs.firstIndex(where: { $0.id == tid }) {
@@ -456,7 +925,7 @@ setTimeout(function() {
         if !isIgnoredNoise {
             JBLogVerbose("NAV-FAIL", "stage=provisional url=\(JBLogger.maskURL(webView.url)) code=\(nsErr.code) domain=\(nsErr.domain) err=\(error.localizedDescription)")
         }
-        handleWebLoadError(webView: webView, error: nsErr)
+        handleWebLoadError(webView: webView, error: nsErr, isProvisional: true)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
@@ -466,10 +935,10 @@ setTimeout(function() {
         if !isIgnoredNoise {
             JBLogVerbose("NAV-FAIL", "stage=commit url=\(JBLogger.maskURL(webView.url)) code=\(nsErr.code) domain=\(nsErr.domain) err=\(error.localizedDescription)")
         }
-        handleWebLoadError(webView: webView, error: nsErr)
+        handleWebLoadError(webView: webView, error: nsErr, isProvisional: false)
     }
 
-    private func handleWebLoadError(webView: WKWebView, error: NSError) {
+    private func handleWebLoadError(webView: WKWebView, error: NSError, isProvisional: Bool) {
         if error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled { return }
         if error.domain == "WebKitErrorDomain" && (error.code == 102 || error.code == 204) { return }
         guard webView === currentWebView else { return }
@@ -477,6 +946,39 @@ setTimeout(function() {
             ?? webView.url?.absoluteString
             ?? currentTab?.urlString
             ?? ""
+
+        let isTransientOffline = (error.domain == NSURLErrorDomain)
+            && (error.code == NSURLErrorNotConnectedToInternet || error.code == NSURLErrorNetworkConnectionLost)
+        if isProvisional,
+           isTransientOffline,
+           let tid = currentTab?.id,
+           let retryURL = URL(string: failedURL),
+           let scheme = retryURL.scheme?.lowercased(),
+           (scheme == "http" || scheme == "https"),
+           lastForegroundTransitionUptime > 0,
+           (ProcessInfo.processInfo.systemUptime - lastForegroundTransitionUptime) <= 3.0,
+           fgTransientRetryEpochByTabId[tid] != bgEpochCounter {
+            fgTransientRetryEpochByTabId[tid] = bgEpochCounter
+            let expectedGen = tabLoadGeneration[tid]
+            let hostLabel = JBURLHelper.hostKey(failedURL)
+            JBLog("NAV", "Foreground transient error code=\(error.code) -> silent retry in 0.8s host=\(hostLabel.isEmpty ? "-" : hostLabel)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self, weak webView] in
+                guard let self = self,
+                      let webView = webView,
+                      UIApplication.shared.applicationState == .active,
+                      self.webViews[tid] === webView,
+                      self.currentTab?.id == tid,
+                      self.tabLoadGeneration[tid] == expectedGen else {
+                    return
+                }
+                self.performCookieSafeLoad(retryURL, forTabId: tid, on: webView)
+            }
+            return
+        }
+
+        if let tid = currentTab?.id {
+            pendingColdCookieReplayByTabId.removeValue(forKey: tid)
+        }
         errorOverlay.configure(error: error, failedURL: failedURL)
         errorOverlay.isHidden = false
         refreshAddressBarState()

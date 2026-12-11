@@ -1,3 +1,4 @@
+import CommonCrypto
 import Foundation
 import SQLite3
 
@@ -488,12 +489,22 @@ final class BookmarkSyncEngine {
     private(set) var isSyncing: Bool = false
 
     private var debounceWorkItem: DispatchWorkItem?
+    private var pendingSyncCompletions: [(Result<String, Error>) -> Void] = []
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 20
         cfg.timeoutIntervalForResource = 35
         return URLSession(configuration: cfg)
     }()
+
+    private static func sha256Hex(_ text: String) -> String {
+        let data = Data(text.utf8)
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        data.withUnsafeBytes { rawBuf in
+            _ = CC_SHA256(rawBuf.baseAddress, CC_LONG(data.count), &digest)
+        }
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
 
     private init() {
         self.syncSettings = GitHubSyncSettings.load()
@@ -891,16 +902,16 @@ final class BookmarkSyncEngine {
 
     // MARK: - Native Safari Bookmarks Import (APFS DataVault Staging + WebBookmarks.framework Fallback)
 
-    func importSystemSafariBookmarks() -> Result<Int, Error> {
-        struct RawSafariRow {
-            let id: Int
-            let parent: Int
-            let type: Int
-            let title: String
-            let url: String
-            let order: Int
-        }
+    private struct RawSafariRow {
+        let id: Int
+        let parent: Int
+        let type: Int
+        let title: String
+        let url: String
+        let order: Int
+    }
 
+    private func loadSafariBookmarkNodesOffMain() -> Result<(nodes: [BookmarkNode], count: Int, diag: String), Error> {
         let fm = FileManager.default
         let baseStageRoot = JBStoragePaths.effectiveDir()
         let tempDir = (baseStageRoot as NSString).appendingPathComponent("jb_safari_\(UUID().uuidString)")
@@ -1081,10 +1092,37 @@ final class BookmarkSyncEngine {
         let usedParentIds = Set(importedNodes.compactMap { $0.parentId })
         importedNodes.removeAll { $0.id == "safari-rl" && !usedParentIds.contains("safari-rl") }
 
-        _ = mergeRemoteData(nodes: importedNodes, remoteTombstones: [])
-        scheduleDebouncedSync()
-        JBLog("BOOKMARK", "Imported \(bookmarkCount) Safari bookmarks [\(diagParts.joined(separator: " | "))]")
-        return .success(bookmarkCount)
+        return .success((nodes: importedNodes, count: bookmarkCount, diag: diagParts.joined(separator: " | ")))
+    }
+
+    func importSystemSafariBookmarks() -> Result<Int, Error> {
+        switch loadSafariBookmarkNodesOffMain() {
+        case .success(let res):
+            _ = mergeRemoteData(nodes: res.nodes, remoteTombstones: [])
+            scheduleDebouncedSync()
+            JBLog("BOOKMARK", "Imported \(res.count) Safari bookmarks [\(res.diag)]")
+            return .success(res.count)
+        case .failure(let err):
+            return .failure(err)
+        }
+    }
+
+    func importSystemSafariBookmarksAsync(completion: @escaping (Result<Int, Error>) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let loadRes = self.loadSafariBookmarkNodesOffMain()
+            DispatchQueue.main.async {
+                switch loadRes {
+                case .success(let res):
+                    _ = self.mergeRemoteData(nodes: res.nodes, remoteTombstones: [])
+                    self.scheduleDebouncedSync()
+                    JBLog("BOOKMARK", "Imported \(res.count) Safari bookmarks [\(res.diag)]")
+                    completion(.success(res.count))
+                case .failure(let err):
+                    completion(.failure(err))
+                }
+            }
+        }
     }
 
     // MARK: - Local File Import / Export (.html / .xbel / .json)
@@ -1147,31 +1185,41 @@ final class BookmarkSyncEngine {
     }
 
     func syncNow(completion: ((Result<String, Error>) -> Void)?) {
-        guard syncSettings.isConfigured else {
-            let err = NSError(domain: "JetBrowser.Sync", code: 400, userInfo: [NSLocalizedDescriptionKey: "请先配置 GitHub Token 与同步目标"])
-            completion?(.failure(err))
-            return
-        }
-        if isSyncing {
-            return
-        }
-        isSyncing = true
-        notifySyncStatusChanged()
+        let startOnMain = { [self] in
+            guard syncSettings.isConfigured else {
+                let err = NSError(domain: "JetBrowser.Sync", code: 400, userInfo: [NSLocalizedDescriptionKey: "请先配置 GitHub Token 与同步目标"])
+                completion?(.failure(err))
+                return
+            }
+            if let completion = completion {
+                pendingSyncCompletions.append(completion)
+            }
+            if isSyncing {
+                return
+            }
+            isSyncing = true
+            notifySyncStatusChanged()
 
-        let currentSettings = syncSettings
-        switch currentSettings.mode {
-        case .gist:
-            performGistSync(settings: currentSettings) { [weak self] result in
-                self?.finishSync(result: result, completion: completion)
+            let currentSettings = syncSettings
+            switch currentSettings.mode {
+            case .gist:
+                performGistSync(settings: currentSettings) { [weak self] result in
+                    self?.finishSync(result: result)
+                }
+            case .repo:
+                performRepoSync(settings: currentSettings) { [weak self] result in
+                    self?.finishSync(result: result)
+                }
             }
-        case .repo:
-            performRepoSync(settings: currentSettings) { [weak self] result in
-                self?.finishSync(result: result, completion: completion)
-            }
+        }
+        if Thread.isMainThread {
+            startOnMain()
+        } else {
+            DispatchQueue.main.async(execute: startOnMain)
         }
     }
 
-    private func finishSync(result: Result<String, Error>, completion: ((Result<String, Error>) -> Void)?) {
+    private func finishSync(result: Result<String, Error>) {
         DispatchQueue.main.async {
             self.isSyncing = false
             switch result {
@@ -1184,7 +1232,11 @@ final class BookmarkSyncEngine {
                 JBLog("SYNC", "ERR \(error.localizedDescription)")
             }
             self.notifySyncStatusChanged()
-            completion?(result)
+            let callbacks = self.pendingSyncCompletions
+            self.pendingSyncCompletions.removeAll()
+            for cb in callbacks {
+                cb(result)
+            }
         }
     }
 
@@ -1212,7 +1264,7 @@ final class BookmarkSyncEngine {
                 return
             }
             let htmlText = exportNetscapeHTML()
-            store.lastHTMLDigest = String(htmlText.hashValue)
+            store.lastHTMLDigest = BookmarkSyncEngine.sha256Hex(htmlText)
             saveStoreToDisk()
             let jsonStr = exportJSONData().flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
 
@@ -1281,15 +1333,16 @@ final class BookmarkSyncEngine {
                    let remoteStore = try? JSONDecoder().decode(BookmarkStoreData.self, from: jData) {
                     delta += self.mergeRemoteData(nodes: remoteStore.nodes, remoteTombstones: remoteStore.tombstones)
                 }
-                if let hc = htmlContent, String(hc.hashValue) != self.store.lastHTMLDigest {
+                if let hc = htmlContent, BookmarkSyncEngine.sha256Hex(hc) != self.store.lastHTMLDigest {
                     let htmlNodes = BookmarkFormatCodec.parseNetscapeHTML(hc)
                     delta += self.mergeRemoteData(nodes: htmlNodes, remoteTombstones: [])
                 }
 
                 let newHTML = self.exportNetscapeHTML()
-                self.store.lastHTMLDigest = String(newHTML.hashValue)
+                self.store.lastHTMLDigest = BookmarkSyncEngine.sha256Hex(newHTML)
                 self.saveStoreToDisk()
                 let newJSON = self.exportJSONData().flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+                let totalSnapshot = self.allBookmarks.count
 
                 let patchPayload: [String: Any] = [
                     "files": [
@@ -1309,8 +1362,7 @@ final class BookmarkSyncEngine {
                         done(.failure(NSError(domain: "JetBrowser.Sync", code: pCode, userInfo: [NSLocalizedDescriptionKey: "推送 Gist 失败 (HTTP \(pCode)) \(msg.prefix(100))"])))
                         return
                     }
-                    let total = self.allBookmarks.count
-                    done(.success("Gist 双向同步完成 · 共 \(total) 条书签（更新 \(delta) 项）"))
+                    done(.success("Gist 双向同步完成 · 共 \(totalSnapshot) 条书签（更新 \(delta) 项）"))
                 }.resume()
             }
         }.resume()
@@ -1404,6 +1456,7 @@ final class BookmarkSyncEngine {
                     putBody["sha"] = sha
                 }
 
+                let totalSnapshot = self.allBookmarks.count
                 let putReq = self.makeGitHubRequest(url: putURL, method: "PUT", token: settings.token, jsonBody: putBody)
                 self.session.dataTask(with: putReq) { pData, pResp, pErr in
                     if let pErr = pErr {
@@ -1416,8 +1469,7 @@ final class BookmarkSyncEngine {
                         done(.failure(NSError(domain: "JetBrowser.Sync", code: pCode, userInfo: [NSLocalizedDescriptionKey: "写入仓库书签失败 (HTTP \(pCode)) \(msg.prefix(100))"])))
                         return
                     }
-                    let total = self.allBookmarks.count
-                    done(.success("仓库双向同步成功 (\(cleanPath)) · 共 \(total) 条（合并 \(delta) 项）"))
+                    done(.success("仓库双向同步成功 (\(cleanPath)) · 共 \(totalSnapshot) 条（合并 \(delta) 项）"))
                 }.resume()
             }
         }.resume()

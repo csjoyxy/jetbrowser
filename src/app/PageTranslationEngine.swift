@@ -372,13 +372,14 @@ window.__jbTranslateCtl.activate(\(modeLit), \(langLit), \(epoch));
         to webView: WKWebView,
         frameInfo: WKFrameInfo
     ) {
-        guard !items.isEmpty,
-              let data = try? JSONSerialization.data(withJSONObject: items, options: []),
-              let jsonStr = String(data: data, encoding: .utf8) else {
-            return
-        }
-        let js = "window.__jbTranslateCtl && window.__jbTranslateCtl.applyResults(\(epoch), \(jsonStr));"
-        webView.evaluateJavaScript(js, in: frameInfo, in: .page, completionHandler: nil)
+        guard !items.isEmpty else { return }
+        webView.callAsyncJavaScript(
+            "if (window.__jbTranslateCtl) { window.__jbTranslateCtl.applyResults(epoch, items); }",
+            arguments: ["epoch": epoch, "items": items],
+            in: frameInfo,
+            in: .page,
+            completionHandler: nil
+        )
     }
 
     // MARK: - Settings Connectivity Probe

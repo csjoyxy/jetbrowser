@@ -216,7 +216,8 @@ enum JBToastBanner {
         in hostView: UIView,
         message: String,
         symbol: String = "checkmark.circle.fill",
-        tint: UIColor = .systemBlue
+        tint: UIColor = .systemBlue,
+        duration: TimeInterval = 2.3
     ) {
         let wrap = UIView()
         wrap.translatesAutoresizingMaskIntoConstraints = false
@@ -290,7 +291,7 @@ enum JBToastBanner {
             wrap.alpha = 1
             wrap.transform = .identity
         }
-        UIView.animate(withDuration: 0.22, delay: 2.3, options: [.curveEaseIn]) {
+        UIView.animate(withDuration: 0.22, delay: max(0.5, duration), options: [.curveEaseIn]) {
             wrap.alpha = 0
             wrap.transform = CGAffineTransform(translationX: 0, y: -12)
         } completion: { _ in

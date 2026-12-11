@@ -451,9 +451,17 @@ final class TabCardCell: UICollectionViewCell, UIGestureRecognizerDelegate {
         ])
     }
 
+    private var representedTabId: String = ""
+    private var lastIsDimmedPreview: Bool = false
+
     override func prepareForReuse() {
         super.prepareForReuse()
+        representedTabId = ""
+        lastIsDimmedPreview = false
         isDismissingBySwipe = false
+        previewImageView.image = nil
+        previewImageView.isHidden = true
+        placeholderStack.isHidden = false
         shadowContainer.layer.removeAllAnimations()
         shadowContainer.transform = .identity
         shadowContainer.alpha = 1.0
@@ -470,9 +478,11 @@ final class TabCardCell: UICollectionViewCell, UIGestureRecognizerDelegate {
     }
 
     func configure(tab: TabItem, isSelected: Bool, isLiveLoaded: Bool, snapshot: UIImage?) {
+        self.representedTabId = tab.id
         self.lastIsSelected = isSelected
         self.lastIsIncognito = tab.space.isIncognito
         self.isPinnedCard = tab.isPinned
+        self.lastIsDimmedPreview = (tab.isHibernated || !isLiveLoaded)
         self.isDismissingBySwipe = false
         shadowContainer.transform = .identity
         shadowContainer.alpha = 1.0
@@ -519,11 +529,22 @@ final class TabCardCell: UICollectionViewCell, UIGestureRecognizerDelegate {
             }
         }
 
-        if let snap = snapshot, !tab.isStartPage, snap.size.width > 1 {
+        applyPreviewSnapshot(snapshot, isStartPage: tab.isStartPage, isDimmed: lastIsDimmedPreview)
+
+        updateCardBorderAndShadow()
+    }
+
+    func applyAsyncSnapshot(_ snapshot: UIImage?, forTabId tabId: String) {
+        guard representedTabId == tabId, let snap = snapshot, snap.size.width > 1 else { return }
+        applyPreviewSnapshot(snap, isStartPage: false, isDimmed: lastIsDimmedPreview)
+    }
+
+    private func applyPreviewSnapshot(_ snapshot: UIImage?, isStartPage: Bool, isDimmed: Bool) {
+        if let snap = snapshot, !isStartPage, snap.size.width > 1 {
             previewImageView.image = snap
             previewImageView.isHidden = false
             placeholderStack.isHidden = true
-            previewImageView.alpha = (tab.isHibernated || !isLiveLoaded) ? 0.86 : 1.0
+            previewImageView.alpha = isDimmed ? 0.86 : 1.0
 
             let ratio = max(1.0, min(2.4, snap.size.height / snap.size.width))
             if let old = previewHeightConstraint {
@@ -537,8 +558,6 @@ final class TabCardCell: UICollectionViewCell, UIGestureRecognizerDelegate {
             previewImageView.isHidden = true
             placeholderStack.isHidden = false
         }
-
-        updateCardBorderAndShadow()
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
@@ -810,6 +829,7 @@ final class TabSwitcherSheet: UIViewController,
     var selectedTabIdProvider: ((BrowserSpace) -> String?)?
     var isTabLiveProvider: ((String) -> Bool)?
     var snapshotProvider: ((TabItem) -> UIImage?)?
+    var asyncSnapshotLoader: ((TabItem, @escaping (UIImage?) -> Void) -> Void)?
     var sourceViewportProvider: (() -> (frameInWindow: CGRect, snapshotView: UIView?))?
 
     var onSwitchSpace: ((BrowserSpace) -> Void)?
@@ -1285,6 +1305,12 @@ final class TabSwitcherSheet: UIViewController,
         let isLive = isTabLiveProvider?(tab.id) ?? false
         let snap = snapshotProvider?(tab)
         cell.configure(tab: tab, isSelected: tab.id == selId, isLiveLoaded: isLive, snapshot: snap)
+        if snap == nil && !tab.isStartPage {
+            let targetTabId = tab.id
+            asyncSnapshotLoader?(tab) { [weak cell] decoded in
+                cell?.applyAsyncSnapshot(decoded, forTabId: targetTabId)
+            }
+        }
         cell.onTapClose = { [weak self] in
             guard let self = self else { return }
             self.onCloseTab?(tab.id)

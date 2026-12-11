@@ -1,10 +1,48 @@
 import Foundation
 import WebKit
 
+private final class JBCSSFetchRedirectGuard: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let nextURL = request.url,
+              let scheme = nextURL.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = nextURL.host,
+              !host.isEmpty else {
+            completionHandler(nil)
+            return
+        }
+        let isPublicOrigin = (task.taskDescription != "priv")
+        if isPublicOrigin && JBURLHelper.isPrivateOrLocalHost(host) {
+            completionHandler(nil)
+            return
+        }
+        var sanitized = request
+        sanitized.httpShouldHandleCookies = false
+        completionHandler(sanitized)
+    }
+}
+
 enum WebCompatEngine {
-    static let interactionMessageHandlerName = "jbInteraction"
     static let cssFetchMessageHandlerName = "jbCSSFetch"
     static let diagnosticMessageHandlerName = "jbDiag"
+    static let cssFetchSecretToken: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    private static let cssFetchRedirectGuard = JBCSSFetchRedirectGuard()
+    static let cssFetchSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 8.0
+        cfg.timeoutIntervalForResource = 12.0
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.httpCookieStorage = nil
+        cfg.urlCache = nil
+        return URLSession(configuration: cfg, delegate: cssFetchRedirectGuard, delegateQueue: nil)
+    }()
     static let safari18MobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1"
     static let safari18DesktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15"
 
@@ -51,8 +89,12 @@ enum WebCompatEngine {
     }
 
     static func makeCSSCompatUserScript() -> WKUserScript {
+        let source = cssCompatJavaScript.replacingOccurrences(
+            of: "__JB_CSS_FETCH_TOKEN__",
+            with: cssFetchSecretToken
+        )
         return WKUserScript(
-            source: cssCompatJavaScript,
+            source: source,
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true,
             in: .page
@@ -155,11 +197,12 @@ enum WebCompatEngine {
       var timeout = (opts && typeof opts.timeout === 'number' && opts.timeout > 0) ? opts.timeout : 0;
       var delay = timeout > 0 ? Math.min(timeout, 24) : 1;
       return setTimeout(function() {
-        var didTimeout = timeout > 0 && (nowFn() - start) >= timeout;
+        var cbStart = nowFn();
+        var didTimeout = timeout > 0 && (cbStart - start) >= timeout;
         cb({
           didTimeout: didTimeout,
           timeRemaining: function() {
-            return didTimeout ? 0 : Math.max(0, 16.6 - (nowFn() - start));
+            return didTimeout ? 0 : Math.max(0, 16.6 - (nowFn() - cbStart));
           }
         });
       }, delay);
@@ -974,6 +1017,9 @@ enum WebCompatEngine {
       caret:el.style.getPropertyValue('caret-color'),
       caretPrio:el.style.getPropertyPriority('caret-color')
     });
+    for(var i=patchedRefs.length-1;i>=0;i--){
+      if(!patchedRefs[i]||!patchedRefs[i].isConnected)patchedRefs.splice(i,1);
+    }
     if(patchedRefs.length<16&&patchedRefs.indexOf(el)===-1){
       patchedRefs.push(el);
     }
@@ -1050,7 +1096,7 @@ enum WebCompatEngine {
     // MARK: - Modern CSS Soft-Upgrade Engine (Tailwind v4 / CSS Nesting / light-dark() / @scope / Shadow DOM)
 
     static let cssCompatJavaScript: String = #"""
-(function() {
+(function(__jbCSSToken) {
   'use strict';
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
   if (window.__jbCSSCompatInstalled) return;
@@ -1059,6 +1105,11 @@ enum WebCompatEngine {
   } catch (_) {
     window.__jbCSSCompatInstalled = true;
   }
+
+  var cssBridgeHandler = (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.jbCSSFetch) || null;
+  var cssBridgePost = (cssBridgeHandler && typeof cssBridgeHandler.postMessage === 'function')
+    ? cssBridgeHandler.postMessage.bind(cssBridgeHandler)
+    : null;
 
   // 1. Live engine capability detection (0 overhead on future iOS versions that support everything natively)
   var hasCSSSupports = typeof CSS !== 'undefined' && typeof CSS.supports === 'function';
@@ -1319,7 +1370,7 @@ enum WebCompatEngine {
     if (!hasLightDark && (css.indexOf('light-dark(') !== -1 || css.indexOf('LIGHT-DARK(') !== -1)) return true;
     if (!hasScope && css.indexOf('@scope') !== -1) return true;
     if (!hasStartingStyle && css.indexOf('@starting-style') !== -1) return true;
-    if (!hasRelColorCurrent && css.indexOf('from ') !== -1 && /from\s+currentColor/i.test(css)) return true;
+    if (!hasRelColorCurrent && hasColorMix && css.indexOf('from ') !== -1 && /\b(?:rgba?|srgb|oklch|oklab|hsla?)\(\s*from\s+/i.test(css)) return true;
     if (!hasNesting) {
       var len = css.length;
       var pDepth = 0, bDepth = 0, i = 0, tokenStart = 0;
@@ -1613,13 +1664,20 @@ enum WebCompatEngine {
   // Native fallback bridge for cross-origin <link rel="stylesheet"> without CORS headers
   var pendingCSSFetches = Object.create(null);
   var nextFetchId = 1;
-  window.__jbResolveCSSFetch = function(id, cssText) {
-    var cb = pendingCSSFetches[id];
-    if (cb) {
-      delete pendingCSSFetches[id];
-      cb(typeof cssText === 'string' ? cssText : null);
-    }
-  };
+  try {
+    Object.defineProperty(window, '__jbResolveCSSFetch', {
+      value: function(id, cssText) {
+        var cb = pendingCSSFetches[id];
+        if (cb) {
+          delete pendingCSSFetches[id];
+          cb(typeof cssText === 'string' ? cssText : null);
+        }
+      },
+      configurable: false,
+      enumerable: false,
+      writable: false
+    });
+  } catch (_) {}
 
   function fetchExternalStylesheet(href, done) {
     var isSameOrigin = false;
@@ -1639,7 +1697,7 @@ enum WebCompatEngine {
         done(txt);
       }).catch(function() {
         try {
-          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.jbCSSFetch) {
+          if (cssBridgePost) {
             var reqId = 'css_' + (nextFetchId++);
             pendingCSSFetches[reqId] = done;
             setTimeout(function() {
@@ -1648,7 +1706,7 @@ enum WebCompatEngine {
                 done(null);
               }
             }, 8000);
-            window.webkit.messageHandlers.jbCSSFetch.postMessage({ id: reqId, url: href });
+            cssBridgePost({ id: reqId, url: href, token: __jbCSSToken });
             return;
           }
         } catch (_) {}
@@ -1847,7 +1905,7 @@ enum WebCompatEngine {
       syncExplicitColorScheme();
     }
   }, { once: true });
-})();
+})("__JB_CSS_FETCH_TOKEN__");
 """#
 
     static func makeDiagnosticUserScript() -> WKUserScript {

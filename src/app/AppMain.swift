@@ -1,4 +1,5 @@
 import UIKit
+import WebKit
 
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
@@ -22,6 +23,11 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         let initialConfig = BrowserConfig.load()
         let lockdownMode = JBLockdownPolicy.bridgeOverrideMode(for: initialConfig.lockdownGlobalPolicy)
         _ = JBBridgeSyncProcessLockdownState(lockdownMode)
+
+        // Pre-warm WebKit.Networking & disk Cookies.binarycookies in parallel with UI construction
+        let defaultStore = WKWebsiteDataStore.default()
+        defaultStore.fetchDataRecords(ofTypes: [WKWebsiteDataTypeCookies]) { _ in }
+        defaultStore.httpCookieStore.getAllCookies { _ in }
 
         let rootVC = BrowserViewController()
         self.browserRootVC = rootVC

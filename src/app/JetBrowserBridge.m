@@ -419,10 +419,38 @@ void JBBridgeTrimWebViewMemory(WKWebView *webView, BOOL clearBFCache, BOOL suspe
     }
 }
 
-NSInteger JBBridgeForceCloseAndReapWebView(WKWebView *webView,
-                                           NSArray<NSNumber *> *protectedPIDs,
-                                           BOOL flushSharedPool) {
-    if (!webView) return 0;
+void JBBridgeReapWebContentPIDsAsync(NSArray<NSNumber *> *victimPIDs,
+                                     NSArray<NSNumber *> *protectedPIDs) {
+    if (victimPIDs.count == 0) return;
+    NSSet<NSNumber *> *protectedSet = [NSSet setWithArray:(protectedPIDs ?: @[])];
+    NSMutableOrderedSet<NSString *> *victimArgs = [NSMutableOrderedSet orderedSet];
+    for (NSNumber *num in victimPIDs) {
+        pid_t p = (pid_t)[num intValue];
+        if (p > 1 && ![protectedSet containsObject:@(p)]) {
+            [victimArgs addObject:[NSString stringWithFormat:@"%d", (int)p]];
+        }
+    }
+    if (victimArgs.count == 0) return;
+
+    NSArray<NSString *> *victimsCopy = [victimArgs.array copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObject:@"--reap-webcontent"];
+        [args addObjectsFromArray:victimsCopy];
+        int rc = -1;
+        (void)JBBridgeRunJetBrowserCtl(args, &rc);
+        // Fallback direct POSIX signal if helper was unavailable
+        if (rc != 0) {
+            for (NSString *pStr in victimsCopy) {
+                pid_t p = (pid_t)[pStr intValue];
+                if (p > 1) (void)kill(p, SIGKILL);
+            }
+        }
+    });
+}
+
+NSArray<NSNumber *> *JBBridgeForceCloseWebViewReturningVictimPIDs(WKWebView *webView,
+                                                                  BOOL flushSharedPool) {
+    if (!webView) return @[];
 
     pid_t cpid = JBBridgeWebViewContentPID(webView);
     pid_t ppid = JBBridgeWebViewProvisionalPID(webView);
@@ -443,37 +471,36 @@ NSInteger JBBridgeForceCloseAndReapWebView(WKWebView *webView,
         JBInvokeVoidSelectorSafely(pool, @"_garbageCollectJavaScriptObjectsForTesting");
     }
 
-    NSSet<NSNumber *> *protectedSet = [NSSet setWithArray:(protectedPIDs ?: @[])];
-    NSMutableOrderedSet<NSString *> *victimArgs = [NSMutableOrderedSet orderedSet];
-    if (cpid > 1 && ![protectedSet containsObject:@(cpid)]) {
-        [victimArgs addObject:[NSString stringWithFormat:@"%d", (int)cpid]];
+    NSMutableArray<NSNumber *> *victims = [NSMutableArray arrayWithCapacity:2];
+    if (cpid > 1) {
+        [victims addObject:@(cpid)];
     }
-    if (ppid > 1 && ppid != cpid && ![protectedSet containsObject:@(ppid)]) {
-        [victimArgs addObject:[NSString stringWithFormat:@"%d", (int)ppid]];
-    }
-
-    NSInteger freedMB = 0;
-    if (victimArgs.count > 0) {
-        NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObject:@"--reap-webcontent"];
-        [args addObjectsFromArray:victimArgs.array];
-        int rc = -1;
-        NSString *out = JBBridgeRunJetBrowserCtl(args, &rc);
-        NSRange mbRange = [out rangeOfString:@"freed_mb="];
-        if (mbRange.location != NSNotFound) {
-            NSString *tail = [out substringFromIndex:NSMaxRange(mbRange)];
-            freedMB = [tail integerValue];
-        }
-        // Fallback direct POSIX signal if helper was unavailable
-        if (rc != 0) {
-            for (NSString *pStr in victimArgs) {
-                pid_t p = (pid_t)[pStr intValue];
-                if (p > 1) (void)kill(p, SIGKILL);
-            }
-        }
+    if (ppid > 1 && ppid != cpid) {
+        [victims addObject:@(ppid)];
     }
 
     (void)malloc_zone_pressure_relief(NULL, 0);
-    return freedMB;
+    return victims;
+}
+
+NSInteger JBBridgeForceCloseAndReapWebView(WKWebView *webView,
+                                           NSArray<NSNumber *> *protectedPIDs,
+                                           BOOL flushSharedPool) {
+    if (!webView) return 0;
+
+    NSArray<NSNumber *> *victims = JBBridgeForceCloseWebViewReturningVictimPIDs(webView, flushSharedPool);
+    NSSet<NSNumber *> *protectedSet = [NSSet setWithArray:(protectedPIDs ?: @[])];
+    NSInteger estimatedMB = 0;
+    for (NSNumber *num in victims) {
+        pid_t p = (pid_t)[num intValue];
+        if (p > 1 && ![protectedSet containsObject:@(p)]) {
+            NSInteger mb = JBBridgeProcessFootprintMB(p);
+            if (mb > 0) estimatedMB += mb;
+        }
+    }
+
+    JBBridgeReapWebContentPIDsAsync(victims, protectedPIDs);
+    return estimatedMB;
 }
 
 void JBBridgeReleaseMallocPressure(void) {

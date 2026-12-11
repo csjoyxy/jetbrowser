@@ -449,6 +449,17 @@ final class UserscriptManager {
   Object.defineProperty(window, '__jbGMRuntimeReady', { value: true, configurable: false, enumerable: false, writable: false });
   var pendingXHR = Object.create(null);
   var menuCallbacks = Object.create(null);
+  var bridgeHandler = (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.jbUserscriptBridge) || null;
+  var nativeBridgePost = (bridgeHandler && typeof bridgeHandler.postMessage === 'function')
+    ? bridgeHandler.postMessage.bind(bridgeHandler)
+    : null;
+
+  Object.defineProperty(window, '__jbPostGMBridge', {
+    value: function(payload) {
+      if (nativeBridgePost) nativeBridgePost(payload);
+    },
+    configurable: false, enumerable: false, writable: false
+  });
 
   Object.defineProperty(window, '__jbRegisterGMXHR', {
     value: function(id, handlers) { pendingXHR[id] = handlers; },
@@ -567,8 +578,8 @@ final class UserscriptManager {
     try {
       payload.token = __jbToken;
       payload.scriptId = __jbScriptId;
-      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.jbUserscriptBridge) {
-        window.webkit.messageHandlers.jbUserscriptBridge.postMessage(payload);
+      if (typeof window.__jbPostGMBridge === 'function') {
+        window.__jbPostGMBridge(payload);
       }
     } catch (_) {}
   }
@@ -705,9 +716,9 @@ final class UserscriptManager {
 
     func invokeMenuCommand(_ cmd: UserscriptMenuCommand, on webView: WKWebView?) {
         guard let webView = webView else { return }
-        let arg = jsStringLiteral(cmd.id)
-        webView.evaluateJavaScript(
-            "window.__jbInvokeMenuCommand && window.__jbInvokeMenuCommand(\(arg));",
+        webView.callAsyncJavaScript(
+            "if (window.__jbInvokeMenuCommand) { window.__jbInvokeMenuCommand(cmdId); }",
+            arguments: ["cmdId": cmd.id],
             in: nil,
             in: .page,
             completionHandler: nil
@@ -718,10 +729,12 @@ final class UserscriptManager {
         _ message: WKScriptMessage,
         openTabHandler: @escaping (URL, Bool) -> Void
     ) {
-        guard let body = message.body as? [String: Any],
+        guard message.frameInfo.isMainFrame,
+              let body = message.body as? [String: Any],
               let token = body["token"] as? String,
               token == bridgeSecretToken,
               let scriptId = body["scriptId"] as? String,
+              scripts.contains(where: { $0.id == scriptId && $0.isEnabled }),
               let type = body["type"] as? String else {
             return
         }
@@ -729,8 +742,13 @@ final class UserscriptManager {
         switch type {
         case "kv_set":
             guard let key = body["key"] as? String,
-                  let val = body["value"] as? String else { return }
-            kvStore[scriptId, default: [:]][key] = val
+                  let val = body["value"] as? String,
+                  key.count <= 256,
+                  val.utf8.count <= 262_144 else { return }
+            var bucket = kvStore[scriptId] ?? [:]
+            guard bucket[key] != nil || bucket.count < 200 else { return }
+            bucket[key] = val
+            kvStore[scriptId] = bucket
             saveKV()
 
         case "kv_del":
@@ -745,7 +763,9 @@ final class UserscriptManager {
 
         case "open_tab":
             if let urlStr = body["url"] as? String,
-               let url = URL(string: JBURLHelper.sanitizePersistedURL(urlStr)) {
+               let url = URL(string: JBURLHelper.sanitizePersistedURL(urlStr)),
+               let scheme = url.scheme?.lowercased(),
+               (scheme == "http" || scheme == "https") {
                 let inBg = (body["background"] as? Bool) ?? false
                 openTabHandler(url, inBg)
             }
@@ -785,37 +805,41 @@ final class UserscriptManager {
                 req.httpBody = reqBody.data(using: .utf8)
             }
 
-            xhrSession.dataTask(with: req) { [weak self, weak webView] data, resp, err in
-                guard let self = self, let webView = webView else { return }
+            xhrSession.dataTask(with: req) { [weak webView] data, resp, err in
+                guard let webView = webView else { return }
                 var responseDict: [String: Any] = [:]
                 if let err = err as NSError? {
                     responseDict["error"] = err.localizedDescription
                     responseDict["timedOut"] = (err.domain == NSURLErrorDomain && err.code == NSURLErrorTimedOut)
                 } else {
-                    let http = resp as? HTTPURLResponse
-                    let code = http?.statusCode ?? 200
-                    var hdrLines: [String] = []
-                    if let allHeaders = http?.allHeaderFields {
-                        for (k, v) in allHeaders {
-                            hdrLines.append("\(k): \(v)")
+                    let maxXHRBytes = 4 * 1024 * 1024
+                    if let data = data, data.count > maxXHRBytes {
+                        responseDict["error"] = "Response exceeds 4MB limit"
+                        responseDict["timedOut"] = false
+                    } else {
+                        let http = resp as? HTTPURLResponse
+                        let code = http?.statusCode ?? 200
+                        var hdrLines: [String] = []
+                        if let allHeaders = http?.allHeaderFields {
+                            for (k, v) in allHeaders {
+                                hdrLines.append("\(k): \(v)")
+                            }
                         }
+                        let text = data.flatMap { String(data: $0, encoding: .utf8) ?? String(data: $0, encoding: .isoLatin1) } ?? ""
+                        responseDict["status"] = code
+                        responseDict["statusText"] = HTTPURLResponse.localizedString(forStatusCode: code)
+                        responseDict["finalUrl"] = http?.url?.absoluteString ?? urlStr
+                        responseDict["responseHeaders"] = hdrLines.joined(separator: "\r\n")
+                        responseDict["responseText"] = text
+                        responseDict["response"] = text
+                        responseDict["readyState"] = 4
                     }
-                    let text = data.flatMap { String(data: $0, encoding: .utf8) ?? String(data: $0, encoding: .isoLatin1) } ?? ""
-                    responseDict["status"] = code
-                    responseDict["statusText"] = HTTPURLResponse.localizedString(forStatusCode: code)
-                    responseDict["finalUrl"] = http?.url?.absoluteString ?? urlStr
-                    responseDict["responseHeaders"] = hdrLines.joined(separator: "\r\n")
-                    responseDict["responseText"] = text
-                    responseDict["response"] = text
-                    responseDict["readyState"] = 4
                 }
 
-                guard let jsonData = try? JSONSerialization.data(withJSONObject: responseDict, options: []),
-                      let jsonStr = String(data: jsonData, encoding: .utf8) else { return }
-                let idLit = self.jsStringLiteral(reqId)
                 DispatchQueue.main.async {
-                    webView.evaluateJavaScript(
-                        "window.__jbDeliverGMXHR && window.__jbDeliverGMXHR(\(idLit), \(jsonStr));",
+                    webView.callAsyncJavaScript(
+                        "if (window.__jbDeliverGMXHR) { window.__jbDeliverGMXHR(id, payload); }",
+                        arguments: ["id": reqId, "payload": responseDict],
                         in: nil,
                         in: .page,
                         completionHandler: nil

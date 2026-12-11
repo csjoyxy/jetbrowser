@@ -153,13 +153,22 @@ private final class DehydratedStandbyView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(title: String, domain: String, snapshot: UIImage?) {
+    private var representedTabId: String = ""
+
+    func configure(tabId: String, title: String, domain: String, snapshot: UIImage?) {
+        representedTabId = tabId
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         titleLabel.text = cleanTitle.isEmpty ? (domain.isEmpty ? "已挂起标签页" : domain) : cleanTitle
         domainLabel.text = domain
         domainLabel.isHidden = domain.isEmpty
         backdropImageView.image = snapshot
         backdropImageView.isHidden = (snapshot == nil)
+    }
+
+    func applyAsyncSnapshot(_ snapshot: UIImage?, forTabId tabId: String) {
+        guard representedTabId == tabId, let snap = snapshot else { return }
+        backdropImageView.image = snap
+        backdropImageView.isHidden = false
     }
 
     @objc private func handleWakeTap() {
@@ -381,7 +390,11 @@ final class BrowserViewController: UIViewController,
     var webViews: [String: WKWebView] = [:]
     private var kvoTokens: [String: [NSKeyValueObservation]] = [:]
     var popupOpenerTabIds: [String: String] = [:]
-    var downloadDestinations: [ObjectIdentifier: URL] = [:]
+    var downloadOnlyTabIds: Set<String> = []
+    var downloadOriginTabIds: [ObjectIdentifier: String] = [:]
+    var recentDownloadPromptAt: [String: TimeInterval] = [:]
+    var pendingDownloadConfirmations: [() -> Void] = []
+    var isPresentingDownloadConfirmation: Bool = false
     var pendingScrollRestoreRatio: [String: Double] = [:]
     struct WebErrorDedupRecord {
         let host: String
@@ -398,12 +411,37 @@ final class BrowserViewController: UIViewController,
     var recentCrashByTabId: [String: (count: Int, lastAt: TimeInterval)] = [:]
     var bgTerminatedActiveTabId: String? = nil
     var lastWebErrorRecord: WebErrorDedupRecord? = nil
+    struct PendingColdCookieReplay {
+        let originalURL: URL
+        let storeKey: ObjectIdentifier
+        let netPID: pid_t
+        let loadGeneration: UInt64
+        var checking: Bool = false
+        var recheckOnFinish: Bool = false
+    }
+
     var warmedStoreNetPIDs: [ObjectIdentifier: pid_t] = [:]
-    private var tabLoadGeneration: [String: UInt64] = [:]
+    var storesKnownWithCookies: Set<ObjectIdentifier> = []
+    var persistedSpacesWithCookies: Set<String> = Set(
+        UserDefaults.standard.stringArray(forKey: "jb_spaces_known_with_cookies_v1") ?? []
+    )
+    var pendingColdCookieReplayByTabId: [String: PendingColdCookieReplay] = [:]
+    var coldCookieReplayedNetPIDByTabId: [String: pid_t] = [:]
+    var tabLoadGeneration: [String: UInt64] = [:]
+    var lastForegroundTransitionUptime: TimeInterval = 0
+    var fgTransientRetryEpochByTabId: [String: UInt] = [:]
+
+    static let lockdownIOQueue = DispatchQueue(label: "com.lili.jetbrowser.lockdown.io", qos: .utility)
+    static let cachedSystemLockdownDomainsKey = "jb_cached_sys_lockdown_domains_v1"
+    static let spacesKnownWithCookiesKey = "jb_spaces_known_with_cookies_v1"
 
     private var unlockedWebKitFeaturesCount: Int = 0
     var systemLockdownEnabled: Bool = false
     var lockdownAppBypassIgnored: Bool = false
+    var cachedSystemLockdownDomains: Set<String> = Set(
+        UserDefaults.standard.stringArray(forKey: "jb_cached_sys_lockdown_domains_v1") ?? []
+    )
+    var lockdownRefreshGeneration: UInt64 = 0
     var lockdownWhitelistedDomains: Set<String> = []
     var lastLoggedLockdownSignature: String? = nil
     var lastUserTouchTime: TimeInterval = 0
@@ -414,6 +452,7 @@ final class BrowserViewController: UIViewController,
     var bgEpochCounter: UInt = 1
     var lastDidFinishJetsamApplyAt: TimeInterval = 0
     var lastAutoTrimAt: TimeInterval = 0
+    var lastDeepTrimAt: TimeInterval = 0
     var idleDehydrateTimer: Timer?
     var didBrowserEnableLowPowerMode: Bool = false
     var pendingLowPowerRestoreWorkItem: DispatchWorkItem?
@@ -439,6 +478,7 @@ final class BrowserViewController: UIViewController,
         JBLogger.shared.setLevel(config.effectiveLogLevel)
 
         syncGlobalLockdownPolicy()
+        prewarmPersistentDataStoreCookies()
         JBBridgeRegisterLockdownConfigChangedHandler { [weak self] in
             guard let self = self else { return }
             self.syncGlobalLockdownPolicy()
@@ -463,6 +503,7 @@ final class BrowserViewController: UIViewController,
         startForegroundIdleTimer()
 
         BookmarkSyncEngine.shared.triggerLaunchSilentSyncIfNeeded()
+        pruneStaleHTMLPreviewDirs()
 
         if !queuedExternalURLs.isEmpty {
             let pending = queuedExternalURLs
@@ -724,11 +765,15 @@ final class BrowserViewController: UIViewController,
         }
         startPageView.onTapImportSafari = { [weak self] in
             guard let self = self else { return }
-            switch BookmarkSyncEngine.shared.importSystemSafariBookmarks() {
-            case .success(let cnt):
-                JBToastBanner.show(in: self.view, message: "已从 Safari 导入 \(cnt) 条书签", symbol: "safari.fill")
-            case .failure(let err):
-                JBToastBanner.show(in: self.view, message: err.localizedDescription, symbol: "exclamationmark.triangle.fill")
+            JBToastBanner.show(in: self.view, message: "正在导入本机 Safari 书签…", symbol: "safari.fill")
+            BookmarkSyncEngine.shared.importSystemSafariBookmarksAsync { [weak self] result in
+                guard let self = self else { return }
+                switch result {
+                case .success(let cnt):
+                    JBToastBanner.show(in: self.view, message: "已从 Safari 导入 \(cnt) 条书签", symbol: "safari.fill")
+                case .failure(let err):
+                    JBToastBanner.show(in: self.view, message: err.localizedDescription, symbol: "exclamationmark.triangle.fill")
+                }
             }
         }
         startPageView.onTapSyncGitHub = { [weak self] in
@@ -824,6 +869,9 @@ final class BrowserViewController: UIViewController,
         }
         addressBar.onTapTranslate = { [weak self] in
             self?.togglePageTranslationOnCurrentTab()
+        }
+        addressBar.onTapDownloads = { [weak self] in
+            self?.presentHistoryAndDownloads(initialTab: 1)
         }
         addressBar.onSelectTranslateMode = { [weak self] mode in
             self?.switchPageTranslationModeOnCurrentTab(to: mode)
@@ -936,14 +984,19 @@ final class BrowserViewController: UIViewController,
 
     private func stageLocalFileForPreviewIfNeeded(_ incomingURL: URL) -> URL? {
         guard incomingURL.isFileURL else { return incomingURL }
+        let ext = incomingURL.pathExtension.lowercased()
+        guard ext == "html" || ext == "htm" || ext == "xhtml" else {
+            JBLog("PREVIEW", "Blocked non-HTML local file preview: .\(ext)")
+            return nil
+        }
         let fm = FileManager.default
         let stdPath = incomingURL.standardizedFileURL.path
-        let downloadsPrefix = URL(fileURLWithPath: JBStoragePaths.downloadsDir).standardizedFileURL.path
         let previewRootURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("HTMLPreview", isDirectory: true)
-        let previewPrefix = previewRootURL.standardizedFileURL.path
+        let previewPrefix = previewRootURL.standardizedFileURL.path + "/"
 
-        if (stdPath.hasPrefix(downloadsPrefix) || stdPath.hasPrefix(previewPrefix)),
+        // Only reuse directly when already isolated inside its own HTMLPreview/<UUID>/ directory
+        if stdPath.hasPrefix(previewPrefix),
            fm.fileExists(atPath: stdPath) {
             return incomingURL
         }
@@ -974,6 +1027,38 @@ final class BrowserViewController: UIViewController,
         } catch {
             JBLog("PREVIEW", "Failed staging local HTML file: \(error.localizedDescription)")
             return nil
+        }
+    }
+
+    private func pruneStaleHTMLPreviewDirs() {
+        let previewRootURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("HTMLPreview", isDirectory: true)
+        let previewPrefix = previewRootURL.standardizedFileURL.path + "/"
+        var activePreviewDirs: Set<String> = []
+        for tab in config.tabs {
+            if let u = URL(string: tab.urlString), u.isFileURL {
+                let parentPath = u.standardizedFileURL.deletingLastPathComponent().path
+                if parentPath.hasPrefix(previewPrefix) {
+                    activePreviewDirs.insert(parentPath)
+                }
+            }
+        }
+        DispatchQueue.global(qos: .utility).async {
+            let fm = FileManager.default
+            guard let subdirs = try? fm.contentsOfDirectory(
+                at: previewRootURL,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else { return }
+            let cutoff = Date().addingTimeInterval(-86_400)
+            for dirURL in subdirs {
+                let stdDir = dirURL.standardizedFileURL.path
+                if activePreviewDirs.contains(stdDir) { continue }
+                let modDate = (try? dirURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date.distantPast
+                if modDate < cutoff {
+                    try? fm.removeItem(at: dirURL)
+                }
+            }
         }
     }
 
@@ -1100,6 +1185,10 @@ final class BrowserViewController: UIViewController,
     func closeTab(id: String) {
         guard let idx = config.tabs.firstIndex(where: { $0.id == id }) else { return }
         let removed = config.tabs.remove(at: idx)
+        downloadOnlyTabIds.remove(id)
+        fgTransientRetryEpochByTabId.removeValue(forKey: id)
+        pendingColdCookieReplayByTabId.removeValue(forKey: id)
+        coldCookieReplayedNetPIDByTabId.removeValue(forKey: id)
         let openerId = popupOpenerTabIds.removeValue(forKey: id)
         popupOpenerTabIds = popupOpenerTabIds.filter { $0.value != id }
         TabSnapshotStore.shared.remove(forTabId: id)
@@ -1170,6 +1259,113 @@ final class BrowserViewController: UIViewController,
         }
     }
 
+    func flushPersistentDataStoreCookies() {
+        JBBridgeFlushWebsiteDataStoreCookies(standardDataStore)
+        if let p1 = persona1DataStore {
+            JBBridgeFlushWebsiteDataStoreCookies(p1)
+        }
+        if let p2 = persona2DataStore {
+            JBBridgeFlushWebsiteDataStoreCookies(p2)
+        }
+    }
+
+    func persistentSpaceRawValue(for store: WKWebsiteDataStore) -> String? {
+        guard store.isPersistent else { return nil }
+        if store === standardDataStore {
+            return BrowserSpace.standard.rawValue
+        }
+        if let p1 = persona1DataStore, store === p1 {
+            return BrowserSpace.persona1.rawValue
+        }
+        if let p2 = persona2DataStore, store === p2 {
+            return BrowserSpace.persona2.rawValue
+        }
+        return nil
+    }
+
+    func effectiveCookieCount(in cookies: [HTTPCookie]) -> Int {
+        var count = 0
+        for c in cookies {
+            if c.name == "__jb_probe" && c.domain.hasSuffix("jb-warmup.invalid") {
+                continue
+            }
+            count += 1
+        }
+        return count
+    }
+
+    func isStoreKnownToHaveCookies(_ store: WKWebsiteDataStore) -> Bool {
+        guard store.isPersistent else { return false }
+        if storesKnownWithCookies.contains(ObjectIdentifier(store)) {
+            return true
+        }
+        if let raw = persistentSpaceRawValue(for: store) {
+            return persistedSpacesWithCookies.contains(raw)
+        }
+        return false
+    }
+
+    func markStoreKnownToHaveCookies(_ store: WKWebsiteDataStore) {
+        guard store.isPersistent else { return }
+        storesKnownWithCookies.insert(ObjectIdentifier(store))
+        if let raw = persistentSpaceRawValue(for: store),
+           persistedSpacesWithCookies.insert(raw).inserted {
+            UserDefaults.standard.set(
+                Array(persistedSpacesWithCookies).sorted(),
+                forKey: BrowserViewController.spacesKnownWithCookiesKey
+            )
+        }
+    }
+
+    func clearStoreKnownCookieState(for space: BrowserSpace, store: WKWebsiteDataStore?) {
+        if let store = store {
+            let key = ObjectIdentifier(store)
+            warmedStoreNetPIDs.removeValue(forKey: key)
+            storesKnownWithCookies.remove(key)
+        }
+        if persistedSpacesWithCookies.remove(space.rawValue) != nil {
+            UserDefaults.standard.set(
+                Array(persistedSpacesWithCookies).sorted(),
+                forKey: BrowserViewController.spacesKnownWithCookiesKey
+            )
+        }
+    }
+
+    private func makeWarmupProbeCookie() -> HTTPCookie? {
+        return HTTPCookie(properties: [
+            .domain: "jb-warmup.invalid",
+            .path: "/",
+            .name: "__jb_probe",
+            .value: "1",
+            .secure: "TRUE",
+            .expires: Date(timeIntervalSinceNow: 60)
+        ])
+    }
+
+    func prewarmPersistentDataStoreCookies() {
+        var stores: [WKWebsiteDataStore] = [standardDataStore]
+        if let p1 = persona1DataStore {
+            stores.append(p1)
+        }
+        if let p2 = persona2DataStore {
+            stores.append(p2)
+        }
+        let activeStore = dataStore(for: config.activeSpace)
+        if activeStore.isPersistent && !stores.contains(where: { $0 === activeStore }) {
+            stores.append(activeStore)
+        }
+        for store in stores where store.isPersistent {
+            store.fetchDataRecords(ofTypes: [WKWebsiteDataTypeCookies]) { [weak self] _ in
+                store.httpCookieStore.getAllCookies { cookies in
+                    DispatchQueue.main.async {
+                        guard let self = self, self.effectiveCookieCount(in: cookies) > 0 else { return }
+                        self.markStoreKnownToHaveCookies(store)
+                    }
+                }
+            }
+        }
+    }
+
     private func attachWebViewIfNeeded(_ wv: WKWebView) {
         if wv.superview !== webContainerView {
             wv.removeFromSuperview()
@@ -1220,7 +1416,6 @@ final class BrowserViewController: UIViewController,
         let ucc = WKUserContentController()
         let proxy = WeakScriptMessageProxy(target: self)
         ucc.add(proxy, name: UserscriptManager.messageHandlerName)
-        ucc.add(proxy, name: WebCompatEngine.interactionMessageHandlerName)
         ucc.add(proxy, name: WebCompatEngine.cssFetchMessageHandlerName)
         ucc.add(proxy, name: WebCompatEngine.diagnosticMessageHandlerName)
         ucc.add(proxy, name: PageTranslationEngine.messageHandlerName)
@@ -1309,18 +1504,7 @@ final class BrowserViewController: UIViewController,
         }
     }
 
-    @discardableResult
-    func destroyWebView(forTabId id: String, reapProcess: Bool = true, flushPool: Bool = false) -> Int {
-        kvoTokens.removeValue(forKey: id)?.forEach { $0.invalidate() }
-        tabLoadGeneration[id] = (tabLoadGeneration[id] ?? 0) &+ 1
-        guard let wv = webViews.removeValue(forKey: id) else { return 0 }
-        PageTranslationEngine.shared.removeWebView(wv)
-
-        let store = wv.configuration.websiteDataStore
-        if store.isPersistent {
-            JBBridgeFlushWebsiteDataStoreCookies(store)
-        }
-
+    func collectProtectedPIDs() -> [NSNumber] {
         var protectedSet: Set<pid_t> = [getpid()]
         for otherWV in webViews.values {
             for p in [
@@ -1331,13 +1515,31 @@ final class BrowserViewController: UIViewController,
                 protectedSet.insert(p)
             }
         }
-        let protectedPIDs = protectedSet.map { NSNumber(value: $0) }
+        return protectedSet.map { NSNumber(value: $0) }
+    }
+
+    func reapVictimPIDsAsync(_ victimPIDs: [NSNumber]) {
+        guard !victimPIDs.isEmpty else { return }
+        JBBridgeReapWebContentPIDsAsync(victimPIDs, collectProtectedPIDs())
+    }
+
+    func destroyWebViewCollectingVictims(forTabId id: String, flushPool: Bool = false) -> [NSNumber] {
+        kvoTokens.removeValue(forKey: id)?.forEach { $0.invalidate() }
+        downloadOnlyTabIds.remove(id)
+        pendingColdCookieReplayByTabId.removeValue(forKey: id)
+        tabLoadGeneration[id] = (tabLoadGeneration[id] ?? 0) &+ 1
+        guard let wv = webViews.removeValue(forKey: id) else { return [] }
+        PageTranslationEngine.shared.removeWebView(wv)
+
+        let store = wv.configuration.websiteDataStore
+        if store.isPersistent {
+            JBBridgeFlushWebsiteDataStoreCookies(store)
+        }
 
         wv.stopLoading()
         wv.navigationDelegate = nil
         wv.uiDelegate = nil
         wv.configuration.userContentController.removeScriptMessageHandler(forName: UserscriptManager.messageHandlerName)
-        wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.interactionMessageHandlerName)
         wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.cssFetchMessageHandlerName)
         wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.diagnosticMessageHandlerName)
         wv.configuration.userContentController.removeScriptMessageHandler(forName: PageTranslationEngine.messageHandlerName)
@@ -1346,12 +1548,53 @@ final class BrowserViewController: UIViewController,
         wv.removeFromSuperview()
 
         let shouldFlushPool = flushPool || webViews.isEmpty
+        return JBBridgeForceCloseWebViewReturningVictimPIDs(wv, shouldFlushPool)
+    }
+
+    @discardableResult
+    func destroyWebView(forTabId id: String, reapProcess: Bool = true, flushPool: Bool = false) -> Int {
         if reapProcess {
-            return Int(JBBridgeForceCloseAndReapWebView(wv, protectedPIDs, shouldFlushPool))
-        } else {
-            JBBridgeTrimWebViewMemory(wv, true, true)
-            return 0
+            let victims = destroyWebViewCollectingVictims(forTabId: id, flushPool: flushPool)
+            guard !victims.isEmpty else { return 0 }
+            let protectedPIDs = collectProtectedPIDs()
+            let protectedSet = Set(protectedPIDs.map { pid_t($0.intValue) })
+            var estimatedMB = 0
+            for num in victims {
+                let p = pid_t(num.intValue)
+                if p > 1 && !protectedSet.contains(p) {
+                    let mb = JBBridgeProcessFootprintMB(p)
+                    if mb > 0 { estimatedMB += mb }
+                }
+            }
+            JBBridgeReapWebContentPIDsAsync(victims, protectedPIDs)
+            return estimatedMB
         }
+
+        kvoTokens.removeValue(forKey: id)?.forEach { $0.invalidate() }
+        downloadOnlyTabIds.remove(id)
+        pendingColdCookieReplayByTabId.removeValue(forKey: id)
+        tabLoadGeneration[id] = (tabLoadGeneration[id] ?? 0) &+ 1
+        guard let wv = webViews.removeValue(forKey: id) else { return 0 }
+        PageTranslationEngine.shared.removeWebView(wv)
+
+        let store = wv.configuration.websiteDataStore
+        if store.isPersistent {
+            JBBridgeFlushWebsiteDataStoreCookies(store)
+        }
+
+        wv.stopLoading()
+        wv.navigationDelegate = nil
+        wv.uiDelegate = nil
+        wv.configuration.userContentController.removeScriptMessageHandler(forName: UserscriptManager.messageHandlerName)
+        wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.cssFetchMessageHandlerName)
+        wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.diagnosticMessageHandlerName)
+        wv.configuration.userContentController.removeScriptMessageHandler(forName: PageTranslationEngine.messageHandlerName)
+        wv.configuration.userContentController.removeAllUserScripts()
+        wv.configuration.userContentController.removeAllContentRuleLists()
+        wv.removeFromSuperview()
+
+        JBBridgeTrimWebViewMemory(wv, true, true)
+        return 0
     }
 
     // MARK: - Rendering Active Tab & Navigation
@@ -1389,10 +1632,16 @@ final class BrowserViewController: UIViewController,
             attachWebViewIfNeeded(existing)
             applyPageZoom(to: existing, url: existing.url ?? URL(string: tab.urlString))
         } else if keepHibernatedStandby && tab.isHibernated {
-            let snap = TabSnapshotStore.shared.image(forTabId: tab.id, isIncognito: tab.space.isIncognito)
+            let snap = TabSnapshotStore.shared.cachedImage(forTabId: tab.id, isIncognito: tab.space.isIncognito)
             let dom = JBURLHelper.displayDomain(tab.urlString)
-            dehydratedStandbyView.configure(title: tab.title, domain: dom, snapshot: snap)
+            dehydratedStandbyView.configure(tabId: tab.id, title: tab.title, domain: dom, snapshot: snap)
             dehydratedStandbyView.isHidden = false
+            if snap == nil {
+                let targetId = tab.id
+                TabSnapshotStore.shared.loadImageAsync(forTabId: targetId, isIncognito: tab.space.isIncognito) { [weak self] decoded in
+                    self?.dehydratedStandbyView.applyAsyncSnapshot(decoded, forTabId: targetId)
+                }
+            }
             if !isAddressBarManuallyLockedMinimized {
                 setAddressBarMinimized(false, animated: false)
             }
@@ -1421,7 +1670,86 @@ final class BrowserViewController: UIViewController,
         applyForegroundJetsamProtectionSoon()
     }
 
-    private func performCookieSafeLoad(_ url: URL, forTabId tid: String, on wv: WKWebView) {
+    private final class CookieWarmupState {
+        var executed = false
+        var retryCount = 0
+        var didWriteBarrier = false
+    }
+
+    private func probeCookieWarmup(
+        store: WKWebsiteDataStore,
+        tid: String,
+        gen: UInt64,
+        wv: WKWebView,
+        attempt: Int,
+        state: CookieWarmupState,
+        fireLoad: @escaping (Bool, Int, Int, Bool) -> Void
+    ) {
+        guard !state.executed else { return }
+        store.fetchDataRecords(ofTypes: [WKWebsiteDataTypeCookies]) { [weak self, weak wv] _ in
+            store.httpCookieStore.getAllCookies { cookies in
+                DispatchQueue.main.async {
+                    guard let self = self, let wv = wv, !state.executed else { return }
+                    guard self.tabLoadGeneration[tid] == gen,
+                          self.webViews[tid] === wv else {
+                        state.executed = true
+                        return
+                    }
+                    let count = self.effectiveCookieCount(in: cookies)
+                    if count > 0 {
+                        fireLoad(false, count, attempt, state.didWriteBarrier)
+                        return
+                    }
+                    // Keep polling brief (at most 1 retry): logs proved multi-round getAllCookies polling never wakes a cold iOS 16.4 session.
+                    if attempt < 1 {
+                        state.retryCount = attempt + 1
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self, weak wv] in
+                            guard let self = self, let wv = wv, !state.executed else { return }
+                            self.probeCookieWarmup(
+                                store: store,
+                                tid: tid,
+                                gen: gen,
+                                wv: wv,
+                                attempt: attempt + 1,
+                                state: state,
+                                fireLoad: fireLoad
+                            )
+                        }
+                        return
+                    }
+                    // For spaces known to hold persistent cookies, run one zero-traffic dummy write/delete barrier on .invalid
+                    // to nudge WebKit.Networking's NetworkStorageSession before falling back to first-request replay.
+                    if !state.didWriteBarrier,
+                       self.isStoreKnownToHaveCookies(store),
+                       let probeCookie = self.makeWarmupProbeCookie() {
+                        state.didWriteBarrier = true
+                        let cookieStore = store.httpCookieStore
+                        cookieStore.setCookie(probeCookie) { [weak self, weak wv] in
+                            DispatchQueue.main.async {
+                                cookieStore.delete(probeCookie) {
+                                    DispatchQueue.main.async {
+                                        guard let self = self, wv != nil, !state.executed else { return }
+                                        cookieStore.getAllCookies { postCookies in
+                                            DispatchQueue.main.async {
+                                                guard !state.executed else { return }
+                                                let afterCount = self.effectiveCookieCount(in: postCookies)
+                                                fireLoad(false, afterCount, attempt, true)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return
+                    }
+                    fireLoad(false, 0, attempt, state.didWriteBarrier)
+                }
+            }
+        }
+    }
+
+    func performCookieSafeLoad(_ url: URL, forTabId tid: String, on wv: WKWebView, allowColdZeroReplay: Bool = true) {
+        pendingColdCookieReplayByTabId.removeValue(forKey: tid)
         if url.isFileURL {
             tabLoadGeneration[tid] = (tabLoadGeneration[tid] ?? 0) &+ 1
             wv.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
@@ -1445,29 +1773,60 @@ final class BrowserViewController: UIViewController,
             return
         }
 
-        // Cold WebKit.Networking process barrier: synchronize persistent Cookies.binarycookies via IPC before first GET
-        var executed = false
-        let fireLoad: () -> Void = { [weak self, weak wv] in
-            guard let self = self, let wv = wv, !executed else { return }
-            executed = true
+        // Cold / respawned WebKit.Networking barrier: quick read + 1 retry + optional .invalid write barrier;
+        // if still 0 on a space known to hold cookies, arm a single per-tab/per-netPID replay upon 0 -> >0 hydration.
+        let startUptime = ProcessInfo.processInfo.systemUptime
+        let state = CookieWarmupState()
+
+        let fireLoad: (Bool, Int, Int, Bool) -> Void = { [weak self, weak wv] timedOut, cookieCount, retries, usedBarrier in
+            guard let self = self, let wv = wv, !state.executed else { return }
+            state.executed = true
             guard self.tabLoadGeneration[tid] == gen,
                   self.webViews[tid] === wv else {
                 return
             }
             let liveNet = JBBridgeWebViewNetworkingPID(wv)
-            if liveNet > 0 {
+            if cookieCount > 0 {
+                self.markStoreKnownToHaveCookies(store)
+            }
+            let knownHasCookies = self.isStoreKnownToHaveCookies(store)
+            if !timedOut && liveNet > 0 && (cookieCount > 0 || !knownHasCookies) {
                 self.warmedStoreNetPIDs[storeKey] = liveNet
             }
+            let scheme = url.scheme?.lowercased() ?? ""
+            let isHTTP = (scheme == "http" || scheme == "https")
+            let notYetReplayed = (liveNet <= 0) || (self.coldCookieReplayedNetPIDByTabId[tid] != liveNet)
+            let armedReplay = allowColdZeroReplay && isHTTP && cookieCount <= 0 && knownHasCookies && notYetReplayed
+            if armedReplay {
+                self.pendingColdCookieReplayByTabId[tid] = PendingColdCookieReplay(
+                    originalURL: url,
+                    storeKey: storeKey,
+                    netPID: liveNet,
+                    loadGeneration: gen
+                )
+            }
+            let elapsedMs = Int(((ProcessInfo.processInfo.systemUptime - startUptime) * 1000.0).rounded())
+            let hostLabel = JBURLHelper.hostKey(url.absoluteString)
+            let barrierTag = usedBarrier ? " barrier=1" : ""
+            let replayTag = armedReplay ? " replayArmed=1" : ""
+            JBLog(
+                "COOKIE",
+                "Warm-up \(timedOut ? "timeout" : "ready") ms=\(elapsedMs) cookies=\(cookieCount) retries=\(retries)\(barrierTag)\(replayTag) netPID=\(liveNet) host=\(hostLabel.isEmpty ? "-" : hostLabel)"
+            )
             wv.load(req)
         }
 
-        store.httpCookieStore.getAllCookies { _ in
-            DispatchQueue.main.async {
-                fireLoad()
-            }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            fireLoad()
+        probeCookieWarmup(
+            store: store,
+            tid: tid,
+            gen: gen,
+            wv: wv,
+            attempt: 0,
+            state: state,
+            fireLoad: fireLoad
+        )
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            fireLoad(true, -1, state.retryCount, state.didWriteBarrier)
         }
     }
 
@@ -1502,6 +1861,7 @@ final class BrowserViewController: UIViewController,
 
         startPageView.isHidden = true
         let tab = config.tabs[idx]
+        downloadOnlyTabIds.remove(tab.id)
         let wv = webViews[tab.id] ?? buildWebView(for: tab)
         attachWebViewIfNeeded(wv)
         let enforceLockdown = shouldEnforceLockdown(forURL: url.absoluteString)
@@ -1525,6 +1885,9 @@ final class BrowserViewController: UIViewController,
     func syncTabMetadata(from webView: WKWebView) {
         guard let (tid, _) = webViews.first(where: { $0.value === webView }),
               let idx = config.tabs.firstIndex(where: { $0.id == tid }) else { return }
+        if downloadOnlyTabIds.contains(tid) {
+            return
+        }
         if let u = webView.url?.absoluteString {
             let clean = JBURLHelper.sanitizePersistedURL(u)
             if !clean.isEmpty {
@@ -1549,7 +1912,8 @@ final class BrowserViewController: UIViewController,
                 canGoForward: false,
                 isLoading: false,
                 progress: 0,
-                tabCount: max(1, spaceTabs.count)
+                tabCount: max(1, spaceTabs.count),
+                hasActiveDownloads: DownloadManager.shared.hasActiveDownloads
             )
             return
         }
@@ -1578,7 +1942,8 @@ final class BrowserViewController: UIViewController,
             translateMode: activeMode,
             translateProvider: config.effectiveTranslateProvider,
             isLockdownActive: isLockdownActive,
-            hasCustomSitePolicy: hasCustomSitePolicy
+            hasCustomSitePolicy: hasCustomSitePolicy,
+            hasActiveDownloads: DownloadManager.shared.hasActiveDownloads
         )
     }
 
@@ -1739,11 +2104,9 @@ final class BrowserViewController: UIViewController,
            let wv = webViews[cur.id],
            wv.window != nil,
            wv.bounds.width > 20,
-           wv.bounds.height > 20 {
-            let renderer = UIGraphicsImageRenderer(bounds: wv.bounds)
-            let snap = renderer.image { _ in
-                wv.drawHierarchy(in: wv.bounds, afterScreenUpdates: false)
-            }
+           wv.bounds.height > 20,
+           !TabSnapshotStore.shared.hasFreshSnapshot(forTabId: cur.id, isIncognito: cur.space.isIncognito, maxAge: 2.5),
+           let snap = TabSnapshotStore.captureDownsampledImage(from: wv) {
             TabSnapshotStore.shared.store(image: snap, forTabId: cur.id, isIncognito: cur.space.isIncognito)
         }
         config.save()
@@ -1760,7 +2123,14 @@ final class BrowserViewController: UIViewController,
         }
         sheet.snapshotProvider = { tab in
             guard !tab.isStartPage else { return nil }
-            return TabSnapshotStore.shared.image(forTabId: tab.id, isIncognito: tab.space.isIncognito)
+            return TabSnapshotStore.shared.cachedImage(forTabId: tab.id, isIncognito: tab.space.isIncognito)
+        }
+        sheet.asyncSnapshotLoader = { tab, done in
+            guard !tab.isStartPage else {
+                done(nil)
+                return
+            }
+            TabSnapshotStore.shared.loadImageAsync(forTabId: tab.id, isIncognito: tab.space.isIncognito, completion: done)
         }
         sheet.sourceViewportProvider = { [weak self] in
             guard let self = self, let win = self.view.window else { return (.zero, nil) }
@@ -1839,10 +2209,12 @@ final class BrowserViewController: UIViewController,
         sheet.onCloseAllUnpinnedInSpace = { [weak self] space in
             guard let self = self else { return }
             let victims = self.config.tabs.filter { $0.space == space && !$0.isPinned }
+            var victimPIDs: [NSNumber] = []
             for v in victims {
                 TabSnapshotStore.shared.remove(forTabId: v.id)
-                self.destroyWebView(forTabId: v.id)
+                victimPIDs.append(contentsOf: self.destroyWebViewCollectingVictims(forTabId: v.id))
             }
+            self.reapVictimPIDsAsync(victimPIDs)
             self.config.tabs.removeAll { $0.space == space && !$0.isPinned }
             self.ensureValidSelection(in: space)
             self.config.save()
@@ -1863,9 +2235,11 @@ final class BrowserViewController: UIViewController,
 
     private func wipeIncognitoSpace() {
         let incTabs = config.tabs.filter { $0.space == .incognito }
+        var victimPIDs: [NSNumber] = []
         for t in incTabs {
-            destroyWebView(forTabId: t.id)
+            victimPIDs.append(contentsOf: destroyWebViewCollectingVictims(forTabId: t.id))
         }
+        reapVictimPIDsAsync(victimPIDs)
         TabSnapshotStore.shared.clearIncognito()
         config.tabs.removeAll { $0.space == .incognito }
         config.selectedTabIdsBySpace.removeValue(forKey: BrowserSpace.incognito.rawValue)
@@ -2082,32 +2456,55 @@ final class BrowserViewController: UIViewController,
     func presentGlobalSettings() {
         let model = BrowserSettingsBridgeModel(
             config: config,
-            unlockedWebKitCount: unlockedWebKitFeaturesCount
+            unlockedWebKitCount: unlockedWebKitFeaturesCount,
+            initialWhitelistedDomains: Array(lockdownWhitelistedDomains).sorted(),
+            initialSystemLockdownOn: systemLockdownEnabled,
+            initialBypassMarkerFound: lockdownAppBypassIgnored
         )
         model.onApplyConfig = { [weak self] updated in
             guard let self = self else { return }
-            let barChanged = (self.config.addressBarPosition != updated.addressBarPosition)
-            let lockdownPolicyChanged = (self.config.lockdownGlobalPolicy != updated.lockdownGlobalPolicy)
-            let transModeChanged = (self.config.effectiveTranslateDisplayMode != updated.effectiveTranslateDisplayMode)
-            let bgGuardDisabledNow = (self.config.jetsamBgGuardEnabled && !updated.jetsamBgGuardEnabled)
+            let prev = self.config
+            let barChanged = (prev.addressBarPosition != updated.addressBarPosition)
+            let autoMinChanged = (prev.autoMinimizeBarOnScroll != updated.autoMinimizeBarOnScroll)
+            let appearanceChanged = (prev.appearanceMode != updated.appearanceMode)
+            let logLevelChanged = (prev.effectiveLogLevel != updated.effectiveLogLevel)
+            let lockdownPolicyChanged = (prev.lockdownGlobalPolicy != updated.lockdownGlobalPolicy)
+            let customWhitelistChanged = (prev.effectiveCustomWhitelist != updated.effectiveCustomWhitelist)
+            let rulesChanged = (prev.webCompatEnabled != updated.webCompatEnabled)
+                || (prev.domPurifierEnabled != updated.domPurifierEnabled)
+                || (prev.userscriptsEnabled != updated.userscriptsEnabled)
+                || logLevelChanged
+                || (prev.siteOverrides != updated.siteOverrides)
+            let transModeChanged = (prev.effectiveTranslateDisplayMode != updated.effectiveTranslateDisplayMode)
+            let bgGuardDisabledNow = (prev.jetsamBgGuardEnabled && !updated.jetsamBgGuardEnabled)
             self.config = updated
-            self.webScrollPanObserver?.isEnabled = updated.autoMinimizeBarOnScroll
+            if autoMinChanged {
+                self.webScrollPanObserver?.isEnabled = updated.autoMinimizeBarOnScroll
+            }
             if bgGuardDisabledNow {
                 self.releaseJetsamFloorAsync()
             }
-            JBLogger.shared.setLevel(updated.effectiveLogLevel)
-            self.applyAppearanceStyle()
-            self.syncGlobalLockdownPolicy()
-            if updated.addressBarPosition != .bottom {
+            if logLevelChanged {
+                JBLogger.shared.setLevel(updated.effectiveLogLevel)
+            }
+            if appearanceChanged {
+                self.applyAppearanceStyle()
+            }
+            if lockdownPolicyChanged || customWhitelistChanged {
+                self.syncGlobalLockdownPolicy(refreshSystemDomains: false)
+            }
+            if barChanged && updated.addressBarPosition != .bottom {
                 self.isAddressBarManuallyLockedMinimized = false
                 self.setAddressBarMinimized(false, animated: true)
-            } else if !updated.autoMinimizeBarOnScroll && !self.isAddressBarManuallyLockedMinimized {
+            } else if autoMinChanged && !updated.autoMinimizeBarOnScroll && !self.isAddressBarManuallyLockedMinimized {
                 self.setAddressBarMinimized(false, animated: true)
             }
             if barChanged {
                 self.rebuildDynamicViewportConstraints(animated: true)
             }
-            self.refreshRuleListsOnLiveWebViews()
+            if rulesChanged {
+                self.refreshRuleListsOnLiveWebViews()
+            }
             if lockdownPolicyChanged, let wv = self.currentWebView {
                 let locked = self.shouldEnforceLockdown(forURL: wv.url?.absoluteString ?? self.currentTab?.urlString)
                 JBBridgeApplyWebpageLockdownPreference(wv.configuration.defaultWebpagePreferences, locked)
@@ -2123,11 +2520,16 @@ final class BrowserViewController: UIViewController,
                     self?.refreshAddressBarState()
                 }
             }
-            self.refreshAddressBarState()
+            if barChanged || lockdownPolicyChanged || customWhitelistChanged || rulesChanged || transModeChanged {
+                self.refreshAddressBarState()
+            }
         }
         model.onLockdownWhitelistChanged = { [weak self] in
             guard let self = self else { return }
-            self.syncGlobalLockdownPolicy()
+            self.cachedSystemLockdownDomains = Set(
+                UserDefaults.standard.stringArray(forKey: BrowserViewController.cachedSystemLockdownDomainsKey) ?? []
+            )
+            self.syncGlobalLockdownPolicy(refreshSystemDomains: false)
             if let wv = self.currentWebView {
                 let locked = self.shouldEnforceLockdown(forURL: wv.url?.absoluteString ?? self.currentTab?.urlString)
                 JBBridgeApplyWebpageLockdownPreference(wv.configuration.defaultWebpagePreferences, locked)
@@ -2165,11 +2567,14 @@ final class BrowserViewController: UIViewController,
         }
         model.onPurgePersonaSpace = { [weak self] space in
             guard let self = self, let uuid = space.isolatedUUIDString else { return }
+            var victimPIDs: [NSNumber] = []
             for t in self.config.tabs where t.space == space {
-                self.destroyWebView(forTabId: t.id)
+                victimPIDs.append(contentsOf: self.destroyWebViewCollectingVictims(forTabId: t.id))
             }
+            self.reapVictimPIDsAsync(victimPIDs)
             self.config.tabs.removeAll { $0.space == space }
             let live = (space == .persona1) ? self.persona1DataStore : self.persona2DataStore
+            self.clearStoreKnownCookieState(for: space, store: live)
             JBBridgePurgeIsolatedDataStore(uuid, JBStoragePaths.isolatedStoresFallbackDir, live)
             if space == .persona1 { self.persona1DataStore = nil }
             if space == .persona2 { self.persona2DataStore = nil }
@@ -2238,12 +2643,22 @@ final class BrowserViewController: UIViewController,
     }
 
     func presentSystemShare(items: [Any]) {
+        var presenter: UIViewController = self
+        while let presented = presenter.presentedViewController, !presented.isBeingDismissed {
+            presenter = presented
+        }
         let act = UIActivityViewController(activityItems: items, applicationActivities: nil)
         if let pop = act.popoverPresentationController {
-            pop.sourceView = addressBar
-            pop.sourceRect = addressBar.bounds
+            if presenter === self {
+                pop.sourceView = addressBar
+                pop.sourceRect = addressBar.bounds
+            } else {
+                pop.sourceView = presenter.view
+                pop.sourceRect = CGRect(x: presenter.view.bounds.midX, y: 64, width: 1, height: 1)
+                pop.permittedArrowDirections = []
+            }
         }
-        present(act, animated: true)
+        presenter.present(act, animated: true)
     }
 
     func promptAndInstallUserscript(from url: URL) {

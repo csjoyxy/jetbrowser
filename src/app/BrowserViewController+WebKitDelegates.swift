@@ -277,6 +277,16 @@ extension BrowserViewController:
         if navigationAction.navigationType == .linkActivated {
             lastUserTouchTime = Date().timeIntervalSince1970
         }
+        if navigationAction.targetFrame?.isMainFrame ?? true {
+            switch navigationAction.navigationType {
+            case .linkActivated, .formSubmitted, .backForward, .reload, .formResubmitted:
+                if let (tid, _) = webViews.first(where: { $0.value === webView }) {
+                    pendingColdCookieReplayByTabId.removeValue(forKey: tid)
+                }
+            default:
+                break
+            }
+        }
 
         if let url = navigationAction.request.url {
             let scheme = url.scheme?.lowercased() ?? ""
@@ -360,6 +370,7 @@ extension BrowserViewController:
               let idx = config.tabs.firstIndex(where: { $0.id == tid }) else {
             return
         }
+        pendingColdCookieReplayByTabId.removeValue(forKey: tid)
         if let committed = webView.backForwardList.currentItem {
             let committedURL = JBURLHelper.sanitizePersistedURL(committed.url.absoluteString)
             if !committedURL.isEmpty {
@@ -745,6 +756,87 @@ extension BrowserViewController:
         )
     }
 
+    private func checkAndReplayColdZeroCookieNavigationIfNeeded(for webView: WKWebView, stage: String) {
+        guard let (tid, _) = webViews.first(where: { $0.value === webView }),
+              var pending = pendingColdCookieReplayByTabId[tid] else {
+            return
+        }
+        let store = webView.configuration.websiteDataStore
+        let storeKey = ObjectIdentifier(store)
+        guard store.isPersistent,
+              storeKey == pending.storeKey,
+              tabLoadGeneration[tid] == pending.loadGeneration else {
+            pendingColdCookieReplayByTabId.removeValue(forKey: tid)
+            return
+        }
+        if pending.checking {
+            if stage == "finish" {
+                pending.recheckOnFinish = true
+                pendingColdCookieReplayByTabId[tid] = pending
+            }
+            return
+        }
+        pending.checking = true
+        pendingColdCookieReplayByTabId[tid] = pending
+        let expectedGen = pending.loadGeneration
+        store.httpCookieStore.getAllCookies { [weak self, weak webView] cookies in
+            DispatchQueue.main.async {
+                guard let self = self,
+                      let webView = webView,
+                      var current = self.pendingColdCookieReplayByTabId[tid],
+                      current.loadGeneration == expectedGen,
+                      self.webViews[tid] === webView,
+                      self.tabLoadGeneration[tid] == expectedGen else {
+                    return
+                }
+                let count = self.effectiveCookieCount(in: cookies)
+                let liveNet = JBBridgeWebViewNetworkingPID(webView)
+                if count > 0 {
+                    self.markStoreKnownToHaveCookies(store)
+                    if liveNet > 0 {
+                        self.warmedStoreNetPIDs[current.storeKey] = liveNet
+                    }
+                    self.pendingColdCookieReplayByTabId.removeValue(forKey: tid)
+                    let alreadyReplayed = (liveNet > 0 && self.coldCookieReplayedNetPIDByTabId[tid] == liveNet)
+                    if !alreadyReplayed {
+                        if liveNet > 0 {
+                            self.coldCookieReplayedNetPIDByTabId[tid] = liveNet
+                        }
+                        if let idx = self.config.tabs.firstIndex(where: { $0.id == tid }) {
+                            let cleanOrig = JBURLHelper.sanitizePersistedURL(current.originalURL.absoluteString)
+                            if !cleanOrig.isEmpty {
+                                self.config.tabs[idx].urlString = cleanOrig
+                            }
+                        }
+                        let hostLabel = JBURLHelper.hostKey(current.originalURL.absoluteString)
+                        JBLog(
+                            "COOKIE",
+                            "Hydrated 0->\(count) at \(stage) netPID=\(liveNet) -> replaying original host=\(hostLabel.isEmpty ? "-" : hostLabel)"
+                        )
+                        webView.stopLoading()
+                        self.performCookieSafeLoad(current.originalURL, forTabId: tid, on: webView, allowColdZeroReplay: false)
+                    }
+                    return
+                }
+                if current.recheckOnFinish && stage != "finish" {
+                    current.checking = false
+                    current.recheckOnFinish = false
+                    self.pendingColdCookieReplayByTabId[tid] = current
+                    self.checkAndReplayColdZeroCookieNavigationIfNeeded(for: webView, stage: "finish")
+                } else if stage == "finish" {
+                    self.pendingColdCookieReplayByTabId.removeValue(forKey: tid)
+                } else {
+                    current.checking = false
+                    self.pendingColdCookieReplayByTabId[tid] = current
+                }
+            }
+        }
+    }
+
+    func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+        checkAndReplayColdZeroCookieNavigationIfNeeded(for: webView, stage: "redirect")
+    }
+
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         UserscriptManager.shared.resetMenuCommands(for: webView)
         PageTranslationEngine.shared.resetState(for: webView)
@@ -774,15 +866,16 @@ extension BrowserViewController:
             store.httpCookieStore.getAllCookies { [weak self] cookies in
                 DispatchQueue.main.async {
                     guard let self = self else { return }
-                    if !cookies.isEmpty {
-                        self.storesKnownWithCookies.insert(storeKey)
+                    if self.effectiveCookieCount(in: cookies) > 0 {
+                        self.markStoreKnownToHaveCookies(store)
                         self.warmedStoreNetPIDs[storeKey] = netPID
-                    } else if !self.storesKnownWithCookies.contains(storeKey) {
+                    } else if !self.isStoreKnownToHaveCookies(store) {
                         self.warmedStoreNetPIDs[storeKey] = netPID
                     }
                 }
             }
         }
+        checkAndReplayColdZeroCookieNavigationIfNeeded(for: webView, stage: "finish")
         var finishedTabKeepAliveLocked = false
         if let (tid, _) = webViews.first(where: { $0.value === webView }),
            let idx = config.tabs.firstIndex(where: { $0.id == tid }) {
@@ -883,6 +976,9 @@ setTimeout(function() {
             return
         }
 
+        if let tid = currentTab?.id {
+            pendingColdCookieReplayByTabId.removeValue(forKey: tid)
+        }
         errorOverlay.configure(error: error, failedURL: failedURL)
         errorOverlay.isHidden = false
         refreshAddressBarState()

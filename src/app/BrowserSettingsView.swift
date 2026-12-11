@@ -700,8 +700,15 @@ private struct EngineAndCompatSettingsView: View {
                 Toggle("注入 ES2023~ES2026 标准兼容层", isOn: $model.config.webCompatEnabled)
                     .onChange(of: model.config.webCompatEnabled) { _ in model.commitChange() }
 
-                Toggle("解锁 WebKit 隐藏现代实验特性", isOn: $model.config.unlockExperimentalWebKit)
-                    .onChange(of: model.config.unlockExperimentalWebKit) { _ in model.commitChange() }
+                Toggle(isOn: $model.config.unlockExperimentalWebKit) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("解锁 WebKit 隐藏现代实验特性")
+                        Text("修改后需关闭并重开标签页，或重启 App 生效")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .onChange(of: model.config.unlockExperimentalWebKit) { _ in model.commitChange() }
 
                 HStack {
                     Text("已解锁底层 WebKit 特性数")

@@ -407,7 +407,7 @@ extension BrowserViewController {
             }
         }
 
-        // Proactive 4GB RAM watermark guard (reuses 60s timer, zero extra wakeups)
+        // Proactive 4GB RAM background-tab cap guard (reuses 60s timer; avoid trimming while active)
         if UIApplication.shared.applicationState == .active && !webViews.isEmpty {
             defer {
                 if hasOffscreenLiveLockedTabs() {
@@ -438,12 +438,6 @@ extension BrowserViewController {
                 config.save()
                 reapVictimPIDsAsync(victimPIDs)
                 JBBridgeReleaseHostMemory()
-                return
-            }
-
-            let totalMB = currentTotalFootprintMB()
-            if totalMB >= 720 && (now - lastAutoTrimAt) >= 180.0 {
-                performLosslessMemoryTrim(deep: false, reason: "proactive_watermark", showToast: false)
             }
             return
         }
@@ -729,6 +723,10 @@ extension BrowserViewController {
 
         JBLog("MEMORY", "Lossless trim mode=\(mode) reason=\(reason) beforeMB=\(beforeMB) liveWV=\(liveWebViews.count)")
 
+        if UIApplication.shared.applicationState == .active && reason != "enter_bg" && hasOffscreenLiveLockedTabs() {
+            applyForegroundJetsamProtectionSoon()
+        }
+
         if showToast {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                 guard let self = self else { return }
@@ -840,19 +838,16 @@ extension BrowserViewController {
             wv.removeFromSuperview()
         }
 
-        let now = Date().timeIntervalSince1970
-        if !webViews.isEmpty && (now - lastAutoTrimAt) >= 180.0 {
-            performLosslessMemoryTrim(deep: false, reason: "enter_bg", showToast: false)
-        } else {
-            trimJSRetainedMemory(on: Array(webViews.values))
-            JBBridgeReleaseMallocPressure()
-        }
-
         let globalGuard = config.jetsamBgGuardEnabled
         let hasLocked = hasLiveBackgroundLockedTabs()
         guard globalGuard || hasLocked else {
             releaseJetsamFloorAsync(preserveLockedTabs: false)
             return
+        }
+
+        let now = Date().timeIntervalSince1970
+        if !webViews.isEmpty && (now - lastAutoTrimAt) >= 180.0 {
+            performLosslessMemoryTrim(deep: false, reason: "enter_bg", showToast: false)
         }
         bgEpochCounter &+= 1
         BrowserViewController.foregroundJetsamWaveGen &+= 1

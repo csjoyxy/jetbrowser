@@ -411,6 +411,8 @@ final class BrowserViewController: UIViewController,
     var recentCrashByTabId: [String: (count: Int, lastAt: TimeInterval)] = [:]
     var bgTerminatedActiveTabId: String? = nil
     var lastWebErrorRecord: WebErrorDedupRecord? = nil
+    var inFlightSiteDataClearKeys: Set<String> = []
+    var isRepairingCurrentSite: Bool = false
     struct PendingColdCookieReplay {
         let originalURL: URL
         let storeKey: ObjectIdentifier
@@ -451,6 +453,8 @@ final class BrowserViewController: UIViewController,
     private var panAnchorY: CGFloat = 0
     var bgEpochCounter: UInt = 1
     var lastDidFinishJetsamApplyAt: TimeInterval = 0
+    var lastForegroundJetsamApplyAt: TimeInterval = 0
+    var lastForegroundJetsamPIDSpecs: [String] = []
     var lastAutoTrimAt: TimeInterval = 0
     var lastDeepTrimAt: TimeInterval = 0
     var idleDehydrateTimer: Timer?

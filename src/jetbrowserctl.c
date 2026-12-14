@@ -94,6 +94,7 @@ extern int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer);
 #define MEMORYSTATUS_MEMLIMIT_ATTR_FATAL     0x1
 
 #define JB_BAND_BACKGROUND   30
+#define JB_BAND_OVER_MEM_CAP 40
 #define JB_BAND_MAX_PROTECT  95
 #define JB_BAND_FOREGROUND   100
 #define JB_BAND_MAX_WEBCONTENT 92
@@ -235,7 +236,7 @@ static void set_elevated_inactive_floor(pid_t pid, int enable) {
     (void)memorystatus_control(cmd, (int32_t)pid, 1, NULL, 0);
 }
 
-static void ensure_memlimits(pid_t pid, jb_target_kind_t kind, int32_t max_mb, int over_mem, int is_foreground) {
+static void ensure_memlimits(pid_t pid, jb_target_kind_t kind, int32_t max_mb, int over_mem) {
     memorystatus_memlimit_properties_t mm;
     memset(&mm, 0, sizeof(mm));
     if (memorystatus_control(MEMORYSTATUS_CMD_GET_MEMLIMIT_PROPERTIES,
@@ -256,21 +257,15 @@ static void ensure_memlimits(pid_t pid, jb_target_kind_t kind, int32_t max_mb, i
     }
 
     int32_t target_inactive;
-    if (!is_foreground && over_mem) {
-        target_inactive = max_mb;
-    } else if (kind == JB_TARGET_WEBCONTENT) {
+    if (kind == JB_TARGET_WEBCONTENT) {
         target_inactive = max_mb + 160;
     } else {
         target_inactive = (max_mb > 512) ? max_mb : 512;
     }
 
+    // Never shrink memlimit_inactive down to max_mb when over_mem, otherwise XNU immediately kills the tab
     int need_active_raise = (mm.memlimit_active > 0 && mm.memlimit_active < target_active);
-    int need_inactive_change;
-    if (!is_foreground && over_mem) {
-        need_inactive_change = (mm.memlimit_inactive != target_inactive);
-    } else {
-        need_inactive_change = (mm.memlimit_inactive > 0 && mm.memlimit_inactive < target_inactive);
-    }
+    int need_inactive_change = (!over_mem && mm.memlimit_inactive > 0 && mm.memlimit_inactive < target_inactive);
 
     if (!active_fatal && !inactive_fatal && !need_active_raise && !need_inactive_change) {
         return;
@@ -541,7 +536,7 @@ static void apply_protection_batch(int default_band, int max_mb, int pid_argc, c
         int over_mem = (kind == JB_TARGET_WEBCONTENT && fp > (uint64_t)max_mb) ? 1 : 0;
         int is_fg = (cur >= JB_BAND_FOREGROUND) ? 1 : 0;
 
-        ensure_memlimits(pid, kind, max_mb, over_mem, is_fg);
+        ensure_memlimits(pid, kind, max_mb, over_mem);
 
         if (is_fg) {
             set_elevated_inactive_floor(pid, 0);
@@ -554,10 +549,14 @@ static void apply_protection_batch(int default_band, int max_mb, int pid_argc, c
         }
 
         if (over_mem) {
+            // Stop lifting over-cap tabs to protected band; step down only if previously boosted above 40
             int32_t after = cur;
-            if (set_priority_band(pid, JB_BAND_BACKGROUND, 0) == 0) {
-                after = JB_BAND_BACKGROUND;
-                (void)read_priority(pid, &after);
+            set_elevated_inactive_floor(pid, 0);
+            if (cur > JB_BAND_OVER_MEM_CAP) {
+                if (set_priority_band(pid, JB_BAND_OVER_MEM_CAP, 0) == 0) {
+                    after = JB_BAND_OVER_MEM_CAP;
+                    (void)read_priority(pid, &after);
+                }
             }
             if (!quiet) {
                 printf("OVER_MEM pid=%d before=%d after=%d fp=%llu max=%d\n",
@@ -1488,7 +1487,8 @@ int main(int argc, char *argv[]) {
 #ifdef JB_TEST_BUILD
         const int wave_delays[] = { 0, 1, 1 };
 #else
-        const int wave_delays[] = { 0, 2, 4, 8, 12, 12, 17 };
+        // Cumulative offsets: 2s, 5s, 9s, 14s, 20s, 28s, 40s, 55s (skips wasted 0s FG wave, denser in 6-28s)
+        const int wave_delays[] = { 2, 3, 4, 5, 6, 8, 12, 15 };
 #endif
         int num_waves = (int)(sizeof(wave_delays) / sizeof(wave_delays[0]));
         int completed_waves = 0;

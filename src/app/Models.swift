@@ -799,7 +799,7 @@ struct BrowserConfig: Codable {
             }
             maxWebContentDefaultV017Applied = true
         }
-        maxWebContentMB = min(900, max(200, maxWebContentMB))
+        maxWebContentMB = min(1200, max(200, maxWebContentMB))
         if activeSpace == .incognito {
             activeSpace = .standard
         }

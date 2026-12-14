@@ -119,15 +119,18 @@ extension BrowserViewController:
             let msg = (dict["msg"] as? String) ?? ""
             let now = Date().timeIntervalSince1970
 
+            let staleWindow: TimeInterval = 300.0
+
             if var prev = lastWebErrorRecord {
+                let age = now - prev.timestamp
                 let sameError = (prev.host == host && prev.kind == kind && prev.msg == msg)
-                if sameError && (now - prev.timestamp) <= 10.0 {
+                if sameError && age <= 10.0 {
                     prev.suppressedCount += 1
                     lastWebErrorRecord = prev
                     return
                 }
                 if sameError {
-                    let suffix = prev.suppressedCount > 0 ? " suppressed=\(prev.suppressedCount)" : ""
+                    let suffix = (prev.suppressedCount > 0 && age <= staleWindow) ? " suppressed=\(prev.suppressedCount)" : ""
                     JBLogVerbose("WEB-ERR", "host=\(host) kind=\(kind) src=\(src):\(line):\(col) msg=\(msg)\(suffix)")
                     lastWebErrorRecord = WebErrorDedupRecord(
                         host: host,
@@ -141,10 +144,11 @@ extension BrowserViewController:
                     )
                     return
                 }
-                if prev.suppressedCount > 0 {
+                if prev.suppressedCount > 0 && age <= staleWindow {
+                    let ageSuffix = age > 15.0 ? " age=\(Int(age))s" : ""
                     JBLogVerbose(
                         "WEB-ERR",
-                        "host=\(prev.host) kind=\(prev.kind) src=\(prev.src):\(prev.line):\(prev.col) msg=\(prev.msg) suppressed=\(prev.suppressedCount)"
+                        "host=\(prev.host) kind=\(prev.kind) src=\(prev.src):\(prev.line):\(prev.col) msg=\(prev.msg) suppressed=\(prev.suppressedCount)\(ageSuffix)"
                     )
                 }
             }
@@ -907,11 +911,17 @@ setTimeout(function() {
             self?.refreshAddressBarState()
         }
         if webView === currentWebView {
-            lastDidFinishJetsamApplyAt = Date().timeIntervalSince1970
-            applyForegroundJetsamProtectionSoon()
+            let now = Date().timeIntervalSince1970
+            let currentSpecs = collectActivePIDSpecs(includeCurrentTab: config.jetsamBgGuardEnabled)
+            let pidsChanged = (currentSpecs != lastForegroundJetsamPIDSpecs)
+            let cooldown: TimeInterval = hasOffscreenLiveLockedTabs() ? 6.0 : 20.0
+            if pidsChanged || (now - lastDidFinishJetsamApplyAt) >= cooldown {
+                lastDidFinishJetsamApplyAt = now
+                applyForegroundJetsamProtectionSoon()
+            }
         } else if finishedTabKeepAliveLocked || hasLiveBackgroundLockedTabs() {
             let now = Date().timeIntervalSince1970
-            if (now - lastDidFinishJetsamApplyAt) >= 5.0 {
+            if (now - lastDidFinishJetsamApplyAt) >= 8.0 {
                 lastDidFinishJetsamApplyAt = now
                 applyForegroundJetsamProtectionSoon()
             }

@@ -918,7 +918,7 @@ private struct MemoryAndPowerSettingsView: View {
                 Stepper(
                     "单网页软内存上限：\(model.config.maxWebContentMB) MB",
                     value: $model.config.maxWebContentMB,
-                    in: 300...750,
+                    in: 300...1200,
                     step: 50
                 )
                 .onChange(of: model.config.maxWebContentMB) { _ in model.commitChange() }

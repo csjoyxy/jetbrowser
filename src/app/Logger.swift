@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 enum JBStoragePaths {
     static let preferredTrollStoreDir = "/var/mobile/Library/JetBrowser"
@@ -179,12 +180,28 @@ final class JBLogger {
                 .replacingOccurrences(of: "\r", with: " ")
                 .replacingOccurrences(of: "\n", with: " ⏎ ")
             let line = "\(ts) [\(tag)] \(cleanMsg)\n"
-            guard let data = line.data(using: .utf8) else { return }
+            guard let data = line.data(using: .utf8), !data.isEmpty else { return }
 
-            if let fh = FileHandle(forWritingAtPath: path) {
-                defer { try? fh.close() }
-                _ = try? fh.seekToEnd()
-                try? fh.write(contentsOf: data)
+            // Use POSIX O_APPEND so concurrent writes from detached jetbrowserctl --bg-guard never clobber lines
+            let fd = path.withCString { cPath in
+                Darwin.open(cPath, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, mode_t(0o644))
+            }
+            if fd >= 0 {
+                defer { Darwin.close(fd) }
+                data.withUnsafeBytes { rawBuf in
+                    guard let base = rawBuf.baseAddress, rawBuf.count > 0 else { return }
+                    var offset = 0
+                    while offset < rawBuf.count {
+                        let written = Darwin.write(fd, base.advanced(by: offset), rawBuf.count - offset)
+                        if written > 0 {
+                            offset += written
+                        } else if written < 0 && errno == EINTR {
+                            continue
+                        } else {
+                            break
+                        }
+                    }
+                }
             }
         }
     }

@@ -502,10 +502,37 @@ extension BrowserViewController {
         return config.tabs.contains { $0.id != activeId && $0.keepAliveLocked && webViews[$0.id] != nil }
     }
 
+    private static func hasInterestingJetsamChange(in output: String, rc: Int32) -> Bool {
+        if rc != 0 { return true }
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if line.hasPrefix("OVER_MEM") || line.hasPrefix("ERR") || line.hasPrefix("GONE") {
+                return true
+            }
+            if line.hasPrefix("OK ") {
+                let parts = line.split(separator: " ")
+                var beforeVal: String? = nil
+                var afterVal: String? = nil
+                for p in parts {
+                    if p.hasPrefix("before=") {
+                        beforeVal = String(p.dropFirst("before=".count))
+                    } else if p.hasPrefix("after=") {
+                        afterVal = String(p.dropFirst("after=".count))
+                    }
+                }
+                if let b = beforeVal, let a = afterVal, b != a {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private func runForegroundJetsamApply(reason: String) {
         let globalGuard = config.jetsamBgGuardEnabled
         let hasLocked = hasLiveBackgroundLockedTabs()
-        guard UIApplication.shared.applicationState == .active,
+        guard UIApplication.shared.applicationState != .background,
               globalGuard || hasLocked else {
             return
         }
@@ -513,21 +540,36 @@ extension BrowserViewController {
         let maxMB = config.maxWebContentMB
         let specs = collectActivePIDSpecs(includeCurrentTab: globalGuard)
         guard !specs.isEmpty else { return }
+
+        let now = Date().timeIntervalSince1970
+        if reason == "idle_tick" && (now - lastForegroundJetsamApplyAt) < 15.0 {
+            return
+        }
+        if specs == lastForegroundJetsamPIDSpecs && (now - lastForegroundJetsamApplyAt) < 1.2 {
+            return
+        }
+        lastForegroundJetsamApplyAt = now
+        lastForegroundJetsamPIDSpecs = specs
+
         let modeLabel = globalGuard ? "global" : "locked_only"
         BrowserViewController.jetsamCtlQueue.async {
             var args = ["--apply", "\(band)", "\(maxMB)"]
             args.append(contentsOf: specs)
             var rc: Int32 = -1
             let out = JBBridgeRunJetBrowserCtl(args, &rc)
-            let compact = out
-                .components(separatedBy: .newlines)
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty }
-                .joined(separator: " | ")
-            JBLogVerbose(
-                "JETSAM",
-                "fg --apply reason=\(reason) mode=\(modeLabel) band=\(band) maxMB=\(maxMB) rc=\(rc) \(compact.isEmpty ? "(empty)" : compact)"
-            )
+            let shouldLog = (reason != "idle_tick")
+                || BrowserViewController.hasInterestingJetsamChange(in: out, rc: rc)
+            if shouldLog {
+                let compact = out
+                    .components(separatedBy: .newlines)
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " | ")
+                JBLogVerbose(
+                    "JETSAM",
+                    "fg --apply reason=\(reason) mode=\(modeLabel) band=\(band) maxMB=\(maxMB) rc=\(rc) \(compact.isEmpty ? "(empty)" : compact)"
+                )
+            }
         }
     }
 
@@ -723,7 +765,7 @@ extension BrowserViewController {
 
         JBLog("MEMORY", "Lossless trim mode=\(mode) reason=\(reason) beforeMB=\(beforeMB) liveWV=\(liveWebViews.count)")
 
-        if UIApplication.shared.applicationState == .active && reason != "enter_bg" && hasOffscreenLiveLockedTabs() {
+        if UIApplication.shared.applicationState != .background && reason != "enter_bg" && hasOffscreenLiveLockedTabs() {
             applyForegroundJetsamProtectionSoon()
         }
 
@@ -800,7 +842,15 @@ extension BrowserViewController {
             config.save()
         }
         reapVictimPIDsAsync(victimPIDs)
-        performLosslessMemoryTrim(deep: true, reason: "mem_warning", showToast: false)
+        let isBackground = (UIApplication.shared.applicationState == .background)
+        if isBackground {
+            // Avoid waking sleeping locked WebViews via IPC/notify_post while in background (prevents band 0 drops)
+            TabSnapshotStore.shared.purgeMemoryCache()
+            JBBridgeReleaseHostMemory()
+            JBBridgeReleaseMallocPressure()
+        } else {
+            performLosslessMemoryTrim(deep: true, reason: "mem_warning", showToast: false)
+        }
         let activeHost = JBURLHelper.hostKey(currentTab?.urlString)
         let logActiveHost = activeHost.isEmpty ? "-" : activeHost
         let appMBVal = JBBridgeCurrentProcessFootprintMB()
@@ -815,7 +865,8 @@ extension BrowserViewController {
             return ""
         }()
         let tier2Suffix = pinnedCount > 0 ? " pinnedFallback=\(pinnedCount)" : ""
-        JBLog("MEMORY", "System didReceiveMemoryWarning -> dehydrated \(count) background tabs\(tier2Suffix) + deep trim (active=\(logActiveHost) appMB=\(appMBText) activeWebMB=\(activeWebMBText) liveWV=\(webViews.count)\(bgMaxSuffix))")
+        let trimSuffix = isBackground ? " + host relief (bg skipped deep trim)" : " + deep trim"
+        JBLog("MEMORY", "System didReceiveMemoryWarning -> dehydrated \(count) background tabs\(tier2Suffix)\(trimSuffix) (active=\(logActiveHost) appMB=\(appMBText) activeWebMB=\(activeWebMBText) liveWV=\(webViews.count)\(bgMaxSuffix))")
     }
 
     @objc private func handleDidEnterBackground() {
@@ -845,10 +896,10 @@ extension BrowserViewController {
             return
         }
 
-        let now = Date().timeIntervalSince1970
-        if !webViews.isEmpty && (now - lastAutoTrimAt) >= 180.0 {
-            performLosslessMemoryTrim(deep: false, reason: "enter_bg", showToast: false)
-        }
+        // Release only host-side caches on background transition; never wake sleeping locked WebViews via trim IPC
+        TabSnapshotStore.shared.purgeMemoryCache()
+        JBBridgeReleaseHostMemory()
+        JBBridgeReleaseMallocPressure()
         bgEpochCounter &+= 1
         BrowserViewController.foregroundJetsamWaveGen &+= 1
         writeBgEpoch(bgEpochCounter)
@@ -884,6 +935,10 @@ extension BrowserViewController {
     @objc private func handleDidBecomeActive() {
         restoreBgTerminatedActiveTabIfNeeded()
         reconcileAutoLowPowerMode()
+        if hasOffscreenLiveLockedTabs(),
+           (Date().timeIntervalSince1970 - lastForegroundJetsamApplyAt) >= 8.0 {
+            applyForegroundJetsamProtectionSoon()
+        }
     }
 
     @objc private func handleWillTerminate() {

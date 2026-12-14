@@ -199,7 +199,8 @@ extension BrowserViewController {
             )
             let siteAllowsPopups = (self.config.siteOverrides[host]?.allowPopups == true)
             let enforceLockdown = self.shouldEnforceLockdown(forURL: liveURLStr)
-            let compatEnabled = (self.config.siteOverrides[host]?.webCompatDisabled != true)
+            let globalCompatOn = self.config.webCompatEnabled
+            let compatEnabled = globalCompatOn && (self.config.siteOverrides[host]?.webCompatDisabled != true)
             let siteAutoLPM = (self.config.siteOverrides[host]?.autoLowPowerMode == true)
 
             let displayAndPerfGroup: [JBGlassRowItem] = [
@@ -278,6 +279,7 @@ extension BrowserViewController {
                     symbol: "wrench.and.screwdriver.fill",
                     tint: .systemTeal,
                     title: "WebCompat 兼容补丁",
+                    subtitle: globalCompatOn ? "" : "全局兼容层已关闭（请先在全局设置开启）",
                     toggleState: compatEnabled,
                     dismissesSheet: false
                 ) { [weak self] in
@@ -291,6 +293,16 @@ extension BrowserViewController {
                     dismissesSheet: true
                 ) { [weak self] in
                     self?.repairCurrentSitePreservingLogin()
+                },
+                JBGlassRowItem(
+                    symbol: "trash.fill",
+                    tint: .systemRed,
+                    title: "清除整个网站数据",
+                    trailingText: "含登录态与存储",
+                    isDestructive: true,
+                    dismissesSheet: true
+                ) { [weak self] in
+                    self?.promptClearCurrentSiteAllData()
                 },
                 JBGlassRowItem(
                     symbol: "moon.zzz.fill",
@@ -475,6 +487,15 @@ extension BrowserViewController {
 
     private func toggleSiteWebCompat(host: String) {
         guard !host.isEmpty else { return }
+        guard config.webCompatEnabled else {
+            JBToastBanner.show(
+                in: view,
+                message: "请先在「全局设置」开启 WebCompat 兼容层",
+                symbol: "wrench.and.screwdriver.fill",
+                tint: .systemOrange
+            )
+            return
+        }
         var ov = config.siteOverrides[host] ?? SitePolicyOverride()
         ov.webCompatDisabled.toggle()
         let compatOn = !ov.webCompatDisabled
@@ -625,6 +646,15 @@ extension BrowserViewController {
     }
 
     func repairCurrentSitePreservingLogin() {
+        guard !isRepairingCurrentSite else {
+            JBToastBanner.show(
+                in: view,
+                message: "正在修复当前站点，请稍候…",
+                symbol: "hourglass",
+                tint: .systemOrange
+            )
+            return
+        }
         guard let tab = currentTab,
               !tab.isStartPage,
               let idx = config.tabs.firstIndex(where: { $0.id == tab.id }) else {
@@ -637,6 +667,7 @@ extension BrowserViewController {
             JBToastBanner.show(in: view, message: "仅支持修复已加载的网页站点", symbol: "bandage.fill", tint: .systemOrange)
             return
         }
+        isRepairingCurrentSite = true
         let root = Self.rootDomain(forHost: host)
 
         config.tabs[idx].urlString = liveURLStr
@@ -658,6 +689,7 @@ extension BrowserViewController {
 
         let finishRepair: (Int) -> Void = { [weak self] clearedCount in
             guard let self = self else { return }
+            self.isRepairingCurrentSite = false
             JBBridgeReleaseHostMemory()
             JBLog("REPAIR", "Cache-cleared login-preserving repair host=\(host) root=\(root) records=\(clearedCount)")
             self.renderActiveTab(keepHibernatedStandby: false)
@@ -685,6 +717,400 @@ extension BrowserViewController {
                 DispatchQueue.main.async { finishRepair(matchedCount) }
             }
         }
+    }
+
+    // MARK: - Full Site Data Wipe (Cookies, Storage, Caches & Service Workers)
+
+    struct SiteDataCleanupScope {
+        let host: String
+        let scopeDomain: String
+        let affectsRootSubdomains: Bool
+
+        private static let multiTenantPublicSuffixes: Set<String> = [
+            "github.io",
+            "gitlab.io",
+            "bitbucket.io",
+            "pages.dev",
+            "workers.dev",
+            "vercel.app",
+            "netlify.app",
+            "appspot.com",
+            "herokuapp.com",
+            "web.app",
+            "firebaseapp.com",
+            "blogspot.com",
+            "cloudfront.net",
+            "amazonaws.com",
+            "onrender.com",
+            "fly.dev",
+            "railway.app",
+            "deno.dev",
+            "azurewebsites.net",
+            "eu.org"
+        ]
+
+        private static func normalizeDomainToken(_ raw: String) -> String {
+            var token = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            while token.hasPrefix(".") { token.removeFirst() }
+            while token.hasSuffix(".") { token.removeLast() }
+            return token
+        }
+
+        private static func isMultiTenantPublicSuffix(_ domain: String) -> Bool {
+            multiTenantPublicSuffixes.contains(domain)
+        }
+
+        static func resolve(forHost rawHost: String) -> SiteDataCleanupScope? {
+            let normalizedHost = normalizeDomainToken(rawHost)
+            guard !normalizedHost.isEmpty else { return nil }
+
+            // IPv6, localhost, or single-label intranet hosts stay exact-match
+            if normalizedHost == "localhost" || normalizedHost.contains(":") || !normalizedHost.contains(".") {
+                return SiteDataCleanupScope(host: normalizedHost, scopeDomain: normalizedHost, affectsRootSubdomains: false)
+            }
+
+            let parts = normalizedHost.split(separator: ".").map(String.init)
+            if parts.count == 4 && parts.allSatisfy({ Int($0) != nil }) {
+                return SiteDataCleanupScope(host: normalizedHost, scopeDomain: normalizedHost, affectsRootSubdomains: false)
+            }
+
+            if parts.count >= 3 {
+                let lastTwo = parts.suffix(2).joined(separator: ".")
+                if isMultiTenantPublicSuffix(lastTwo) {
+                    let tenantDomain = parts.suffix(3).joined(separator: ".")
+                    return SiteDataCleanupScope(
+                        host: normalizedHost,
+                        scopeDomain: tenantDomain,
+                        affectsRootSubdomains: (tenantDomain != normalizedHost)
+                    )
+                }
+            }
+
+            let computedRoot = BrowserViewController.rootDomain(forHost: normalizedHost)
+            let effectiveScope = (computedRoot.isEmpty || isMultiTenantPublicSuffix(computedRoot))
+                ? normalizedHost
+                : computedRoot
+            return SiteDataCleanupScope(
+                host: normalizedHost,
+                scopeDomain: effectiveScope,
+                affectsRootSubdomains: (effectiveScope != normalizedHost)
+            )
+        }
+
+        func matchesWebsiteDataRecordDisplayName(_ rawDisplayName: String) -> Bool {
+            let dn = Self.normalizeDomainToken(rawDisplayName)
+            guard !dn.isEmpty else { return false }
+            if dn == host || dn == scopeDomain {
+                return true
+            }
+            if dn.hasSuffix("." + host) {
+                return true
+            }
+            if affectsRootSubdomains && dn.hasSuffix("." + scopeDomain) {
+                return true
+            }
+            if !Self.isMultiTenantPublicSuffix(dn) && (dn.contains(".") || dn == "localhost") && host.hasSuffix("." + dn) {
+                return true
+            }
+            return false
+        }
+
+        func matchesCookieDomain(_ rawCookieDomain: String) -> Bool {
+            let cd = Self.normalizeDomainToken(rawCookieDomain)
+            guard !cd.isEmpty else { return false }
+            if cd == host || cd == scopeDomain {
+                return true
+            }
+            if cd.hasSuffix("." + host) {
+                return true
+            }
+            if affectsRootSubdomains && cd.hasSuffix("." + scopeDomain) {
+                return true
+            }
+            if !Self.isMultiTenantPublicSuffix(cd) && (cd.contains(".") || cd == "localhost") && host.hasSuffix("." + cd) {
+                return true
+            }
+            return false
+        }
+
+        func matchesTabURL(_ urlString: String?) -> Bool {
+            let tabHost = Self.normalizeDomainToken(JBURLHelper.hostKey(urlString))
+            guard !tabHost.isEmpty else { return false }
+            if tabHost == host || tabHost == scopeDomain {
+                return true
+            }
+            return tabHost.hasSuffix("." + scopeDomain)
+        }
+    }
+
+    struct SiteDataCleanupSummary {
+        let host: String
+        let scopeDomain: String
+        let affectsRootSubdomains: Bool
+        let affectedBackgroundLiveTabCount: Int
+    }
+
+    func clearableSiteDataSummary(
+        forURL liveURLStr: String,
+        in space: BrowserSpace,
+        excludingTabId activeTabId: String?
+    ) -> SiteDataCleanupSummary? {
+        let cleanURL = JBURLHelper.sanitizePersistedURL(liveURLStr)
+        let scheme = URL(string: cleanURL)?.scheme?.lowercased() ?? ""
+        let host = JBURLHelper.hostKey(cleanURL)
+        guard !cleanURL.isEmpty,
+              (scheme == "http" || scheme == "https"),
+              let scope = SiteDataCleanupScope.resolve(forHost: host) else {
+            return nil
+        }
+        var bgLiveCount = 0
+        for tab in config.tabs where tab.space == space && tab.id != activeTabId && !tab.isStartPage {
+            guard webViews[tab.id] != nil else { continue }
+            let candidateURL = webViews[tab.id]?.url?.absoluteString ?? tab.urlString
+            if scope.matchesTabURL(candidateURL) {
+                bgLiveCount += 1
+            }
+        }
+        return SiteDataCleanupSummary(
+            host: scope.host,
+            scopeDomain: scope.scopeDomain,
+            affectsRootSubdomains: scope.affectsRootSubdomains,
+            affectedBackgroundLiveTabCount: bgLiveCount
+        )
+    }
+
+    func isClearingSiteData(forURL liveURLStr: String, in space: BrowserSpace) -> Bool {
+        let cleanURL = JBURLHelper.sanitizePersistedURL(liveURLStr)
+        let scheme = URL(string: cleanURL)?.scheme?.lowercased() ?? ""
+        let host = JBURLHelper.hostKey(cleanURL)
+        guard (scheme == "http" || scheme == "https"),
+              let scope = SiteDataCleanupScope.resolve(forHost: host) else {
+            return false
+        }
+        let opKey = "\(space.rawValue)|\(scope.scopeDomain)"
+        return inFlightSiteDataClearKeys.contains(opKey)
+    }
+
+    func executeClearCurrentSiteAllData(
+        forTabId tabId: String,
+        space: BrowserSpace,
+        liveURLStr: String
+    ) {
+        let cleanURL = JBURLHelper.sanitizePersistedURL(liveURLStr)
+        let scheme = URL(string: cleanURL)?.scheme?.lowercased() ?? ""
+        let host = JBURLHelper.hostKey(cleanURL)
+        guard !cleanURL.isEmpty,
+              (scheme == "http" || scheme == "https"),
+              let scope = SiteDataCleanupScope.resolve(forHost: host) else {
+            JBToastBanner.show(
+                in: view,
+                message: "仅支持清除已加载的网页站点数据",
+                symbol: "trash.fill",
+                tint: .systemOrange
+            )
+            return
+        }
+
+        let opKey = "\(space.rawValue)|\(scope.scopeDomain)"
+        guard inFlightSiteDataClearKeys.insert(opKey).inserted else {
+            JBToastBanner.show(
+                in: view,
+                message: "正在清除 \(scope.scopeDomain) 数据，请稍候…",
+                symbol: "hourglass",
+                tint: .systemOrange
+            )
+            return
+        }
+
+        let hadLivePrimaryWebView = (webViews[tabId] != nil)
+        var victimPIDs: [NSNumber] = []
+        var affectedBgLiveCount = 0
+
+        for idx in config.tabs.indices {
+            let tab = config.tabs[idx]
+            guard tab.space == space else { continue }
+
+            let isPrimary = (tab.id == tabId)
+            if !isPrimary {
+                if tab.isStartPage { continue }
+                let candidateURL = webViews[tab.id]?.url?.absoluteString ?? tab.urlString
+                guard scope.matchesTabURL(candidateURL) else { continue }
+            }
+
+            let tid = tab.id
+            if isPrimary {
+                if !downloadOnlyTabIds.contains(tid) {
+                    config.tabs[idx].urlString = cleanURL
+                }
+            } else if let bgWV = webViews[tid], !downloadOnlyTabIds.contains(tid) {
+                let bgURL = JBURLHelper.sanitizePersistedURL(bgWV.url?.absoluteString)
+                if !bgURL.isEmpty {
+                    config.tabs[idx].urlString = bgURL
+                }
+                if let bgTitle = bgWV.title?.trimmingCharacters(in: .whitespacesAndNewlines), !bgTitle.isEmpty {
+                    config.tabs[idx].title = bgTitle
+                }
+            }
+
+            config.tabs[idx].scrollYRatio = 0
+            config.tabs[idx].isHibernated = true
+            recentCrashByTabId.removeValue(forKey: tid)
+            crashedReloadOnceSet.remove(tid)
+            pendingColdCookieReplayByTabId.removeValue(forKey: tid)
+            pendingScrollRestoreRatio.removeValue(forKey: tid)
+            if bgTerminatedActiveTabId == tid {
+                bgTerminatedActiveTabId = nil
+            }
+            TabSnapshotStore.shared.remove(forTabId: tid)
+
+            if webViews[tid] != nil {
+                if !isPrimary {
+                    affectedBgLiveCount += 1
+                }
+                let victims = destroyWebViewCollectingVictims(forTabId: tid, flushPool: false)
+                victimPIDs.append(contentsOf: victims)
+            }
+        }
+
+        config.save()
+        if !victimPIDs.isEmpty {
+            reapVictimPIDsAsync(victimPIDs)
+        }
+
+        let affectedLiveTabCount = (hadLivePrimaryWebView ? 1 : 0) + affectedBgLiveCount
+        let store = dataStore(for: space)
+        let allTypes = WKWebsiteDataStore.allWebsiteDataTypes()
+
+        let finishCleanup: (Int, Int) -> Void = { [weak self] clearedRecords, clearedCookies in
+            guard let self = self else { return }
+            if store.isPersistent {
+                JBBridgeFlushWebsiteDataStoreCookies(store)
+            }
+            JBBridgeReleaseHostMemory()
+            self.inFlightSiteDataClearKeys.remove(opKey)
+            JBLog(
+                "SITE-DATA",
+                "Cleared all site data host=\(scope.host) scope=\(scope.scopeDomain) space=\(space.rawValue) records=\(clearedRecords) extraCookies=\(clearedCookies) affectedLiveTabs=\(affectedLiveTabCount)"
+            )
+
+            if self.currentTab?.id == tabId && self.config.activeSpace == space {
+                if hadLivePrimaryWebView {
+                    if let curIdx = self.config.tabs.firstIndex(where: { $0.id == tabId }) {
+                        self.config.tabs[curIdx].isHibernated = false
+                        self.config.save()
+                    }
+                    self.renderActiveTab(keepHibernatedStandby: false)
+                } else {
+                    self.renderActiveTab(keepHibernatedStandby: true)
+                }
+            }
+            self.refreshAddressBarState()
+
+            let toastMsg = affectedBgLiveCount > 0
+                ? "已清除 \(scope.scopeDomain) 全部网站数据，并休眠 \(affectedBgLiveCount) 个同域后台标签"
+                : "已清除 \(scope.scopeDomain) 全部网站数据（含登录态与存储）"
+            JBToastBanner.show(
+                in: self.view,
+                message: toastMsg,
+                symbol: "trash.fill",
+                tint: .systemGreen
+            )
+        }
+
+        let sweepResidualCookies: (Int) -> Void = { clearedRecords in
+            DispatchQueue.main.async {
+                store.httpCookieStore.getAllCookies { cookies in
+                    DispatchQueue.main.async {
+                        let matchedCookies = cookies.filter { scope.matchesCookieDomain($0.domain) }
+                        guard !matchedCookies.isEmpty else {
+                            finishCleanup(clearedRecords, 0)
+                            return
+                        }
+                        let group = DispatchGroup()
+                        for cookie in matchedCookies {
+                            group.enter()
+                            store.httpCookieStore.delete(cookie) {
+                                group.leave()
+                            }
+                        }
+                        group.notify(queue: .main) {
+                            finishCleanup(clearedRecords, matchedCookies.count)
+                        }
+                    }
+                }
+            }
+        }
+
+        store.fetchDataRecords(ofTypes: allTypes) { records in
+            let matched = records.filter { scope.matchesWebsiteDataRecordDisplayName($0.displayName) }
+            let matchedCount = matched.count
+            guard !matched.isEmpty else {
+                sweepResidualCookies(0)
+                return
+            }
+            store.removeData(ofTypes: allTypes, for: matched) {
+                sweepResidualCookies(matchedCount)
+            }
+        }
+    }
+
+    func promptClearCurrentSiteAllData() {
+        guard let tab = currentTab, !tab.isStartPage else { return }
+        let rawURL = currentWebView?.url?.absoluteString ?? tab.urlString
+        let liveURLStr = JBURLHelper.sanitizePersistedURL(rawURL)
+        guard let summary = clearableSiteDataSummary(
+            forURL: liveURLStr,
+            in: tab.space,
+            excludingTabId: tab.id
+        ) else {
+            JBToastBanner.show(
+                in: view,
+                message: "仅支持清除已加载的网页站点数据",
+                symbol: "trash.fill",
+                tint: .systemOrange
+            )
+            return
+        }
+
+        if isClearingSiteData(forURL: liveURLStr, in: tab.space) {
+            JBToastBanner.show(
+                in: view,
+                message: "正在清除 \(summary.scopeDomain) 数据，请稍候…",
+                symbol: "hourglass",
+                tint: .systemOrange
+            )
+            return
+        }
+
+        guard presentedViewController == nil else { return }
+
+        var messageParts: [String] = []
+        if summary.affectsRootSubdomains {
+            messageParts.append(
+                "将清除「\(summary.scopeDomain)」（含 \(summary.host) 及同主域子站）在「\(tab.space.displayName)」的全部网站数据，包括 Cookies、登录状态、LocalStorage、IndexedDB、缓存与 Service Worker。"
+            )
+        } else {
+            messageParts.append(
+                "将清除「\(summary.scopeDomain)」在「\(tab.space.displayName)」的全部网站数据，包括 Cookies、登录状态、LocalStorage、IndexedDB、缓存与 Service Worker。"
+            )
+        }
+        if summary.affectedBackgroundLiveTabCount > 0 {
+            messageParts.append(
+                "同空间内另有 \(summary.affectedBackgroundLiveTabCount) 个同域后台标签将一并休眠以防止旧数据回写。"
+            )
+        }
+        messageParts.append("不会重置此站点的浏览器偏好设置（缩放、UA、白名单等），也不影响其他分身空间。")
+
+        let alert = UIAlertController(
+            title: "清除整个网站数据？",
+            message: messageParts.joined(separator: "\n\n"),
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "确认清除", style: .destructive) { [weak self] _ in
+            self?.executeClearCurrentSiteAllData(forTabId: tab.id, space: tab.space, liveURLStr: liveURLStr)
+        })
+        present(alert, animated: true)
     }
 }
 

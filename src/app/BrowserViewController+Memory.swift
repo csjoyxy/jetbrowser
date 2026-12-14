@@ -497,7 +497,7 @@ extension BrowserViewController {
         return config.tabs.contains { $0.keepAliveLocked && webViews[$0.id] != nil }
     }
 
-    private func hasOffscreenLiveLockedTabs() -> Bool {
+    func hasOffscreenLiveLockedTabs() -> Bool {
         let activeId = currentTab?.id
         return config.tabs.contains { $0.id != activeId && $0.keepAliveLocked && webViews[$0.id] != nil }
     }

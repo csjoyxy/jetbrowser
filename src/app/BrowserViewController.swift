@@ -464,6 +464,8 @@ final class BrowserViewController: UIViewController,
     var lastDeepTrimAt: TimeInterval = 0
     var lastAutoHighWaterTrimAt: TimeInterval = 0
     var autoHighWaterTrimCooldown: TimeInterval = 180.0
+    var postLoadHeavyTrimWorkItem: DispatchWorkItem?
+    var autoTrimVerifyWorkItem: DispatchWorkItem?
     var lastBFCacheTrimByTabId: [String: TimeInterval] = [:]
     var idleDehydrateTimer: Timer?
     var didBrowserEnableLowPowerMode: Bool = false
@@ -1196,6 +1198,9 @@ final class BrowserViewController: UIViewController,
 
     func closeTab(id: String) {
         guard let idx = config.tabs.firstIndex(where: { $0.id == id }) else { return }
+        if id == currentTab?.id {
+            cancelPendingPostLoadHeavyTrim()
+        }
         let removed = config.tabs.remove(at: idx)
         downloadOnlyTabIds.remove(id)
         fgTransientRetryEpochByTabId.removeValue(forKey: id)
@@ -1618,6 +1623,7 @@ final class BrowserViewController: UIViewController,
     // MARK: - Rendering Active Tab & Navigation
 
     func renderActiveTab(keepHibernatedStandby: Bool = false) {
+        cancelPendingPostLoadHeavyTrim()
         dismissFloatingZoomPill(animated: false)
         ensureValidSelection(in: config.activeSpace)
         guard let idx = currentTabIndex else { return }

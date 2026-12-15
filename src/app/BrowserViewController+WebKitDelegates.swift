@@ -910,6 +910,7 @@ extension BrowserViewController:
         UserscriptManager.shared.resetMenuCommands(for: webView)
         PageTranslationEngine.shared.resetState(for: webView)
         if webView === currentWebView {
+            cancelPendingPostLoadHeavyTrim()
             errorOverlay.isHidden = true
             refreshAddressBarState()
         }
@@ -1034,6 +1035,9 @@ setTimeout(function() {
             }
         }
         if webView === currentWebView {
+            if let tab = currentTab, !tab.isStartPage {
+                schedulePostLoadHeavyTrimCheck(forTabId: tab.id)
+            }
             let now = Date().timeIntervalSince1970
             let currentSpecs = collectActivePIDSpecs(includeCurrentTab: config.jetsamBgGuardEnabled)
             let pidsChanged = (currentSpecs != lastForegroundJetsamPIDSpecs)

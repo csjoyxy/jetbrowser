@@ -462,6 +462,9 @@ final class BrowserViewController: UIViewController,
     var lastForegroundJetsamPIDSpecs: [String] = []
     var lastAutoTrimAt: TimeInterval = 0
     var lastDeepTrimAt: TimeInterval = 0
+    var lastAutoHighWaterTrimAt: TimeInterval = 0
+    var autoHighWaterTrimCooldown: TimeInterval = 180.0
+    var lastBFCacheTrimByTabId: [String: TimeInterval] = [:]
     var idleDehydrateTimer: Timer?
     var didBrowserEnableLowPowerMode: Bool = false
     var pendingLowPowerRestoreWorkItem: DispatchWorkItem?
@@ -1198,6 +1201,7 @@ final class BrowserViewController: UIViewController,
         fgTransientRetryEpochByTabId.removeValue(forKey: id)
         pendingColdCookieReplayByTabId.removeValue(forKey: id)
         coldCookieReplayedNetPIDByTabId.removeValue(forKey: id)
+        lastBFCacheTrimByTabId.removeValue(forKey: id)
         let openerId = popupOpenerTabIds.removeValue(forKey: id)
         popupOpenerTabIds = popupOpenerTabIds.filter { $0.value != id }
         TabSnapshotStore.shared.remove(forTabId: id)
@@ -1443,7 +1447,7 @@ final class BrowserViewController: UIViewController,
         wv.allowsBackForwardNavigationGestures = true
         wv.navigationDelegate = self
         wv.uiDelegate = self
-        JBBridgeConfigureWebViewModernExtras(wv)
+        JBBridgeConfigureWebViewModernExtras(wv, config.effectiveLogLevel == .verbose)
 
         let uaMode = WebCompatEngine.effectiveUAMode(
             forURL: tab.urlString,
@@ -1538,6 +1542,7 @@ final class BrowserViewController: UIViewController,
         kvoTokens.removeValue(forKey: id)?.forEach { $0.invalidate() }
         downloadOnlyTabIds.remove(id)
         pendingColdCookieReplayByTabId.removeValue(forKey: id)
+        lastBFCacheTrimByTabId.removeValue(forKey: id)
         tabLoadGeneration[id] = (tabLoadGeneration[id] ?? 0) &+ 1
         guard let wv = webViews.removeValue(forKey: id) else { return [] }
         PageTranslationEngine.shared.removeWebView(wv)
@@ -1584,6 +1589,7 @@ final class BrowserViewController: UIViewController,
         kvoTokens.removeValue(forKey: id)?.forEach { $0.invalidate() }
         downloadOnlyTabIds.remove(id)
         pendingColdCookieReplayByTabId.removeValue(forKey: id)
+        lastBFCacheTrimByTabId.removeValue(forKey: id)
         tabLoadGeneration[id] = (tabLoadGeneration[id] ?? 0) &+ 1
         guard let wv = webViews.removeValue(forKey: id) else { return 0 }
         PageTranslationEngine.shared.removeWebView(wv)
@@ -1605,6 +1611,7 @@ final class BrowserViewController: UIViewController,
         wv.removeFromSuperview()
 
         JBBridgeTrimWebViewMemory(wv, true, true)
+        JBBridgeTrimSharedProcessPool(wv)
         return 0
     }
 
@@ -1621,9 +1628,23 @@ final class BrowserViewController: UIViewController,
         errorOverlay.isHidden = true
         findBar.deactivate()
 
+        let now = Date().timeIntervalSince1970
         // Detach non-selected webViews from view hierarchy to save IOSurface backing memory
         for (tid, wv) in webViews where tid != tab.id {
+            let wasVisible = (wv.superview != nil)
             wv.removeFromSuperview()
+            if wasVisible {
+                let oldMB = webContentFootprintMB(forTabId: tid)
+                let lastTrim = lastBFCacheTrimByTabId[tid] ?? 0
+                if oldMB >= 400 && (now - lastTrim) >= 60.0 {
+                    lastBFCacheTrimByTabId[tid] = now
+                    JBBridgeTrimWebViewMemory(wv, true, false)
+                    JBBridgeTrimSharedProcessPool(wv)
+                    let oldURL = wv.url?.absoluteString ?? config.tabs.first(where: { $0.id == tid })?.urlString ?? ""
+                    let oldHost = JBURLHelper.hostKey(oldURL)
+                    JBLogVerbose("MEMORY", "Trimmed offscreen heavy tab BFCache host=\(oldHost) fpMB=\(oldMB)")
+                }
+            }
         }
 
         if tab.isStartPage && webViews[tab.id] == nil {
@@ -2236,6 +2257,7 @@ final class BrowserViewController: UIViewController,
             for v in victims {
                 self.fgTransientRetryEpochByTabId.removeValue(forKey: v.id)
                 self.coldCookieReplayedNetPIDByTabId.removeValue(forKey: v.id)
+                self.lastBFCacheTrimByTabId.removeValue(forKey: v.id)
                 TabSnapshotStore.shared.remove(forTabId: v.id)
                 victimPIDs.append(contentsOf: self.destroyWebViewCollectingVictims(forTabId: v.id))
             }
@@ -2263,6 +2285,7 @@ final class BrowserViewController: UIViewController,
         let incTabs = config.tabs.filter { $0.space == .incognito }
         var victimPIDs: [NSNumber] = []
         for t in incTabs {
+            lastBFCacheTrimByTabId.removeValue(forKey: t.id)
             victimPIDs.append(contentsOf: destroyWebViewCollectingVictims(forTabId: t.id))
         }
         reapVictimPIDsAsync(victimPIDs)

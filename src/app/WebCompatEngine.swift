@@ -918,7 +918,20 @@ enum WebCompatEngine {
   window.__jbContrastFixInstalled=true;
   var SKIP_TYPES={hidden:1,checkbox:1,radio:1,button:1,submit:1,reset:1,image:1,file:1,range:1,color:1};
   var patched=new WeakMap();
+  var hasWeakRef=(typeof WeakRef==='function');
   var patchedRefs=[];
+  var lastInputCheckAt=0;
+  var lastFocusedInput=null;
+  function derefEntry(entry){
+    if(!entry)return null;
+    return hasWeakRef?entry.deref():entry;
+  }
+  function prunePatchedRefs(){
+    for(var i=patchedRefs.length-1;i>=0;i--){
+      var el=derefEntry(patchedRefs[i]);
+      if(!el||!el.isConnected)patchedRefs.splice(i,1);
+    }
+  }
   function isTextInput(el){
     if(!el||el.nodeType!==1)return false;
     var tag=el.tagName;
@@ -1017,11 +1030,15 @@ enum WebCompatEngine {
       caret:el.style.getPropertyValue('caret-color'),
       caretPrio:el.style.getPropertyPriority('caret-color')
     });
-    for(var i=patchedRefs.length-1;i>=0;i--){
-      if(!patchedRefs[i]||!patchedRefs[i].isConnected)patchedRefs.splice(i,1);
+    prunePatchedRefs();
+    var maxRefs=hasWeakRef?16:8;
+    var exists=false;
+    for(var i=0;i<patchedRefs.length;i++){
+      if(derefEntry(patchedRefs[i])===el){exists=true;break;}
     }
-    if(patchedRefs.length<16&&patchedRefs.indexOf(el)===-1){
-      patchedRefs.push(el);
+    if(!exists){
+      if(patchedRefs.length>=maxRefs)patchedRefs.shift();
+      patchedRefs.push(hasWeakRef?new WeakRef(el):el);
     }
   }
   function checkAndFix(el){
@@ -1065,14 +1082,25 @@ enum WebCompatEngine {
   document.addEventListener('focusin',function(ev){
     var t=eventTarget(ev);
     if(!isTextInput(t))return;
+    lastFocusedInput=t;
     checkAndFix(t);
     requestAnimationFrame(function(){checkAndFix(t);});
   },true);
-  document.addEventListener('input',function(ev){checkAndFix(eventTarget(ev));},true);
+  document.addEventListener('input',function(ev){
+    var t=eventTarget(ev);
+    if(!isTextInput(t))return;
+    if(patched.has(t)&&t===lastFocusedInput&&document.activeElement===t)return;
+    var now=Date.now();
+    if(now-lastInputCheckAt<300)return;
+    lastInputCheckAt=now;
+    checkAndFix(t);
+  },true);
   document.addEventListener('change',function(ev){checkAndFix(eventTarget(ev));},true);
   document.addEventListener('blur',function(ev){
     var t=eventTarget(ev);
+    if(lastFocusedInput===t)lastFocusedInput=null;
     if(isTextInput(t)&&patched.has(t)){checkAndFix(t);}
+    prunePatchedRefs();
   },true);
   window.__jbRecheckInputs=function(){
     try{
@@ -1080,7 +1108,7 @@ enum WebCompatEngine {
         checkAndFix(document.activeElement);
       }
       for(var i=patchedRefs.length-1;i>=0;i--){
-        var el=patchedRefs[i];
+        var el=derefEntry(patchedRefs[i]);
         if(!el||!el.isConnected){patchedRefs.splice(i,1);continue;}
         checkAndFix(el);
       }
@@ -1648,16 +1676,27 @@ enum WebCompatEngine {
   var processedLinks = new WeakSet();
   var fetchedHrefs = Object.create(null);
 
+  function cssFingerprint(s) {
+    var h = 2166136261;
+    for (var i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return s.length + ':' + (h >>> 0).toString(36);
+  }
+
   function processStyleElement(styleEl) {
     if (!styleEl || styleEl.hasAttribute('data-jb-compat-vars') || styleEl.hasAttribute('data-jb-compat-link')) return;
     var raw = styleEl.textContent;
-    if (!raw || rewrittenTextByStyle.get(styleEl) === raw) return;
+    if (!raw) return;
+    var rawFp = cssFingerprint(raw);
+    if (rewrittenTextByStyle.get(styleEl) === rawFp) return;
     var transpiled = transpileCSS(raw);
     if (transpiled !== null && transpiled !== raw) {
-      rewrittenTextByStyle.set(styleEl, transpiled);
+      rewrittenTextByStyle.set(styleEl, cssFingerprint(transpiled));
       styleEl.textContent = transpiled;
     } else {
-      rewrittenTextByStyle.set(styleEl, raw);
+      rewrittenTextByStyle.set(styleEl, rawFp);
     }
   }
 
@@ -1741,7 +1780,7 @@ enum WebCompatEngine {
           if (nonce) replacement.nonce = nonce;
           var media = linkEl.getAttribute('media');
           if (media) replacement.setAttribute('media', media);
-          rewrittenTextByStyle.set(replacement, rebased);
+          rewrittenTextByStyle.set(replacement, cssFingerprint(rebased));
           replacement.textContent = rebased;
           if (linkEl.parentNode) {
             linkEl.parentNode.insertBefore(replacement, linkEl.nextSibling);

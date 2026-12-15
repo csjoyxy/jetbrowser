@@ -182,7 +182,7 @@ extension BrowserViewController {
         }
         let snapCfg = WKSnapshotConfiguration()
         snapCfg.afterScreenUpdates = false
-        snapCfg.snapshotWidth = NSNumber(value: Int(min(480, max(260, wv.bounds.width))))
+        snapCfg.snapshotWidth = NSNumber(value: Int(min(320, max(220, wv.bounds.width))))
         let isIncog = tab.space.isIncognito
         wv.takeSnapshot(with: snapCfg) { image, _ in
             if let img = image {
@@ -439,6 +439,20 @@ extension BrowserViewController {
                 reapVictimPIDsAsync(victimPIDs)
                 JBBridgeReleaseHostMemory()
             }
+
+            // Proactive foreground-idle high-water gentle trim (active state only; never wakes background processes)
+            if let activeId = activeId,
+               let activeWV = currentWebView {
+                let activeWebMB = webContentFootprintMB(forTabId: activeId)
+                let highWaterMB = max(520, Int(Double(config.maxWebContentMB) * 0.85))
+                if activeWebMB >= highWaterMB,
+                   !activeWV.isLoading,
+                   (now - lastUserTouchTime) >= 20.0,
+                   (now - lastAutoHighWaterTrimAt) >= autoHighWaterTrimCooldown {
+                    lastAutoHighWaterTrimAt = now
+                    performLosslessMemoryTrim(deep: false, reason: "fg_high_water", showToast: false)
+                }
+            }
             return
         }
 
@@ -685,7 +699,7 @@ extension BrowserViewController {
         return specs
     }
 
-    private func webContentFootprintMB(forTabId tabId: String) -> Int {
+    func webContentFootprintMB(forTabId tabId: String) -> Int {
         guard let wv = webViews[tabId] else { return 0 }
         let pid = JBBridgeWebViewContentPID(wv)
         guard pid > 0 else { return 0 }
@@ -723,6 +737,20 @@ extension BrowserViewController {
         return total
     }
 
+    private static func parseTrimSummarySavedMB(from output: String) -> Int? {
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("TRIM_SUM ") else { continue }
+            for token in line.split(separator: " ") {
+                if token.hasPrefix("saved="),
+                   let val = Int(token.dropFirst("saved=".count)) {
+                    return val
+                }
+            }
+        }
+        return nil
+    }
+
     func performLosslessMemoryTrim(deep: Bool, reason: String, showToast: Bool) {
         let now = Date().timeIntervalSince1970
         let isManual = showToast || reason == "manual_cc"
@@ -740,11 +768,12 @@ extension BrowserViewController {
         for wv in liveWebViews {
             JBBridgeTrimWebViewMemory(wv, deep, deep && (wv !== activeWV))
         }
+        JBBridgeTrimSharedProcessPool(liveWebViews.first)
         TabSnapshotStore.shared.purgeMemoryCache()
         JBBridgeReleaseHostMemory()
-        JBBridgeReleaseMallocPressure()
 
-        let cooldownPassed = (now - lastAutoTrimAt) >= 180.0
+        let minAutoCooldown: TimeInterval = (reason == "fg_high_water") ? 175.0 : 180.0
+        let cooldownPassed = (now - lastAutoTrimAt) >= minAutoCooldown
         let mode = deep ? "deep" : "gentle"
         let specs = collectAllLivePIDSpecs()
 
@@ -755,11 +784,30 @@ extension BrowserViewController {
                     lastDeepTrimAt = now
                 }
             }
-            DispatchQueue.global(qos: .utility).async {
-                var args = ["--trim", mode]
+            let modeStr = mode
+            let trimReason = reason
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                var args = ["--trim", modeStr]
                 args.append(contentsOf: specs)
                 var rc: Int32 = -1
-                _ = JBBridgeRunJetBrowserCtl(args, &rc)
+                let out = JBBridgeRunJetBrowserCtl(args, &rc)
+                let lines = out
+                    .split(whereSeparator: \.isNewline)
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                let summaryLines = lines.filter { $0.hasPrefix("TRIM_SUM ") || $0.hasPrefix("ERR_") }
+                let compact = (summaryLines.isEmpty ? Array(lines.prefix(3)) : summaryLines)
+                    .joined(separator: " | ")
+                JBLogVerbose("MEMORY", "Kernel trim mode=\(modeStr) reason=\(trimReason) rc=\(rc) \(compact)")
+
+                if trimReason == "fg_high_water",
+                   rc == 0,
+                   let savedMB = Self.parseTrimSummarySavedMB(from: out) {
+                    let nextCooldown: TimeInterval = (savedMB < 40) ? 360.0 : 180.0
+                    DispatchQueue.main.async { [weak self] in
+                        self?.autoHighWaterTrimCooldown = nextCooldown
+                    }
+                }
             }
         }
 

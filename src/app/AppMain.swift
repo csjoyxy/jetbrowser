@@ -13,8 +13,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         // Configure persistent HTTP disk/memory cache so Back/Forward & revisited assets never re-download unnecessarily
         let cacheDir = (JBStoragePaths.effectiveDir() as NSString).appendingPathComponent("HTTPCache")
         URLCache.shared = URLCache(
-            memoryCapacity: 16 * 1024 * 1024,
-            diskCapacity: 96 * 1024 * 1024,
+            memoryCapacity: 4 * 1024 * 1024,
+            diskCapacity: 48 * 1024 * 1024,
             directory: URL(fileURLWithPath: cacheDir, isDirectory: true)
         )
         HTTPCookieStorage.shared.cookieAcceptPolicy = .always

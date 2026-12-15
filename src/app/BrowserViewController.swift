@@ -471,6 +471,16 @@ final class BrowserViewController: UIViewController,
     var didBrowserEnableLowPowerMode: Bool = false
     var pendingLowPowerRestoreWorkItem: DispatchWorkItem?
     var lowPowerRestoreBgTask: UIBackgroundTaskIdentifier = .invalid
+    var keyboardZoomSessionActive: Bool = false
+    var preKeyboardZoomScale: CGFloat = 1.0
+    var preKeyboardViewScale: CGFloat = 1.0
+    var preKeyboardWebViewId: ObjectIdentifier?
+    var preKeyboardIsLandscape: Bool = false
+    var userPinchedDuringKeyboard: Bool = false
+    var pendingKeyboardZoomResetWorkItem: DispatchWorkItem?
+    var lastTouchPreZoomScale: CGFloat = 1.0
+    var lastTouchPreZoomWebViewId: ObjectIdentifier?
+    var lastTouchPreZoomAt: TimeInterval = 0
 
     // UI Hierarchy (JetWeb-aligned non-overlapping viewport + Safari-interactive specular dock)
     private let webContainerView = WebViewportContainerView()
@@ -511,6 +521,18 @@ final class BrowserViewController: UIViewController,
         setupViewHierarchy()
         wireCallbacks()
         registerLifecycleNotifications()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleKeyboardWillShowForWebZoom(_:)),
+            name: UIResponder.keyboardWillShowNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleKeyboardDidHideForWebZoom(_:)),
+            name: UIResponder.keyboardDidHideNotification,
+            object: nil
+        )
 
         ensureValidSelection(in: config.activeSpace)
         renderActiveTab()
@@ -532,11 +554,114 @@ final class BrowserViewController: UIViewController,
         idleDehydrateTimer?.invalidate()
         pendingLowPowerRestoreWorkItem?.cancel()
         pendingLowPowerRestoreWorkItem = nil
+        pendingKeyboardZoomResetWorkItem?.cancel()
+        pendingKeyboardZoomResetWorkItem = nil
         if lowPowerRestoreBgTask != .invalid {
             UIApplication.shared.endBackgroundTask(lowPowerRestoreBgTask)
             lowPowerRestoreBgTask = .invalid
         }
         NotificationCenter.default.removeObserver(self)
+    }
+
+    // MARK: - Native Keyboard Auto-Zoom Recovery (UIKit-Only, Zero DOM/Delegate Mutation)
+
+    func resetKeyboardZoomTracking() {
+        pendingKeyboardZoomResetWorkItem?.cancel()
+        pendingKeyboardZoomResetWorkItem = nil
+        keyboardZoomSessionActive = false
+        userPinchedDuringKeyboard = false
+        preKeyboardWebViewId = nil
+    }
+
+    @objc private func handleWebScrollPinchForKeyboardZoom(_ gesture: UIPinchGestureRecognizer) {
+        if keyboardZoomSessionActive && (gesture.state == .began || gesture.state == .changed) {
+            userPinchedDuringKeyboard = true
+        }
+    }
+
+    @objc private func handleKeyboardWillShowForWebZoom(_ note: Notification) {
+        pendingKeyboardZoomResetWorkItem?.cancel()
+        pendingKeyboardZoomResetWorkItem = nil
+
+        guard let tab = currentTab,
+              !tab.isStartPage,
+              let wv = currentWebView,
+              omnibarOverlay.isHidden,
+              findBar.isHidden,
+              presentedViewController == nil else {
+            return
+        }
+
+        guard !keyboardZoomSessionActive else { return }
+
+        let sv = wv.scrollView
+        let wvId = ObjectIdentifier(wv)
+        let now = Date().timeIntervalSince1970
+        var baseline = sv.zoomScale
+        if lastTouchPreZoomWebViewId == wvId,
+           (now - lastTouchPreZoomAt) <= 1.5,
+           lastTouchPreZoomScale < baseline {
+            baseline = lastTouchPreZoomScale
+        }
+        keyboardZoomSessionActive = true
+        preKeyboardZoomScale = baseline
+        preKeyboardViewScale = JBWebViewGetViewScale(wv)
+        preKeyboardWebViewId = wvId
+        preKeyboardIsLandscape = (view.bounds.width > view.bounds.height)
+        userPinchedDuringKeyboard = false
+    }
+
+    @objc private func handleKeyboardDidHideForWebZoom(_ note: Notification) {
+        guard keyboardZoomSessionActive else { return }
+
+        pendingKeyboardZoomResetWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.pendingKeyboardZoomResetWorkItem = nil
+            let pinched = self.userPinchedDuringKeyboard
+            let expectedZoom = self.preKeyboardZoomScale
+            let expectedViewScale = self.preKeyboardViewScale
+            let expectedWvId = self.preKeyboardWebViewId
+            let expectedLandscape = self.preKeyboardIsLandscape
+            self.keyboardZoomSessionActive = false
+            self.userPinchedDuringKeyboard = false
+            self.preKeyboardWebViewId = nil
+
+            guard !pinched,
+                  let tab = self.currentTab,
+                  !tab.isStartPage,
+                  let wv = self.currentWebView,
+                  ObjectIdentifier(wv) == expectedWvId,
+                  (self.view.bounds.width > self.view.bounds.height) == expectedLandscape,
+                  abs(JBWebViewGetViewScale(wv) - expectedViewScale) <= 0.001 else {
+                return
+            }
+
+            let sv = wv.scrollView
+            let target = max(sv.minimumZoomScale, min(sv.maximumZoomScale, expectedZoom))
+            guard sv.zoomScale > target + 0.02 else { return }
+
+            sv.setZoomScale(target, animated: true)
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self, weak wv] in
+                guard let self = self,
+                      let wv = wv,
+                      self.currentWebView === wv else {
+                    return
+                }
+                let sv = wv.scrollView
+                guard !sv.isDragging && !sv.isDecelerating && !sv.isZooming else { return }
+                let minX = -sv.adjustedContentInset.left
+                let maxX = max(minX, sv.contentSize.width - sv.bounds.width + sv.adjustedContentInset.right)
+                let curX = sv.contentOffset.x
+                let clampedX = min(max(curX, minX), maxX)
+                if abs(clampedX - curX) > 0.5 {
+                    sv.setContentOffset(CGPoint(x: clampedX, y: sv.contentOffset.y), animated: false)
+                }
+            }
+        }
+        pendingKeyboardZoomResetWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10, execute: workItem)
     }
 
     // MARK: - Non-Overlapping Viewport & Safari-Interactive Expand/Collapse Dock
@@ -546,7 +671,14 @@ final class BrowserViewController: UIViewController,
         webContainerView.clipsToBounds = true
         webContainerView.backgroundColor = .systemBackground
         webContainerView.onNativeTouchHit = { [weak self] in
-            self?.lastUserTouchTime = Date().timeIntervalSince1970
+            guard let self = self else { return }
+            let now = Date().timeIntervalSince1970
+            self.lastUserTouchTime = now
+            if !self.keyboardZoomSessionActive, let wv = self.currentWebView {
+                self.lastTouchPreZoomScale = wv.scrollView.zoomScale
+                self.lastTouchPreZoomWebViewId = ObjectIdentifier(wv)
+                self.lastTouchPreZoomAt = now
+            }
         }
         view.addSubview(webContainerView)
 
@@ -1200,6 +1332,7 @@ final class BrowserViewController: UIViewController,
         guard let idx = config.tabs.firstIndex(where: { $0.id == id }) else { return }
         if id == currentTab?.id {
             cancelPendingPostLoadHeavyTrim()
+            resetKeyboardZoomTracking()
         }
         let removed = config.tabs.remove(at: idx)
         downloadOnlyTabIds.remove(id)
@@ -1479,6 +1612,7 @@ final class BrowserViewController: UIViewController,
         }
         kvoTokens[tab.id] = [obsTitle, obsURL, obsProgress, obsLoading]
         webViews[tab.id] = wv
+        wv.scrollView.pinchGestureRecognizer?.addTarget(self, action: #selector(handleWebScrollPinchForKeyboardZoom(_:)))
         return wv
     }
 
@@ -1624,6 +1758,7 @@ final class BrowserViewController: UIViewController,
 
     func renderActiveTab(keepHibernatedStandby: Bool = false) {
         cancelPendingPostLoadHeavyTrim()
+        resetKeyboardZoomTracking()
         dismissFloatingZoomPill(animated: false)
         ensureValidSelection(in: config.activeSpace)
         guard let idx = currentTabIndex else { return }

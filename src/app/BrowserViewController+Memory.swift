@@ -451,7 +451,6 @@ extension BrowserViewController {
                    !activeWV.isLoading,
                    (now - lastUserTouchTime) >= 20.0,
                    (now - lastAutoHighWaterTrimAt) >= autoHighWaterTrimCooldown {
-                    lastAutoHighWaterTrimAt = now
                     triggerAutoGentleTrimWithVerify(reason: "fg_high_water", targetPID: activePID, beforeFP: activeWebMB)
                 }
             }
@@ -740,8 +739,11 @@ extension BrowserViewController {
     }
 
     func foregroundHighWaterThresholdMB() -> Int {
-        let scaled = Int(Double(config.maxWebContentMB) * 0.80)
-        return min(config.maxWebContentMB, min(600, max(240, scaled)))
+        let scaled = Int(Double(config.maxWebContentMB) * 0.85)
+        if config.maxWebContentMB >= 550 {
+            return min(600, max(520, scaled))
+        }
+        return min(config.maxWebContentMB, max(200, scaled))
     }
 
     func cancelPendingPostLoadHeavyTrim() {
@@ -789,7 +791,6 @@ extension BrowserViewController {
             let fpMB = max(0, JBBridgeProcessFootprintMB(activePID))
             guard fpMB >= self.foregroundHighWaterThresholdMB() else { return }
 
-            self.lastAutoHighWaterTrimAt = now
             self.triggerAutoGentleTrimWithVerify(
                 reason: "post_load_heavy",
                 targetPID: activePID,
@@ -801,7 +802,12 @@ extension BrowserViewController {
     }
 
     func triggerAutoGentleTrimWithVerify(reason: String, targetPID: Int32, beforeFP: Int) {
-        performLosslessMemoryTrim(deep: false, reason: reason, showToast: false)
+        let executed = performLosslessMemoryTrim(deep: false, reason: reason, showToast: false)
+        guard executed else {
+            JBLog("MEMORY", "Auto gentle trim verify skipped reason=inner_cooldown trigger=\(reason) pid=\(targetPID)")
+            return
+        }
+        lastAutoHighWaterTrimAt = Date().timeIntervalSince1970
 
         autoTrimVerifyWorkItem?.cancel()
         let verifyItem = DispatchWorkItem { [weak self] in
@@ -810,26 +816,44 @@ extension BrowserViewController {
             let afterFP = JBBridgeProcessFootprintMB(targetPID)
             if afterFP <= 0 {
                 self.autoHighWaterTrimCooldown = 180.0
+                JBLog("MEMORY", "Auto gentle trim verify skipped reason=pid_gone trigger=\(reason) pid=\(targetPID) before=\(beforeFP)M nextCooldown=180s")
                 return
             }
             let savedMB = beforeFP - afterFP
-            self.autoHighWaterTrimCooldown = (savedMB < 40) ? 360.0 : 180.0
+            let state: String
+            if savedMB < 0 {
+                state = "page_growing"
+                self.autoHighWaterTrimCooldown = 180.0
+            } else if savedMB < 40 {
+                state = "low_gain"
+                self.autoHighWaterTrimCooldown = 360.0
+            } else {
+                state = "effective"
+                self.autoHighWaterTrimCooldown = 180.0
+            }
             JBLog(
                 "MEMORY",
-                "Auto gentle trim verify reason=\(reason) pid=\(targetPID) before=\(beforeFP)M after=\(afterFP)M saved=\(savedMB)M nextCooldown=\(Int(self.autoHighWaterTrimCooldown))s"
+                "Auto gentle trim verify reason=\(reason) pid=\(targetPID) before=\(beforeFP)M after=\(afterFP)M saved=\(savedMB)M state=\(state) nextCooldown=\(Int(self.autoHighWaterTrimCooldown))s"
             )
         }
         autoTrimVerifyWorkItem = verifyItem
         DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: verifyItem)
     }
 
-    func performLosslessMemoryTrim(deep: Bool, reason: String, showToast: Bool) {
+    @discardableResult
+    func performLosslessMemoryTrim(deep: Bool, reason: String, showToast: Bool) -> Bool {
         let now = Date().timeIntervalSince1970
         let isManual = showToast || reason == "manual_cc"
         if !isManual && deep && (now - lastDeepTrimAt) < 30.0 {
             JBBridgeReleaseMallocPressure()
             JBLogVerbose("MEMORY", "Skipped redundant deep trim (cooldown 30s) reason=\(reason)")
-            return
+            return false
+        }
+
+        let minAutoCooldown: TimeInterval = (reason == "fg_high_water" || reason == "post_load_heavy") ? 175.0 : 180.0
+        let cooldownPassed = (now - lastAutoTrimAt) >= minAutoCooldown
+        if !isManual && !deep && !cooldownPassed {
+            return false
         }
 
         let beforeMB = currentTotalFootprintMB()
@@ -844,8 +868,6 @@ extension BrowserViewController {
         TabSnapshotStore.shared.purgeMemoryCache()
         JBBridgeReleaseHostMemory()
 
-        let minAutoCooldown: TimeInterval = (reason == "fg_high_water" || reason == "post_load_heavy") ? 175.0 : 180.0
-        let cooldownPassed = (now - lastAutoTrimAt) >= minAutoCooldown
         let mode = deep ? "deep" : "gentle"
         let specs = collectAllLivePIDSpecs()
 
@@ -897,6 +919,7 @@ extension BrowserViewController {
                 )
             }
         }
+        return true
     }
 
     @objc private func handleMemoryWarning() {
@@ -990,6 +1013,7 @@ extension BrowserViewController {
         idleDehydrateTimer?.invalidate()
         idleDehydrateTimer = nil
         cancelPendingPostLoadHeavyTrim()
+        resetKeyboardZoomTracking()
 
         if !isRapidBounce {
             captureCurrentTabScrollRatio()

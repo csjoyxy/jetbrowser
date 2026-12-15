@@ -452,6 +452,11 @@ final class BrowserViewController: UIViewController,
     var isAddressBarManuallyLockedMinimized: Bool = false
     private var panAnchorY: CGFloat = 0
     var bgEpochCounter: UInt = 1
+    var isInBackgroundFreeze: Bool = false
+    var lastBgFreezeAt: TimeInterval = 0
+    var lastNavLogKey: String = ""
+    var lastNavLogAt: TimeInterval = 0
+    var diagHintShownHosts: Set<String> = []
     var lastDidFinishJetsamApplyAt: TimeInterval = 0
     var lastForegroundJetsamApplyAt: TimeInterval = 0
     var lastForegroundJetsamPIDSpecs: [String] = []
@@ -1395,6 +1400,8 @@ final class BrowserViewController: UIViewController,
         if inheritedConfiguration == nil {
             wkConfig.websiteDataStore = dataStore(for: tab.space)
             JBBridgeAttachSharedBFCacheProcessPool(wkConfig)
+            let osVer = ProcessInfo.processInfo.operatingSystemVersion
+            wkConfig.applicationNameForUserAgent = "Version/\(osVer.majorVersion).\(osVer.minorVersion) Mobile/15E148 Safari/604.1"
         }
         wkConfig.allowsInlineMediaPlayback = true
         wkConfig.mediaTypesRequiringUserActionForPlayback = [.audio]

@@ -112,11 +112,13 @@ extension BrowserViewController:
         if message.name == WebCompatEngine.diagnosticMessageHandlerName {
             guard let dict = message.body as? [String: Any] else { return }
             let host = JBURLHelper.hostKey(message.webView?.url?.absoluteString)
+            let frame = (dict["frame"] as? String) ?? "top"
             let kind = (dict["kind"] as? String) ?? "error"
             let src = (dict["src"] as? String) ?? ""
             let line = (dict["line"] as? NSNumber)?.intValue ?? 0
             let col = (dict["col"] as? NSNumber)?.intValue ?? 0
             let msg = (dict["msg"] as? String) ?? ""
+            let frameSuffix = (frame != "top") ? " frame=sub" : ""
             let now = Date().timeIntervalSince1970
 
             let staleWindow: TimeInterval = 300.0
@@ -131,7 +133,7 @@ extension BrowserViewController:
                 }
                 if sameError {
                     let suffix = (prev.suppressedCount > 0 && age <= staleWindow) ? " suppressed=\(prev.suppressedCount)" : ""
-                    JBLogVerbose("WEB-ERR", "host=\(host) kind=\(kind) src=\(src):\(line):\(col) msg=\(msg)\(suffix)")
+                    JBLogVerbose("WEB-ERR", "host=\(host) kind=\(kind) src=\(src):\(line):\(col) msg=\(msg)\(frameSuffix)\(suffix)")
                     lastWebErrorRecord = WebErrorDedupRecord(
                         host: host,
                         kind: kind,
@@ -153,7 +155,7 @@ extension BrowserViewController:
                 }
             }
 
-            JBLogVerbose("WEB-ERR", "host=\(host) kind=\(kind) src=\(src):\(line):\(col) msg=\(msg)")
+            JBLogVerbose("WEB-ERR", "host=\(host) kind=\(kind) src=\(src):\(line):\(col) msg=\(msg)\(frameSuffix)")
             lastWebErrorRecord = WebErrorDedupRecord(
                 host: host,
                 kind: kind,
@@ -164,6 +166,38 @@ extension BrowserViewController:
                 timestamp: now,
                 suppressedCount: 0
             )
+
+            if message.webView === currentWebView,
+               !host.isEmpty,
+               !diagHintShownHosts.contains(host),
+               (kind == "error" || kind == "rejection") {
+                let currentURLStr = currentWebView?.url?.absoluteString ?? currentTab?.urlString ?? ""
+                let lowerMsg = msg.lowercased()
+                if shouldEnforceLockdown(forURL: currentURLStr)
+                    && (lowerMsg.contains("indexeddb") || lowerMsg.contains("webassembly")) {
+                    diagHintShownHosts.insert(host)
+                    JBToastBanner.show(
+                        in: view,
+                        message: "当前站点受 Lockdown 限制，可在地址栏左侧「网站设置」放行白名单",
+                        symbol: "exclamationmark.triangle.fill",
+                        tint: .systemOrange
+                    )
+                } else if !config.webCompatEnabled || (config.siteOverrides[host]?.webCompatDisabled == true) {
+                    let modernAPIs = ["withResolvers", "checkVisibility", "groupBy", "toSorted", "toReversed", "findLast"]
+                    let hitModernAPI = modernAPIs.contains { api in
+                        msg.contains(api) || lowerMsg.contains(api.lowercased())
+                    }
+                    if hitModernAPI {
+                        diagHintShownHosts.insert(host)
+                        JBToastBanner.show(
+                            in: view,
+                            message: "页面依赖现代 JS 接口，建议开启「WebCompat 兼容层」避免白屏",
+                            symbol: "exclamationmark.triangle.fill",
+                            tint: .systemOrange
+                        )
+                    }
+                }
+            }
             return
         }
 
@@ -321,17 +355,41 @@ extension BrowserViewController:
             }
 
             // 3. Per-webpage Desktop/Mobile Content Mode & Per-Site Lockdown Mode
+            let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+            let isHTTP = (scheme == "http" || scheme == "https")
+            let policyURLStr: String = {
+                if isMainFrame && isHTTP {
+                    return url.absoluteString
+                }
+                if let mainURLStr = webView.url?.absoluteString,
+                   let mainURL = URL(string: mainURLStr),
+                   let mainScheme = mainURL.scheme?.lowercased(),
+                   (mainScheme == "http" || mainScheme == "https") {
+                    return mainURLStr
+                }
+                if let tid = webViews.first(where: { $0.value === webView })?.key,
+                   let tabURLStr = config.tabs.first(where: { $0.id == tid })?.urlString,
+                   let tabURL = URL(string: tabURLStr),
+                   let tabScheme = tabURL.scheme?.lowercased(),
+                   (tabScheme == "http" || tabScheme == "https") {
+                    return tabURLStr
+                }
+                return url.absoluteString
+            }()
+
             let uaMode = WebCompatEngine.effectiveUAMode(
-                forURL: url.absoluteString,
+                forURL: policyURLStr,
                 defaultMode: config.defaultUAMode,
                 siteOverrides: config.siteOverrides
             )
             preferences.preferredContentMode = (uaMode == .desktopMac) ? .desktop : .mobile
 
-            let enforceLockdown = shouldEnforceLockdown(forURL: url.absoluteString)
+            let enforceLockdown = shouldEnforceLockdown(forURL: policyURLStr)
             JBBridgeApplyWebpageLockdownPreference(preferences, enforceLockdown)
 
-            if (navigationAction.targetFrame?.isMainFrame ?? true) && (scheme == "http" || scheme == "https") {
+            if isMainFrame && isHTTP {
+                JBBridgeApplyWebpageLockdownPreference(webView.configuration.defaultWebpagePreferences, enforceLockdown)
+                webView.configuration.defaultWebpagePreferences.preferredContentMode = preferences.preferredContentMode
                 let desiredUA = WebCompatEngine.customUserAgentString(for: uaMode)
                 if webView.customUserAgent != desiredUA {
                     webView.customUserAgent = desiredUA
@@ -341,10 +399,17 @@ extension BrowserViewController:
                 if !targetHost.isEmpty && targetHost != curHost {
                     injectConfiguredScriptsAndRules(into: webView.configuration.userContentController, forURL: url.absoluteString)
                 }
-                JBLogVerbose(
-                    "NAV",
-                    "url=\(JBLogger.maskURL(url)) ua=\(uaMode.rawValue) lockdown=\(enforceLockdown) compat=\(config.webCompatEnabled) exp=\(config.unlockExperimentalWebKit)"
-                )
+                let navKey = "\(ObjectIdentifier(webView).hashValue)|\(JBLogger.maskURL(url))|\(navigationAction.targetFrame == nil ? "new" : "main")"
+                let now = ProcessInfo.processInfo.systemUptime
+                if navKey != lastNavLogKey || (now - lastNavLogAt) >= 0.2 {
+                    lastNavLogKey = navKey
+                    lastNavLogAt = now
+                    let targetSuffix = (navigationAction.targetFrame == nil) ? " target=new" : ""
+                    JBLogVerbose(
+                        "NAV",
+                        "url=\(JBLogger.maskURL(url)) ua=\(uaMode.rawValue) lockdown=\(enforceLockdown) compat=\(config.webCompatEnabled) exp=\(config.unlockExperimentalWebKit)\(targetSuffix)"
+                    )
+                }
             }
         }
 
@@ -910,20 +975,80 @@ setTimeout(function() {
         PageTranslationEngine.shared.probeAndAutoTranslateIfNeeded(on: webView, config: config) { [weak self] in
             self?.refreshAddressBarState()
         }
+        if config.effectiveLogLevel == .verbose,
+           webView === currentWebView,
+           let finishURL = webView.url,
+           let scheme = finishURL.scheme?.lowercased(),
+           (scheme == "http" || scheme == "https") {
+            let expectedHost = JBURLHelper.hostKey(finishURL.absoluteString)
+            if !expectedHost.isEmpty {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self, weak webView] in
+                    guard let self = self,
+                          let webView = webView,
+                          self.config.effectiveLogLevel == .verbose,
+                          webView === self.currentWebView else {
+                        return
+                    }
+                    let currentHost = JBURLHelper.hostKey(webView.url?.absoluteString)
+                    guard !currentHost.isEmpty, currentHost == expectedHost else { return }
+                    let probeJS = """
+(() => {
+  try {
+    var b = document.body;
+    var r = b ? b.getBoundingClientRect() : null;
+    var txt = (b && b.innerText) ? b.innerText.trim().length : 0;
+    return {
+      rs: String(document.readyState || ''),
+      ch: b ? Number(b.childElementCount || 0) : -1,
+      visTxt: Number(txt),
+      cvs: Number(document.querySelectorAll('canvas').length || 0),
+      ifr: Number(document.querySelectorAll('iframe').length || 0),
+      bh: r ? Math.round(r.height) : -1
+    };
+  } catch (_) {
+    return null;
+  }
+})();
+"""
+                    webView.evaluateJavaScript(probeJS) { [weak self, weak webView] result, _ in
+                        guard let self = self,
+                              let webView = webView,
+                              self.config.effectiveLogLevel == .verbose,
+                              webView === self.currentWebView,
+                              let dict = result as? [String: Any] else {
+                            return
+                        }
+                        let liveHost = JBURLHelper.hostKey(webView.url?.absoluteString)
+                        guard !liveHost.isEmpty, liveHost == expectedHost else { return }
+                        let rs = (dict["rs"] as? String) ?? ""
+                        let ch = (dict["ch"] as? NSNumber)?.intValue ?? -1
+                        let visTxt = (dict["visTxt"] as? NSNumber)?.intValue ?? 0
+                        let cvs = (dict["cvs"] as? NSNumber)?.intValue ?? 0
+                        let ifr = (dict["ifr"] as? NSNumber)?.intValue ?? 0
+                        let bh = (dict["bh"] as? NSNumber)?.intValue ?? -1
+                        if visTxt == 0 || ch <= 0 || bh <= 0 {
+                            JBLogVerbose("DOM-PROBE", "host=\(liveHost) rs=\(rs) ch=\(ch) visTxt=\(visTxt) cvs=\(cvs) ifr=\(ifr) bh=\(bh)")
+                        }
+                    }
+                }
+            }
+        }
         if webView === currentWebView {
             let now = Date().timeIntervalSince1970
             let currentSpecs = collectActivePIDSpecs(includeCurrentTab: config.jetsamBgGuardEnabled)
             let pidsChanged = (currentSpecs != lastForegroundJetsamPIDSpecs)
-            let cooldown: TimeInterval = hasOffscreenLiveLockedTabs() ? 6.0 : 20.0
-            if pidsChanged || (now - lastDidFinishJetsamApplyAt) >= cooldown {
+            if pidsChanged {
                 lastDidFinishJetsamApplyAt = now
                 applyForegroundJetsamProtectionSoon()
+            } else if (now - lastDidFinishJetsamApplyAt) >= 25.0 {
+                lastDidFinishJetsamApplyAt = now
+                applyForegroundJetsamProtectionSoon(singleWaveOnly: true)
             }
         } else if finishedTabKeepAliveLocked || hasLiveBackgroundLockedTabs() {
             let now = Date().timeIntervalSince1970
-            if (now - lastDidFinishJetsamApplyAt) >= 8.0 {
+            if (now - lastDidFinishJetsamApplyAt) >= 25.0 {
                 lastDidFinishJetsamApplyAt = now
-                applyForegroundJetsamProtectionSoon()
+                applyForegroundJetsamProtectionSoon(singleWaveOnly: true)
             }
         }
     }

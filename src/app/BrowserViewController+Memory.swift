@@ -557,8 +557,8 @@ extension BrowserViewController {
             args.append(contentsOf: specs)
             var rc: Int32 = -1
             let out = JBBridgeRunJetBrowserCtl(args, &rc)
-            let shouldLog = (reason != "idle_tick")
-                || BrowserViewController.hasInterestingJetsamChange(in: out, rc: rc)
+            let suppressUnchangedLog = (reason == "idle_tick" || reason == "wave_2of3" || reason == "wave_3of3")
+            let shouldLog = !suppressUnchangedLog || BrowserViewController.hasInterestingJetsamChange(in: out, rc: rc)
             if shouldLog {
                 let compact = out
                     .components(separatedBy: .newlines)
@@ -573,7 +573,7 @@ extension BrowserViewController {
         }
     }
 
-    func applyForegroundJetsamProtectionSoon() {
+    func applyForegroundJetsamProtectionSoon(singleWaveOnly: Bool = false) {
         let globalGuard = config.jetsamBgGuardEnabled
         let hasLocked = hasLiveBackgroundLockedTabs()
         guard globalGuard || hasLocked else { return }
@@ -581,7 +581,7 @@ extension BrowserViewController {
         BrowserViewController.foregroundJetsamWaveGen &+= 1
         let waveGen = BrowserViewController.foregroundJetsamWaveGen
         // Use staggered waves when locked tabs live off-screen so delayed RunningBoard demotions after detach are caught
-        let delays: [TimeInterval] = hasOffscreenLiveLockedTabs() ? [0.6, 2.5, 6.0] : [0.6]
+        let delays: [TimeInterval] = singleWaveOnly ? [0.6] : (hasOffscreenLiveLockedTabs() ? [0.6, 2.5, 6.0] : [0.6])
         let totalWaves = delays.count
         for (idx, delay) in delays.enumerated() {
             let waveNum = idx + 1
@@ -870,18 +870,26 @@ extension BrowserViewController {
     }
 
     @objc private func handleDidEnterBackground() {
+        guard !isInBackgroundFreeze else { return }
+        isInBackgroundFreeze = true
+        let now = ProcessInfo.processInfo.systemUptime
+        let isRapidBounce = (lastBgFreezeAt > 0 && (now - lastBgFreezeAt) < 0.8)
+        lastBgFreezeAt = now
+
         idleDehydrateTimer?.invalidate()
         idleDehydrateTimer = nil
 
-        captureCurrentTabScrollRatio()
-        if let activeId = currentTab?.id {
-            captureSnapshotForTab(id: activeId)
+        if !isRapidBounce {
+            captureCurrentTabScrollRatio()
+            if let activeId = currentTab?.id {
+                captureSnapshotForTab(id: activeId)
+            }
+            config.save(immediate: true)
+            HistoryStore.shared.flushPendingSave()
+            flushPersistentDataStoreCookies()
         }
-        config.save(immediate: true)
-        HistoryStore.shared.flushPendingSave()
-        flushPersistentDataStoreCookies()
 
-        reconcileAutoLowPowerMode()
+        reconcileAutoLowPowerMode(immediateRestore: true)
 
         // Detach off-screen webViews from window layer tree
         let activeId = currentTab?.id
@@ -898,8 +906,10 @@ extension BrowserViewController {
 
         // Release only host-side caches on background transition; never wake sleeping locked WebViews via trim IPC
         TabSnapshotStore.shared.purgeMemoryCache()
-        JBBridgeReleaseHostMemory()
-        JBBridgeReleaseMallocPressure()
+        if !isRapidBounce {
+            JBBridgeReleaseHostMemory()
+            JBBridgeReleaseMallocPressure()
+        }
         bgEpochCounter &+= 1
         BrowserViewController.foregroundJetsamWaveGen &+= 1
         writeBgEpoch(bgEpochCounter)
@@ -917,6 +927,7 @@ extension BrowserViewController {
     }
 
     @objc private func handleWillEnterForeground() {
+        isInBackgroundFreeze = false
         lastForegroundTransitionUptime = ProcessInfo.processInfo.systemUptime
         // Cancel any in-flight --bg-guard waves within <= 1s
         bgEpochCounter &+= 1
@@ -933,6 +944,7 @@ extension BrowserViewController {
     }
 
     @objc private func handleDidBecomeActive() {
+        isInBackgroundFreeze = false
         restoreBgTerminatedActiveTabIfNeeded()
         reconcileAutoLowPowerMode()
         if hasOffscreenLiveLockedTabs(),

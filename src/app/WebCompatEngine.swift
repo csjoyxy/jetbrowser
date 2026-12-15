@@ -1912,7 +1912,7 @@ enum WebCompatEngine {
         return WKUserScript(
             source: diagnosticJavaScript,
             injectionTime: .atDocumentStart,
-            forMainFrameOnly: true,
+            forMainFrameOnly: false,
             in: .page
         )
     }
@@ -1924,7 +1924,15 @@ enum WebCompatEngine {
   window.__jbDiagInstalled = true;
 
   var sent = 0;
-  var maxCount = 8;
+  var maxCount = 32;
+  var dedupWindowMs = 5000;
+  var recentByKey = Object.create(null);
+  var frameTag = 'top';
+  try {
+    frameTag = (window === window.top) ? 'top' : 'sub';
+  } catch (_) {
+    frameTag = 'sub';
+  }
 
   function sanitizeSource(raw) {
     try {
@@ -1945,14 +1953,23 @@ enum WebCompatEngine {
       if (sent >= maxCount) return;
       var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.jbDiag;
       if (!handler) return;
-      sent += 1;
+      var safeKind = String(kind || 'error');
       var text = String(msg || '').slice(0, 240);
+      var now = Date.now();
+      var dedupKey = safeKind + '|' + text;
+      var prevAt = recentByKey[dedupKey];
+      if (typeof prevAt === 'number' && (now - prevAt) < dedupWindowMs) {
+        return;
+      }
+      recentByKey[dedupKey] = now;
+      sent += 1;
       handler.postMessage({
-        kind: String(kind || 'error'),
+        kind: safeKind,
         msg: text,
         src: sanitizeSource(src),
         line: Number(line) || 0,
-        col: Number(col) || 0
+        col: Number(col) || 0,
+        frame: frameTag
       });
     } catch (_) {}
   }
@@ -1962,8 +1979,60 @@ enum WebCompatEngine {
       try {
         if (!e) return;
         var msg = e.message || (e.error && e.error.message) || '';
-        if (!msg) return;
-        postDiag('error', msg, e.filename || '', e.lineno || 0, e.colno || 0);
+        if (msg) {
+          postDiag('error', msg, e.filename || '', e.lineno || 0, e.colno || 0);
+          return;
+        }
+        var target = e.target;
+        if (target && target !== window && target.tagName) {
+          var tag = String(target.tagName).toUpperCase();
+          if (tag === 'SCRIPT' || tag === 'LINK' || tag === 'IFRAME') {
+            var rawURL = String(target.src || target.href || '');
+            var cleanRes = sanitizeSource(rawURL);
+            postDiag('resource', tag.toLowerCase() + ' load failed: ' + (cleanRes || 'unknown'), rawURL, 0, 0);
+          }
+        }
+      } catch (_) {}
+    }, true);
+  } catch (_) {}
+
+  try {
+    var origConsoleError = console.error;
+    if (typeof origConsoleError === 'function') {
+      console.error = function() {
+        try {
+          origConsoleError.apply(console, arguments);
+        } catch (_) {}
+        try {
+          var parts = [];
+          for (var i = 0; i < arguments.length && i < 2; i++) {
+            try {
+              var arg = arguments[i];
+              if (arg && typeof arg === 'object' && arg.message) {
+                parts.push(String(arg.message));
+              } else {
+                parts.push(String(arg));
+              }
+            } catch (_) {
+              parts.push('[unprintable]');
+            }
+          }
+          var errText = parts.join(' ').trim();
+          if (errText) {
+            postDiag('console_error', errText.slice(0, 240), location.pathname || '/', 0, 0);
+          }
+        } catch (_) {}
+      };
+    }
+  } catch (_) {}
+
+  try {
+    window.addEventListener('securitypolicyviolation', function(e) {
+      try {
+        if (!e) return;
+        var directive = String(e.violatedDirective || '');
+        var blocked = sanitizeSource(String(e.blockedURI || ''));
+        postDiag('csp', 'violated=' + directive + ' blocked=' + (blocked || 'none'), location.pathname || '/', e.lineNumber || 0, e.columnNumber || 0);
       } catch (_) {}
     });
   } catch (_) {}

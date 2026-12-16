@@ -909,8 +909,10 @@ extension BrowserViewController:
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         UserscriptManager.shared.resetMenuCommands(for: webView)
         PageTranslationEngine.shared.resetState(for: webView)
+        userManuallyZoomedWebViewIds.remove(ObjectIdentifier(webView))
         if webView === currentWebView {
             cancelPendingPostLoadHeavyTrim()
+            resetRotationZoomTracking()
             errorOverlay.isHidden = true
             refreshAddressBarState()
         }
@@ -920,8 +922,10 @@ extension BrowserViewController:
         if let (tid, _) = webViews.first(where: { $0.value === webView }) {
             downloadOnlyTabIds.remove(tid)
         }
+        userManuallyZoomedWebViewIds.remove(ObjectIdentifier(webView))
         applyPageZoom(to: webView, url: webView.url)
         if webView === currentWebView {
+            resetRotationZoomTracking()
             reconcileAutoLowPowerMode()
         }
     }

@@ -1014,6 +1014,20 @@ extension BrowserViewController {
         idleDehydrateTimer = nil
         cancelPendingPostLoadHeavyTrim()
         resetKeyboardZoomTracking()
+        if let tab = currentTab,
+           !tab.isStartPage,
+           let wv = currentWebView,
+           rotationSessionActive,
+           preRotationWasAtMinZoom,
+           ObjectIdentifier(wv) == preRotationWebViewId,
+           !userManuallyZoomedWebViewIds.contains(ObjectIdentifier(wv)),
+           abs(JBWebViewGetViewScale(wv) - preRotationViewScale) <= 0.001 {
+            let sv = wv.scrollView
+            if sv.minimumZoomScale > 0 && sv.zoomScale > sv.minimumZoomScale + 0.02 {
+                sv.setZoomScale(sv.minimumZoomScale, animated: false)
+            }
+        }
+        resetRotationZoomTracking()
 
         if !isRapidBounce {
             captureCurrentTabScrollRatio()

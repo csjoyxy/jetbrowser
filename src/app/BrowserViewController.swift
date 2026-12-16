@@ -547,7 +547,7 @@ final class BrowserViewController: UIViewController,
         )
 
         ensureValidSelection(in: config.activeSpace)
-        renderActiveTab()
+        renderActiveTab(keepHibernatedStandby: true)
         startForegroundIdleTimer()
 
         BookmarkSyncEngine.shared.triggerLaunchSilentSyncIfNeeded()

@@ -409,14 +409,6 @@ void JBBridgeTrimWebViewMemory(WKWebView *webView, BOOL clearBFCache, BOOL suspe
     if (suspendMedia) {
         JBInvokeVoidSelectorSafely(webView, @"_suspendAllMediaPlayback");
     }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    id pool = webView.configuration.processPool;
-#pragma clang diagnostic pop
-    if (pool) {
-        JBInvokeVoidSelectorSafely(pool, @"_clearWebProcessCache");
-        JBInvokeVoidSelectorSafely(pool, @"_garbageCollectJavaScriptObjectsForTesting");
-    }
 }
 
 void JBBridgeReapWebContentPIDsAsync(NSArray<NSNumber *> *victimPIDs,
@@ -597,6 +589,14 @@ void JBBridgeAttachSharedBFCacheProcessPool(WKWebViewConfiguration *config) {
     if (!config) return;
     config.processPool = JBSharedBFCacheProcessPool();
 }
+
+void JBBridgeTrimSharedProcessPool(WKWebView *anchorWebView) {
+    id pool = anchorWebView ? anchorWebView.configuration.processPool : JBSharedBFCacheProcessPool();
+    if (pool) {
+        JBInvokeVoidSelectorSafely(pool, @"_clearWebProcessCache");
+        JBInvokeVoidSelectorSafely(pool, @"_garbageCollectJavaScriptObjectsForTesting");
+    }
+}
 #pragma clang diagnostic pop
 
 void JBBridgeConfigureBFCachePreferences(WKPreferences *prefs) {
@@ -715,12 +715,13 @@ NSInteger JBBridgeUnlockExperimentalWebKitFeatures(WKPreferences *prefs) {
     return unlockedCount;
 }
 
-void JBBridgeConfigureWebViewModernExtras(WKWebView *webView) {
+void JBBridgeConfigureWebViewModernExtras(WKWebView *webView, BOOL inspectable) {
     if (!webView) return;
+    // Enable Web Inspector on demand only (e.g. verbose logging) to avoid persistent debug overhead
     SEL inspSel = NSSelectorFromString(@"setInspectable:");
     if ([webView respondsToSelector:inspSel]) {
         @try {
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(webView, inspSel, YES);
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(webView, inspSel, inspectable);
         } @catch (__unused NSException *ex) {}
     }
 }

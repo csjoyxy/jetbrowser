@@ -700,6 +700,15 @@ private struct EngineAndCompatSettingsView: View {
                 Toggle("注入 ES2023~ES2026 标准兼容层", isOn: $model.config.webCompatEnabled)
                     .onChange(of: model.config.webCompatEnabled) { _ in model.commitChange() }
 
+                if !model.config.webCompatEnabled && model.config.defaultUAMode != .nativeIOS16 {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                        Text("当前已伪装 Safari 18.4 UA 但关闭了 ES2023~2026 兼容层，iOS 15/16 访问现代站点极易白屏；建议保持开启兼容层，或切回原生 UA。")
+                    }
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                }
+
                 Toggle(isOn: $model.config.unlockExperimentalWebKit) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("解锁 WebKit 隐藏现代实验特性")
@@ -918,10 +927,14 @@ private struct MemoryAndPowerSettingsView: View {
                 Stepper(
                     "单网页软内存上限：\(model.config.maxWebContentMB) MB",
                     value: $model.config.maxWebContentMB,
-                    in: 300...750,
+                    in: 300...1200,
                     step: 50
                 )
                 .onChange(of: model.config.maxWebContentMB) { _ in model.commitChange() }
+
+                Text("重度 AI 站点（如 Gemini、Antigravity 等）常驻约 800~1000 MB，建议调至 950~1050 MB 以防切后台失保。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
 
                 Button("立即脱水全部后台标签（保留滚动进度）") {
                     let count = model.onDehydrateAllBackground?() ?? 0

@@ -182,7 +182,7 @@ extension BrowserViewController {
         }
         let snapCfg = WKSnapshotConfiguration()
         snapCfg.afterScreenUpdates = false
-        snapCfg.snapshotWidth = NSNumber(value: Int(min(480, max(260, wv.bounds.width))))
+        snapCfg.snapshotWidth = NSNumber(value: Int(min(320, max(220, wv.bounds.width))))
         let isIncog = tab.space.isIncognito
         wv.takeSnapshot(with: snapCfg) { image, _ in
             if let img = image {
@@ -407,7 +407,7 @@ extension BrowserViewController {
             }
         }
 
-        // Proactive 4GB RAM watermark guard (reuses 60s timer, zero extra wakeups)
+        // Proactive 4GB RAM background-tab cap guard (reuses 60s timer; avoid trimming while active)
         if UIApplication.shared.applicationState == .active && !webViews.isEmpty {
             defer {
                 if hasOffscreenLiveLockedTabs() {
@@ -438,12 +438,21 @@ extension BrowserViewController {
                 config.save()
                 reapVictimPIDsAsync(victimPIDs)
                 JBBridgeReleaseHostMemory()
-                return
             }
 
-            let totalMB = currentTotalFootprintMB()
-            if totalMB >= 720 && (now - lastAutoTrimAt) >= 180.0 {
-                performLosslessMemoryTrim(deep: false, reason: "proactive_watermark", showToast: false)
+            // Proactive foreground-idle high-water gentle trim (active state only; never wakes background processes)
+            if activeId != nil,
+               let activeWV = currentWebView {
+                let activePID = JBBridgeWebViewContentPID(activeWV)
+                let activeWebMB = activePID > 0 ? max(0, JBBridgeProcessFootprintMB(activePID)) : 0
+                let highWaterMB = foregroundHighWaterThresholdMB()
+                if activePID > 0,
+                   activeWebMB >= highWaterMB,
+                   !activeWV.isLoading,
+                   (now - lastUserTouchTime) >= 20.0,
+                   (now - lastAutoHighWaterTrimAt) >= autoHighWaterTrimCooldown {
+                    triggerAutoGentleTrimWithVerify(reason: "fg_high_water", targetPID: activePID, beforeFP: activeWebMB)
+                }
             }
             return
         }
@@ -503,15 +512,42 @@ extension BrowserViewController {
         return config.tabs.contains { $0.keepAliveLocked && webViews[$0.id] != nil }
     }
 
-    private func hasOffscreenLiveLockedTabs() -> Bool {
+    func hasOffscreenLiveLockedTabs() -> Bool {
         let activeId = currentTab?.id
         return config.tabs.contains { $0.id != activeId && $0.keepAliveLocked && webViews[$0.id] != nil }
+    }
+
+    private static func hasInterestingJetsamChange(in output: String, rc: Int32) -> Bool {
+        if rc != 0 { return true }
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if line.hasPrefix("OVER_MEM") || line.hasPrefix("ERR") || line.hasPrefix("GONE") {
+                return true
+            }
+            if line.hasPrefix("OK ") {
+                let parts = line.split(separator: " ")
+                var beforeVal: String? = nil
+                var afterVal: String? = nil
+                for p in parts {
+                    if p.hasPrefix("before=") {
+                        beforeVal = String(p.dropFirst("before=".count))
+                    } else if p.hasPrefix("after=") {
+                        afterVal = String(p.dropFirst("after=".count))
+                    }
+                }
+                if let b = beforeVal, let a = afterVal, b != a {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private func runForegroundJetsamApply(reason: String) {
         let globalGuard = config.jetsamBgGuardEnabled
         let hasLocked = hasLiveBackgroundLockedTabs()
-        guard UIApplication.shared.applicationState == .active,
+        guard UIApplication.shared.applicationState != .background,
               globalGuard || hasLocked else {
             return
         }
@@ -519,25 +555,40 @@ extension BrowserViewController {
         let maxMB = config.maxWebContentMB
         let specs = collectActivePIDSpecs(includeCurrentTab: globalGuard)
         guard !specs.isEmpty else { return }
+
+        let now = Date().timeIntervalSince1970
+        if reason == "idle_tick" && (now - lastForegroundJetsamApplyAt) < 15.0 {
+            return
+        }
+        if specs == lastForegroundJetsamPIDSpecs && (now - lastForegroundJetsamApplyAt) < 1.2 {
+            return
+        }
+        lastForegroundJetsamApplyAt = now
+        lastForegroundJetsamPIDSpecs = specs
+
         let modeLabel = globalGuard ? "global" : "locked_only"
         BrowserViewController.jetsamCtlQueue.async {
             var args = ["--apply", "\(band)", "\(maxMB)"]
             args.append(contentsOf: specs)
             var rc: Int32 = -1
             let out = JBBridgeRunJetBrowserCtl(args, &rc)
-            let compact = out
-                .components(separatedBy: .newlines)
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty }
-                .joined(separator: " | ")
-            JBLogVerbose(
-                "JETSAM",
-                "fg --apply reason=\(reason) mode=\(modeLabel) band=\(band) maxMB=\(maxMB) rc=\(rc) \(compact.isEmpty ? "(empty)" : compact)"
-            )
+            let suppressUnchangedLog = (reason == "idle_tick" || reason == "wave_2of3" || reason == "wave_3of3")
+            let shouldLog = !suppressUnchangedLog || BrowserViewController.hasInterestingJetsamChange(in: out, rc: rc)
+            if shouldLog {
+                let compact = out
+                    .components(separatedBy: .newlines)
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " | ")
+                JBLogVerbose(
+                    "JETSAM",
+                    "fg --apply reason=\(reason) mode=\(modeLabel) band=\(band) maxMB=\(maxMB) rc=\(rc) \(compact.isEmpty ? "(empty)" : compact)"
+                )
+            }
         }
     }
 
-    func applyForegroundJetsamProtectionSoon() {
+    func applyForegroundJetsamProtectionSoon(singleWaveOnly: Bool = false) {
         let globalGuard = config.jetsamBgGuardEnabled
         let hasLocked = hasLiveBackgroundLockedTabs()
         guard globalGuard || hasLocked else { return }
@@ -545,7 +596,7 @@ extension BrowserViewController {
         BrowserViewController.foregroundJetsamWaveGen &+= 1
         let waveGen = BrowserViewController.foregroundJetsamWaveGen
         // Use staggered waves when locked tabs live off-screen so delayed RunningBoard demotions after detach are caught
-        let delays: [TimeInterval] = hasOffscreenLiveLockedTabs() ? [0.6, 2.5, 6.0] : [0.6]
+        let delays: [TimeInterval] = singleWaveOnly ? [0.6] : (hasOffscreenLiveLockedTabs() ? [0.6, 2.5, 6.0] : [0.6])
         let totalWaves = delays.count
         for (idx, delay) in delays.enumerated() {
             let waveNum = idx + 1
@@ -649,7 +700,7 @@ extension BrowserViewController {
         return specs
     }
 
-    private func webContentFootprintMB(forTabId tabId: String) -> Int {
+    func webContentFootprintMB(forTabId tabId: String) -> Int {
         guard let wv = webViews[tabId] else { return 0 }
         let pid = JBBridgeWebViewContentPID(wv)
         guard pid > 0 else { return 0 }
@@ -687,13 +738,122 @@ extension BrowserViewController {
         return total
     }
 
-    func performLosslessMemoryTrim(deep: Bool, reason: String, showToast: Bool) {
+    func foregroundHighWaterThresholdMB() -> Int {
+        let scaled = Int(Double(config.maxWebContentMB) * 0.85)
+        if config.maxWebContentMB >= 550 {
+            return min(600, max(520, scaled))
+        }
+        return min(config.maxWebContentMB, max(200, scaled))
+    }
+
+    func cancelPendingPostLoadHeavyTrim() {
+        postLoadHeavyTrimWorkItem?.cancel()
+        postLoadHeavyTrimWorkItem = nil
+    }
+
+    func schedulePostLoadHeavyTrimCheck(
+        forTabId tabId: String,
+        delay: TimeInterval = 15.0,
+        remainingDeferrals: Int = 1
+    ) {
+        cancelPendingPostLoadHeavyTrim()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.postLoadHeavyTrimWorkItem = nil
+            guard UIApplication.shared.applicationState == .active,
+                  let tab = self.currentTab,
+                  tab.id == tabId,
+                  !tab.isStartPage,
+                  let activeWV = self.currentWebView,
+                  !activeWV.isLoading else {
+                return
+            }
+
+            let now = Date().timeIntervalSince1970
+            let idleSec = now - self.lastUserTouchTime
+            if idleSec < 5.0 {
+                if remainingDeferrals > 0 {
+                    self.schedulePostLoadHeavyTrimCheck(
+                        forTabId: tabId,
+                        delay: 5.0,
+                        remainingDeferrals: remainingDeferrals - 1
+                    )
+                }
+                return
+            }
+
+            guard (now - self.lastAutoHighWaterTrimAt) >= self.autoHighWaterTrimCooldown else {
+                return
+            }
+
+            let activePID = JBBridgeWebViewContentPID(activeWV)
+            guard activePID > 0 else { return }
+            let fpMB = max(0, JBBridgeProcessFootprintMB(activePID))
+            guard fpMB >= self.foregroundHighWaterThresholdMB() else { return }
+
+            self.triggerAutoGentleTrimWithVerify(
+                reason: "post_load_heavy",
+                targetPID: activePID,
+                beforeFP: fpMB
+            )
+        }
+        postLoadHeavyTrimWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+    }
+
+    func triggerAutoGentleTrimWithVerify(reason: String, targetPID: Int32, beforeFP: Int) {
+        let executed = performLosslessMemoryTrim(deep: false, reason: reason, showToast: false)
+        guard executed else {
+            JBLog("MEMORY", "Auto gentle trim verify skipped reason=inner_cooldown trigger=\(reason) pid=\(targetPID)")
+            return
+        }
+        lastAutoHighWaterTrimAt = Date().timeIntervalSince1970
+
+        autoTrimVerifyWorkItem?.cancel()
+        let verifyItem = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.autoTrimVerifyWorkItem = nil
+            let afterFP = JBBridgeProcessFootprintMB(targetPID)
+            if afterFP <= 0 {
+                self.autoHighWaterTrimCooldown = 180.0
+                JBLog("MEMORY", "Auto gentle trim verify skipped reason=pid_gone trigger=\(reason) pid=\(targetPID) before=\(beforeFP)M nextCooldown=180s")
+                return
+            }
+            let savedMB = beforeFP - afterFP
+            let state: String
+            if savedMB < 0 {
+                state = "page_growing"
+                self.autoHighWaterTrimCooldown = 180.0
+            } else if savedMB < 40 {
+                state = "low_gain"
+                self.autoHighWaterTrimCooldown = 360.0
+            } else {
+                state = "effective"
+                self.autoHighWaterTrimCooldown = 180.0
+            }
+            JBLog(
+                "MEMORY",
+                "Auto gentle trim verify reason=\(reason) pid=\(targetPID) before=\(beforeFP)M after=\(afterFP)M saved=\(savedMB)M state=\(state) nextCooldown=\(Int(self.autoHighWaterTrimCooldown))s"
+            )
+        }
+        autoTrimVerifyWorkItem = verifyItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: verifyItem)
+    }
+
+    @discardableResult
+    func performLosslessMemoryTrim(deep: Bool, reason: String, showToast: Bool) -> Bool {
         let now = Date().timeIntervalSince1970
         let isManual = showToast || reason == "manual_cc"
         if !isManual && deep && (now - lastDeepTrimAt) < 30.0 {
             JBBridgeReleaseMallocPressure()
             JBLogVerbose("MEMORY", "Skipped redundant deep trim (cooldown 30s) reason=\(reason)")
-            return
+            return false
+        }
+
+        let minAutoCooldown: TimeInterval = (reason == "fg_high_water" || reason == "post_load_heavy") ? 175.0 : 180.0
+        let cooldownPassed = (now - lastAutoTrimAt) >= minAutoCooldown
+        if !isManual && !deep && !cooldownPassed {
+            return false
         }
 
         let beforeMB = currentTotalFootprintMB()
@@ -704,11 +864,10 @@ extension BrowserViewController {
         for wv in liveWebViews {
             JBBridgeTrimWebViewMemory(wv, deep, deep && (wv !== activeWV))
         }
+        JBBridgeTrimSharedProcessPool(liveWebViews.first)
         TabSnapshotStore.shared.purgeMemoryCache()
         JBBridgeReleaseHostMemory()
-        JBBridgeReleaseMallocPressure()
 
-        let cooldownPassed = (now - lastAutoTrimAt) >= 180.0
         let mode = deep ? "deep" : "gentle"
         let specs = collectAllLivePIDSpecs()
 
@@ -719,15 +878,29 @@ extension BrowserViewController {
                     lastDeepTrimAt = now
                 }
             }
+            let modeStr = mode
+            let trimReason = reason
             DispatchQueue.global(qos: .utility).async {
-                var args = ["--trim", mode]
+                var args = ["--trim", modeStr]
                 args.append(contentsOf: specs)
                 var rc: Int32 = -1
-                _ = JBBridgeRunJetBrowserCtl(args, &rc)
+                let out = JBBridgeRunJetBrowserCtl(args, &rc)
+                let lines = out
+                    .split(whereSeparator: \.isNewline)
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                let summaryLines = lines.filter { $0.hasPrefix("TRIM_SUM ") || $0.hasPrefix("ERR_") }
+                let compact = (summaryLines.isEmpty ? Array(lines.prefix(3)) : summaryLines)
+                    .joined(separator: " | ")
+                JBLogVerbose("MEMORY", "Kernel trim mode=\(modeStr) reason=\(trimReason) rc=\(rc) \(compact)")
             }
         }
 
         JBLog("MEMORY", "Lossless trim mode=\(mode) reason=\(reason) beforeMB=\(beforeMB) liveWV=\(liveWebViews.count)")
+
+        if UIApplication.shared.applicationState != .background && reason != "enter_bg" && hasOffscreenLiveLockedTabs() {
+            applyForegroundJetsamProtectionSoon()
+        }
 
         if showToast {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
@@ -746,6 +919,7 @@ extension BrowserViewController {
                 )
             }
         }
+        return true
     }
 
     @objc private func handleMemoryWarning() {
@@ -802,7 +976,15 @@ extension BrowserViewController {
             config.save()
         }
         reapVictimPIDsAsync(victimPIDs)
-        performLosslessMemoryTrim(deep: true, reason: "mem_warning", showToast: false)
+        let isBackground = (UIApplication.shared.applicationState == .background)
+        if isBackground {
+            // Avoid waking sleeping locked WebViews via IPC/notify_post while in background (prevents band 0 drops)
+            TabSnapshotStore.shared.purgeMemoryCache()
+            JBBridgeReleaseHostMemory()
+            JBBridgeReleaseMallocPressure()
+        } else {
+            performLosslessMemoryTrim(deep: true, reason: "mem_warning", showToast: false)
+        }
         let activeHost = JBURLHelper.hostKey(currentTab?.urlString)
         let logActiveHost = activeHost.isEmpty ? "-" : activeHost
         let appMBVal = JBBridgeCurrentProcessFootprintMB()
@@ -817,22 +999,47 @@ extension BrowserViewController {
             return ""
         }()
         let tier2Suffix = pinnedCount > 0 ? " pinnedFallback=\(pinnedCount)" : ""
-        JBLog("MEMORY", "System didReceiveMemoryWarning -> dehydrated \(count) background tabs\(tier2Suffix) + deep trim (active=\(logActiveHost) appMB=\(appMBText) activeWebMB=\(activeWebMBText) liveWV=\(webViews.count)\(bgMaxSuffix))")
+        let trimSuffix = isBackground ? " + host relief (bg skipped deep trim)" : " + deep trim"
+        JBLog("MEMORY", "System didReceiveMemoryWarning -> dehydrated \(count) background tabs\(tier2Suffix)\(trimSuffix) (active=\(logActiveHost) appMB=\(appMBText) activeWebMB=\(activeWebMBText) liveWV=\(webViews.count)\(bgMaxSuffix))")
     }
 
     @objc private func handleDidEnterBackground() {
+        guard !isInBackgroundFreeze else { return }
+        isInBackgroundFreeze = true
+        let now = ProcessInfo.processInfo.systemUptime
+        let isRapidBounce = (lastBgFreezeAt > 0 && (now - lastBgFreezeAt) < 0.8)
+        lastBgFreezeAt = now
+
         idleDehydrateTimer?.invalidate()
         idleDehydrateTimer = nil
-
-        captureCurrentTabScrollRatio()
-        if let activeId = currentTab?.id {
-            captureSnapshotForTab(id: activeId)
+        cancelPendingPostLoadHeavyTrim()
+        resetKeyboardZoomTracking()
+        if let tab = currentTab,
+           !tab.isStartPage,
+           let wv = currentWebView,
+           rotationSessionActive,
+           preRotationWasAtMinZoom,
+           ObjectIdentifier(wv) == preRotationWebViewId,
+           !userManuallyZoomedWebViewIds.contains(ObjectIdentifier(wv)),
+           abs(JBWebViewGetViewScale(wv) - preRotationViewScale) <= 0.001 {
+            let sv = wv.scrollView
+            if sv.minimumZoomScale > 0 && sv.zoomScale > sv.minimumZoomScale + 0.02 {
+                sv.setZoomScale(sv.minimumZoomScale, animated: false)
+            }
         }
-        config.save(immediate: true)
-        HistoryStore.shared.flushPendingSave()
-        flushPersistentDataStoreCookies()
+        resetRotationZoomTracking()
 
-        reconcileAutoLowPowerMode()
+        if !isRapidBounce {
+            captureCurrentTabScrollRatio()
+            if let activeId = currentTab?.id {
+                captureSnapshotForTab(id: activeId)
+            }
+            config.save(immediate: true)
+            HistoryStore.shared.flushPendingSave()
+            flushPersistentDataStoreCookies()
+        }
+
+        reconcileAutoLowPowerMode(immediateRestore: true)
 
         // Detach off-screen webViews from window layer tree
         let activeId = currentTab?.id
@@ -840,19 +1047,18 @@ extension BrowserViewController {
             wv.removeFromSuperview()
         }
 
-        let now = Date().timeIntervalSince1970
-        if !webViews.isEmpty && (now - lastAutoTrimAt) >= 180.0 {
-            performLosslessMemoryTrim(deep: false, reason: "enter_bg", showToast: false)
-        } else {
-            trimJSRetainedMemory(on: Array(webViews.values))
-            JBBridgeReleaseMallocPressure()
-        }
-
         let globalGuard = config.jetsamBgGuardEnabled
         let hasLocked = hasLiveBackgroundLockedTabs()
         guard globalGuard || hasLocked else {
             releaseJetsamFloorAsync(preserveLockedTabs: false)
             return
+        }
+
+        // Release only host-side caches on background transition; never wake sleeping locked WebViews via trim IPC
+        TabSnapshotStore.shared.purgeMemoryCache()
+        if !isRapidBounce {
+            JBBridgeReleaseHostMemory()
+            JBBridgeReleaseMallocPressure()
         }
         bgEpochCounter &+= 1
         BrowserViewController.foregroundJetsamWaveGen &+= 1
@@ -871,6 +1077,7 @@ extension BrowserViewController {
     }
 
     @objc private func handleWillEnterForeground() {
+        isInBackgroundFreeze = false
         lastForegroundTransitionUptime = ProcessInfo.processInfo.systemUptime
         // Cancel any in-flight --bg-guard waves within <= 1s
         bgEpochCounter &+= 1
@@ -887,8 +1094,13 @@ extension BrowserViewController {
     }
 
     @objc private func handleDidBecomeActive() {
+        isInBackgroundFreeze = false
         restoreBgTerminatedActiveTabIfNeeded()
         reconcileAutoLowPowerMode()
+        if hasOffscreenLiveLockedTabs(),
+           (Date().timeIntervalSince1970 - lastForegroundJetsamApplyAt) >= 8.0 {
+            applyForegroundJetsamProtectionSoon()
+        }
     }
 
     @objc private func handleWillTerminate() {

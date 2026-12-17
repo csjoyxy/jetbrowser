@@ -799,7 +799,7 @@ struct BrowserConfig: Codable {
             }
             maxWebContentDefaultV017Applied = true
         }
-        maxWebContentMB = min(900, max(200, maxWebContentMB))
+        maxWebContentMB = min(1200, max(200, maxWebContentMB))
         if activeSpace == .incognito {
             activeSpace = .standard
         }
@@ -1062,8 +1062,10 @@ final class TabSnapshotStore {
     private var memoryCache: [String: UIImage] = [:]
     private var lruOrder: [String] = []
     private var incognitoCache: [String: UIImage] = [:]
+    private var incognitoLruOrder: [String] = []
     private var capturedAtById: [String: TimeInterval] = [:]
-    private let maxMemoryItems = 14
+    private let maxMemoryItems = 8
+    private let maxIncognitoItems = 6
 
     private init() {}
 
@@ -1107,7 +1109,11 @@ final class TabSnapshotStore {
         lock.lock()
         defer { lock.unlock() }
         if isIncognito {
-            return incognitoCache[id]
+            if let hit = incognitoCache[id] {
+                touchIncognitoLRULocked(id: id)
+                return hit
+            }
+            return nil
         }
         if let hit = memoryCache[id] {
             touchLRULocked(id: id)
@@ -1168,6 +1174,16 @@ final class TabSnapshotStore {
         let now = ProcessInfo.processInfo.systemUptime
         if isIncognito {
             lock.lock()
+            if incognitoCache[id] == nil {
+                if incognitoLruOrder.count >= maxIncognitoItems, let oldest = incognitoLruOrder.first {
+                    incognitoLruOrder.removeFirst()
+                    incognitoCache.removeValue(forKey: oldest)
+                    capturedAtById.removeValue(forKey: oldest)
+                }
+                incognitoLruOrder.append(id)
+            } else {
+                touchIncognitoLRULocked(id: id)
+            }
             incognitoCache[id] = image
             capturedAtById[id] = now
             lock.unlock()
@@ -1186,6 +1202,13 @@ final class TabSnapshotStore {
         if let idx = lruOrder.firstIndex(of: id), idx != lruOrder.count - 1 {
             lruOrder.remove(at: idx)
             lruOrder.append(id)
+        }
+    }
+
+    private func touchIncognitoLRULocked(id: String) {
+        if let idx = incognitoLruOrder.firstIndex(of: id), idx != incognitoLruOrder.count - 1 {
+            incognitoLruOrder.remove(at: idx)
+            incognitoLruOrder.append(id)
         }
     }
 
@@ -1213,6 +1236,7 @@ final class TabSnapshotStore {
         memoryCache.removeValue(forKey: id)
         lruOrder.removeAll { $0 == id }
         incognitoCache.removeValue(forKey: id)
+        incognitoLruOrder.removeAll { $0 == id }
         capturedAtById.removeValue(forKey: id)
         lock.unlock()
 
@@ -1228,6 +1252,7 @@ final class TabSnapshotStore {
             capturedAtById.removeValue(forKey: id)
         }
         incognitoCache.removeAll()
+        incognitoLruOrder.removeAll()
         lock.unlock()
     }
 
@@ -1236,8 +1261,13 @@ final class TabSnapshotStore {
         for id in memoryCache.keys {
             capturedAtById.removeValue(forKey: id)
         }
+        for id in incognitoCache.keys {
+            capturedAtById.removeValue(forKey: id)
+        }
         memoryCache.removeAll()
         lruOrder.removeAll()
+        incognitoCache.removeAll()
+        incognitoLruOrder.removeAll()
         lock.unlock()
     }
 

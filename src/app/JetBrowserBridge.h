@@ -5,7 +5,7 @@
 #import <WebKit/WebKit.h>
 #import <Security/Security.h>
 
-#define JB_VERSION "0.1.7"
+#define JB_VERSION "0.1.8"
 #ifndef JB_COMMIT
 #define JB_COMMIT "dev"
 #endif
@@ -37,6 +37,7 @@ FOUNDATION_EXPORT void JBBridgePurgeIsolatedDataStore(NSString *uuidString,
 FOUNDATION_EXPORT void JBBridgeTrimWebViewMemory(WKWebView * _Nullable webView,
                                                  BOOL clearBFCache,
                                                  BOOL suspendMedia);
+FOUNDATION_EXPORT void JBBridgeTrimSharedProcessPool(WKWebView * _Nullable anchorWebView);
 FOUNDATION_EXPORT NSInteger JBBridgeForceCloseAndReapWebView(WKWebView * _Nullable webView,
                                                              NSArray<NSNumber *> *protectedPIDs,
                                                              BOOL flushSharedPool);
@@ -53,7 +54,7 @@ FOUNDATION_EXPORT void JBBridgeAttachSharedBFCacheProcessPool(WKWebViewConfigura
 FOUNDATION_EXPORT void JBBridgeConfigureBFCachePreferences(WKPreferences * _Nullable prefs);
 FOUNDATION_EXPORT NSInteger JBBridgeUnlockExperimentalWebKitFeatures(WKPreferences * _Nullable prefs);
 FOUNDATION_EXPORT NSArray<NSString *> *JBBridgeLastUnlockedExperimentalFeatureKeys(void);
-FOUNDATION_EXPORT void JBBridgeConfigureWebViewModernExtras(WKWebView * _Nullable webView);
+FOUNDATION_EXPORT void JBBridgeConfigureWebViewModernExtras(WKWebView * _Nullable webView, BOOL inspectable);
 FOUNDATION_EXPORT void JBWebViewSetViewScale(WKWebView * _Nullable webView, CGFloat scale);
 FOUNDATION_EXPORT CGFloat JBWebViewGetViewScale(WKWebView * _Nullable webView);
 

@@ -411,6 +411,8 @@ final class BrowserViewController: UIViewController,
     var recentCrashByTabId: [String: (count: Int, lastAt: TimeInterval)] = [:]
     var bgTerminatedActiveTabId: String? = nil
     var lastWebErrorRecord: WebErrorDedupRecord? = nil
+    var inFlightSiteDataClearKeys: Set<String> = []
+    var isRepairingCurrentSite: Bool = false
     struct PendingColdCookieReplay {
         let originalURL: URL
         let storeKey: ObjectIdentifier
@@ -450,13 +452,47 @@ final class BrowserViewController: UIViewController,
     var isAddressBarManuallyLockedMinimized: Bool = false
     private var panAnchorY: CGFloat = 0
     var bgEpochCounter: UInt = 1
+    var isInBackgroundFreeze: Bool = false
+    var lastBgFreezeAt: TimeInterval = 0
+    var lastNavLogKey: String = ""
+    var lastNavLogAt: TimeInterval = 0
+    var diagHintShownHosts: Set<String> = []
     var lastDidFinishJetsamApplyAt: TimeInterval = 0
+    var lastForegroundJetsamApplyAt: TimeInterval = 0
+    var lastForegroundJetsamPIDSpecs: [String] = []
     var lastAutoTrimAt: TimeInterval = 0
     var lastDeepTrimAt: TimeInterval = 0
+    var lastAutoHighWaterTrimAt: TimeInterval = 0
+    var autoHighWaterTrimCooldown: TimeInterval = 180.0
+    var postLoadHeavyTrimWorkItem: DispatchWorkItem?
+    var autoTrimVerifyWorkItem: DispatchWorkItem?
+    var lastBFCacheTrimByTabId: [String: TimeInterval] = [:]
     var idleDehydrateTimer: Timer?
     var didBrowserEnableLowPowerMode: Bool = false
     var pendingLowPowerRestoreWorkItem: DispatchWorkItem?
     var lowPowerRestoreBgTask: UIBackgroundTaskIdentifier = .invalid
+    var keyboardZoomSessionActive: Bool = false
+    var preKeyboardZoomScale: CGFloat = 1.0
+    var preKeyboardViewScale: CGFloat = 1.0
+    var preKeyboardWebViewId: ObjectIdentifier?
+    var preKeyboardIsLandscape: Bool = false
+    var userPinchedDuringKeyboard: Bool = false
+    var pendingKeyboardZoomResetWorkItem: DispatchWorkItem?
+    var lastTouchPreZoomScale: CGFloat = 1.0
+    var lastTouchPreZoomWebViewId: ObjectIdentifier?
+    var lastTouchPreZoomAt: TimeInterval = 0
+    var rotationZoomGeneration: UInt64 = 0
+    var rotationSessionActive: Bool = false
+    var preRotationWasAtMinZoom: Bool = false
+    var preRotationWebViewId: ObjectIdentifier?
+    var preRotationViewScale: CGFloat = 1.0
+    var pendingRotationZoomResetWorkItem: DispatchWorkItem?
+    var pendingRotationFollowUpWorkItem: DispatchWorkItem?
+    var userManuallyZoomedWebViewIds: Set<ObjectIdentifier> = []
+    var attachedPinchGestureIds: Set<ObjectIdentifier> = []
+    var pendingRotationReconcileTabIds: Set<String> = []
+    var isKeyboardVisibleForWebZoom: Bool = false
+    var preKeyboardWasAtMinZoom: Bool = true
 
     // UI Hierarchy (JetWeb-aligned non-overlapping viewport + Safari-interactive specular dock)
     private let webContainerView = WebViewportContainerView()
@@ -497,9 +533,21 @@ final class BrowserViewController: UIViewController,
         setupViewHierarchy()
         wireCallbacks()
         registerLifecycleNotifications()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleKeyboardWillShowForWebZoom(_:)),
+            name: UIResponder.keyboardWillShowNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleKeyboardDidHideForWebZoom(_:)),
+            name: UIResponder.keyboardDidHideNotification,
+            object: nil
+        )
 
         ensureValidSelection(in: config.activeSpace)
-        renderActiveTab()
+        renderActiveTab(keepHibernatedStandby: true)
         startForegroundIdleTimer()
 
         BookmarkSyncEngine.shared.triggerLaunchSilentSyncIfNeeded()
@@ -518,11 +566,389 @@ final class BrowserViewController: UIViewController,
         idleDehydrateTimer?.invalidate()
         pendingLowPowerRestoreWorkItem?.cancel()
         pendingLowPowerRestoreWorkItem = nil
+        pendingKeyboardZoomResetWorkItem?.cancel()
+        pendingKeyboardZoomResetWorkItem = nil
+        pendingRotationZoomResetWorkItem?.cancel()
+        pendingRotationZoomResetWorkItem = nil
+        pendingRotationFollowUpWorkItem?.cancel()
+        pendingRotationFollowUpWorkItem = nil
         if lowPowerRestoreBgTask != .invalid {
             UIApplication.shared.endBackgroundTask(lowPowerRestoreBgTask)
             lowPowerRestoreBgTask = .invalid
         }
         NotificationCenter.default.removeObserver(self)
+    }
+
+    // MARK: - Native Keyboard & Rotation Auto-Zoom Recovery (UIKit-Only, Zero DOM/Delegate Mutation)
+
+    func ensurePinchZoomTracking(for wv: WKWebView) {
+        guard let pinch = wv.scrollView.pinchGestureRecognizer else { return }
+        let pid = ObjectIdentifier(pinch)
+        guard !attachedPinchGestureIds.contains(pid) else { return }
+        pinch.addTarget(self, action: #selector(handleWebScrollPinchForKeyboardZoom(_:)))
+        attachedPinchGestureIds.insert(pid)
+    }
+
+    func cleanupZoomTracking(for wv: WKWebView) {
+        let wvId = ObjectIdentifier(wv)
+        userManuallyZoomedWebViewIds.remove(wvId)
+        if let pinch = wv.scrollView.pinchGestureRecognizer {
+            attachedPinchGestureIds.remove(ObjectIdentifier(pinch))
+        }
+        if preRotationWebViewId == wvId {
+            resetRotationZoomTracking()
+        }
+        if preKeyboardWebViewId == wvId {
+            resetKeyboardZoomTracking()
+        }
+        if lastTouchPreZoomWebViewId == wvId {
+            lastTouchPreZoomWebViewId = nil
+        }
+    }
+
+    func clampHorizontalScrollOffsetIfNeeded(on wv: WKWebView, delay: TimeInterval = 0.32) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak wv] in
+            guard let self = self,
+                  let wv = wv,
+                  self.currentWebView === wv else {
+                return
+            }
+            let sv = wv.scrollView
+            guard !sv.isDragging && !sv.isDecelerating && !sv.isZooming else { return }
+            let minX = -sv.adjustedContentInset.left
+            let maxX = max(minX, sv.contentSize.width - sv.bounds.width + sv.adjustedContentInset.right)
+            let curX = sv.contentOffset.x
+            let clampedX = min(max(curX, minX), maxX)
+            if abs(clampedX - curX) > 0.5 {
+                sv.setContentOffset(CGPoint(x: clampedX, y: sv.contentOffset.y), animated: false)
+            }
+        }
+    }
+
+    func cancelPendingRotationZoomWorkItems() {
+        pendingRotationZoomResetWorkItem?.cancel()
+        pendingRotationZoomResetWorkItem = nil
+        pendingRotationFollowUpWorkItem?.cancel()
+        pendingRotationFollowUpWorkItem = nil
+    }
+
+    func resetRotationZoomTracking() {
+        cancelPendingRotationZoomWorkItems()
+        rotationZoomGeneration &+= 1
+        rotationSessionActive = false
+        preRotationWasAtMinZoom = false
+        preRotationWebViewId = nil
+    }
+
+    func resetKeyboardZoomTracking() {
+        pendingKeyboardZoomResetWorkItem?.cancel()
+        pendingKeyboardZoomResetWorkItem = nil
+        keyboardZoomSessionActive = false
+        isKeyboardVisibleForWebZoom = false
+        userPinchedDuringKeyboard = false
+        preKeyboardWebViewId = nil
+        preKeyboardWasAtMinZoom = true
+    }
+
+    @objc private func handleWebScrollPinchForKeyboardZoom(_ gesture: UIPinchGestureRecognizer) {
+        if gesture.state == .began || gesture.state == .changed {
+            if keyboardZoomSessionActive {
+                userPinchedDuringKeyboard = true
+            }
+            if rotationSessionActive || pendingRotationZoomResetWorkItem != nil || pendingRotationFollowUpWorkItem != nil {
+                cancelPendingRotationZoomWorkItems()
+                rotationSessionActive = false
+            }
+        } else if gesture.state == .ended || gesture.state == .cancelled {
+            guard let sv = gesture.view as? UIScrollView,
+                  let wv = currentWebView,
+                  wv.scrollView === sv else {
+                return
+            }
+            let wvId = ObjectIdentifier(wv)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { [weak self, weak wv] in
+                guard let self = self,
+                      let wv = wv,
+                      self.webViews.values.contains(where: { $0 === wv }) else {
+                    return
+                }
+                let sv = wv.scrollView
+                if sv.minimumZoomScale > 0 && sv.zoomScale > sv.minimumZoomScale + 0.03 {
+                    self.userManuallyZoomedWebViewIds.insert(wvId)
+                } else {
+                    self.userManuallyZoomedWebViewIds.remove(wvId)
+                }
+            }
+        }
+    }
+
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        let oldLandscape = view.bounds.width > view.bounds.height
+        let newLandscape = size.width > size.height
+        let orientationChanged = (oldLandscape != newLandscape)
+
+        var sampledTabValid = false
+        var sampledWvId: ObjectIdentifier?
+        var sampledAtMin = false
+        var sampledViewScale: CGFloat = 1.0
+        if orientationChanged,
+           let tab = currentTab,
+           !tab.isStartPage,
+           let wv = currentWebView,
+           presentedViewController == nil {
+            ensurePinchZoomTracking(for: wv)
+            sampledTabValid = true
+            let wvId = ObjectIdentifier(wv)
+            sampledWvId = wvId
+            if !rotationSessionActive || preRotationWebViewId != wvId {
+                let sv = wv.scrollView
+                sampledAtMin = (sv.minimumZoomScale > 0)
+                    && (sv.zoomScale <= sv.minimumZoomScale + 0.03)
+                    && !userManuallyZoomedWebViewIds.contains(wvId)
+                sampledViewScale = JBWebViewGetViewScale(wv)
+            }
+        }
+
+        super.viewWillTransition(to: size, with: coordinator)
+
+        guard orientationChanged else { return }
+
+        // Mark offscreen live tabs in memory only (zero XPC / zero wake of locked WebViews)
+        let activeTabId = currentTab?.id
+        for (tid, wv) in webViews where tid != activeTabId {
+            if !userManuallyZoomedWebViewIds.contains(ObjectIdentifier(wv)) {
+                pendingRotationReconcileTabIds.insert(tid)
+            }
+        }
+
+        guard sampledTabValid, let wvId = sampledWvId else {
+            resetRotationZoomTracking()
+            return
+        }
+
+        if !rotationSessionActive || preRotationWebViewId != wvId {
+            rotationSessionActive = true
+            preRotationWasAtMinZoom = sampledAtMin
+            preRotationWebViewId = wvId
+            preRotationViewScale = sampledViewScale
+        }
+
+        // Defer zoom reset to handleKeyboardDidHideForWebZoom while keyboard is visible
+        if isKeyboardVisibleForWebZoom {
+            resetRotationZoomTracking()
+            return
+        }
+
+        rotationZoomGeneration &+= 1
+        let gen = rotationZoomGeneration
+        let expectedWvId = preRotationWebViewId
+        cancelPendingRotationZoomWorkItems()
+
+        coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+            guard let self = self, self.rotationZoomGeneration == gen else { return }
+
+            let performCheck: (_ isFollowUp: Bool) -> Void = { [weak self] isFollowUp in
+                guard let self = self else { return }
+                if isFollowUp {
+                    self.pendingRotationFollowUpWorkItem = nil
+                } else {
+                    self.pendingRotationZoomResetWorkItem = nil
+                }
+                defer {
+                    if isFollowUp && self.rotationZoomGeneration == gen {
+                        self.rotationSessionActive = false
+                    }
+                }
+
+                guard self.rotationZoomGeneration == gen,
+                      self.rotationSessionActive,
+                      self.preRotationWasAtMinZoom,
+                      !self.isKeyboardVisibleForWebZoom,
+                      self.presentedViewController == nil,
+                      let tab = self.currentTab,
+                      !tab.isStartPage,
+                      let wv = self.currentWebView,
+                      ObjectIdentifier(wv) == expectedWvId,
+                      !self.userManuallyZoomedWebViewIds.contains(ObjectIdentifier(wv)),
+                      abs(JBWebViewGetViewScale(wv) - self.preRotationViewScale) <= 0.001 else {
+                    return
+                }
+
+                let sv = wv.scrollView
+                guard sv.minimumZoomScale > 0,
+                      !sv.isZooming,
+                      !sv.isDragging,
+                      !sv.isDecelerating else {
+                    return
+                }
+
+                if sv.zoomScale > sv.minimumZoomScale + 0.02 {
+                    let beforeScale = sv.zoomScale
+                    sv.setZoomScale(sv.minimumZoomScale, animated: true)
+                    self.lastTouchPreZoomWebViewId = nil
+                    self.clampHorizontalScrollOffsetIfNeeded(on: wv, delay: 0.32)
+                    JBLogVerbose(
+                        "ZOOM",
+                        "Rotation zoom reset from=\(String(format: "%.2f", beforeScale)) to=\(String(format: "%.2f", sv.minimumZoomScale)) host=\(JBURLHelper.hostKey(tab.urlString))"
+                    )
+                }
+            }
+
+            let primaryItem = DispatchWorkItem {
+                performCheck(false)
+            }
+            let followUpItem = DispatchWorkItem {
+                performCheck(true)
+            }
+            self.pendingRotationZoomResetWorkItem = primaryItem
+            self.pendingRotationFollowUpWorkItem = followUpItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: primaryItem)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.38, execute: followUpItem)
+        }
+    }
+
+    func scheduleOffscreenTabRotationReconcile(forTabId tabId: String, webView wv: WKWebView) {
+        let wvId = ObjectIdentifier(wv)
+        guard !userManuallyZoomedWebViewIds.contains(wvId) else { return }
+        let expectedViewScale = JBWebViewGetViewScale(wv)
+        rotationZoomGeneration &+= 1
+        let gen = rotationZoomGeneration
+        cancelPendingRotationZoomWorkItems()
+
+        let workItem = DispatchWorkItem { [weak self, weak wv] in
+            guard let self = self else { return }
+            self.pendingRotationZoomResetWorkItem = nil
+            guard self.rotationZoomGeneration == gen,
+                  !self.isKeyboardVisibleForWebZoom,
+                  self.presentedViewController == nil,
+                  let curTab = self.currentTab,
+                  curTab.id == tabId,
+                  !curTab.isStartPage,
+                  let wv = wv,
+                  self.currentWebView === wv,
+                  !self.userManuallyZoomedWebViewIds.contains(ObjectIdentifier(wv)),
+                  abs(JBWebViewGetViewScale(wv) - expectedViewScale) <= 0.001 else {
+                return
+            }
+
+            let sv = wv.scrollView
+            guard sv.minimumZoomScale > 0,
+                  !sv.isZooming,
+                  !sv.isDragging,
+                  !sv.isDecelerating,
+                  sv.zoomScale > sv.minimumZoomScale + 0.02 else {
+                return
+            }
+
+            let beforeScale = sv.zoomScale
+            sv.setZoomScale(sv.minimumZoomScale, animated: false)
+            self.lastTouchPreZoomWebViewId = nil
+            self.clampHorizontalScrollOffsetIfNeeded(on: wv, delay: 0.05)
+            JBLogVerbose(
+                "ZOOM",
+                "Offscreen tab rotation reconcile from=\(String(format: "%.2f", beforeScale)) to=\(String(format: "%.2f", sv.minimumZoomScale)) host=\(JBURLHelper.hostKey(curTab.urlString))"
+            )
+        }
+        pendingRotationZoomResetWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: workItem)
+    }
+
+    @objc private func handleKeyboardWillShowForWebZoom(_ note: Notification) {
+        pendingKeyboardZoomResetWorkItem?.cancel()
+        pendingKeyboardZoomResetWorkItem = nil
+
+        guard let tab = currentTab,
+              !tab.isStartPage,
+              let wv = currentWebView,
+              omnibarOverlay.isHidden,
+              findBar.isHidden,
+              presentedViewController == nil else {
+            return
+        }
+
+        isKeyboardVisibleForWebZoom = true
+        ensurePinchZoomTracking(for: wv)
+
+        guard !keyboardZoomSessionActive else { return }
+
+        let sv = wv.scrollView
+        let wvId = ObjectIdentifier(wv)
+        let now = Date().timeIntervalSince1970
+        var baseline = sv.zoomScale
+        if lastTouchPreZoomWebViewId == wvId,
+           (now - lastTouchPreZoomAt) <= 1.5,
+           lastTouchPreZoomScale < baseline {
+            baseline = lastTouchPreZoomScale
+        }
+        keyboardZoomSessionActive = true
+        preKeyboardZoomScale = baseline
+        preKeyboardViewScale = JBWebViewGetViewScale(wv)
+        preKeyboardWebViewId = wvId
+        preKeyboardIsLandscape = (view.bounds.width > view.bounds.height)
+        preKeyboardWasAtMinZoom = (sv.minimumZoomScale > 0)
+            && (baseline <= sv.minimumZoomScale + 0.03)
+            && !userManuallyZoomedWebViewIds.contains(wvId)
+        userPinchedDuringKeyboard = false
+    }
+
+    @objc private func handleKeyboardDidHideForWebZoom(_ note: Notification) {
+        isKeyboardVisibleForWebZoom = false
+        guard keyboardZoomSessionActive else { return }
+
+        pendingKeyboardZoomResetWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.pendingKeyboardZoomResetWorkItem = nil
+            let pinched = self.userPinchedDuringKeyboard
+            let expectedZoom = self.preKeyboardZoomScale
+            let expectedViewScale = self.preKeyboardViewScale
+            let expectedWvId = self.preKeyboardWebViewId
+            let expectedLandscape = self.preKeyboardIsLandscape
+            let wasAtMinZoom = self.preKeyboardWasAtMinZoom
+            self.keyboardZoomSessionActive = false
+            self.userPinchedDuringKeyboard = false
+            self.preKeyboardWebViewId = nil
+            self.preKeyboardWasAtMinZoom = true
+
+            guard !pinched,
+                  let tab = self.currentTab,
+                  !tab.isStartPage,
+                  let wv = self.currentWebView else {
+                return
+            }
+            let wvId = ObjectIdentifier(wv)
+            guard wvId == expectedWvId,
+                  abs(JBWebViewGetViewScale(wv) - expectedViewScale) <= 0.001 else {
+                return
+            }
+
+            let sv = wv.scrollView
+            let curLandscape = (self.view.bounds.width > self.view.bounds.height)
+            let rotated = (curLandscape != expectedLandscape)
+            let target: CGFloat
+            if rotated {
+                guard wasAtMinZoom,
+                      !self.userManuallyZoomedWebViewIds.contains(wvId),
+                      sv.minimumZoomScale > 0 else {
+                    return
+                }
+                target = sv.minimumZoomScale
+            } else {
+                target = max(sv.minimumZoomScale, min(sv.maximumZoomScale, expectedZoom))
+            }
+            guard sv.zoomScale > target + 0.02 else { return }
+
+            let beforeScale = sv.zoomScale
+            sv.setZoomScale(target, animated: true)
+            self.lastTouchPreZoomWebViewId = nil
+            self.clampHorizontalScrollOffsetIfNeeded(on: wv, delay: 0.32)
+            JBLogVerbose(
+                "ZOOM",
+                "Keyboard zoom reset from=\(String(format: "%.2f", beforeScale)) to=\(String(format: "%.2f", target)) rotated=\(rotated)"
+            )
+        }
+        pendingKeyboardZoomResetWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10, execute: workItem)
     }
 
     // MARK: - Non-Overlapping Viewport & Safari-Interactive Expand/Collapse Dock
@@ -532,7 +958,14 @@ final class BrowserViewController: UIViewController,
         webContainerView.clipsToBounds = true
         webContainerView.backgroundColor = .systemBackground
         webContainerView.onNativeTouchHit = { [weak self] in
-            self?.lastUserTouchTime = Date().timeIntervalSince1970
+            guard let self = self else { return }
+            let now = Date().timeIntervalSince1970
+            self.lastUserTouchTime = now
+            if !self.keyboardZoomSessionActive, let wv = self.currentWebView {
+                self.lastTouchPreZoomScale = wv.scrollView.zoomScale
+                self.lastTouchPreZoomWebViewId = ObjectIdentifier(wv)
+                self.lastTouchPreZoomAt = now
+            }
         }
         view.addSubview(webContainerView)
 
@@ -1156,7 +1589,7 @@ final class BrowserViewController: UIViewController,
         config.activeSpace = space
         ensureValidSelection(in: space)
         config.save()
-        renderActiveTab()
+        renderActiveTab(keepHibernatedStandby: true)
     }
 
     @discardableResult
@@ -1184,11 +1617,18 @@ final class BrowserViewController: UIViewController,
 
     func closeTab(id: String) {
         guard let idx = config.tabs.firstIndex(where: { $0.id == id }) else { return }
+        if id == currentTab?.id {
+            cancelPendingPostLoadHeavyTrim()
+            resetKeyboardZoomTracking()
+            resetRotationZoomTracking()
+        }
         let removed = config.tabs.remove(at: idx)
         downloadOnlyTabIds.remove(id)
+        pendingRotationReconcileTabIds.remove(id)
         fgTransientRetryEpochByTabId.removeValue(forKey: id)
         pendingColdCookieReplayByTabId.removeValue(forKey: id)
         coldCookieReplayedNetPIDByTabId.removeValue(forKey: id)
+        lastBFCacheTrimByTabId.removeValue(forKey: id)
         let openerId = popupOpenerTabIds.removeValue(forKey: id)
         popupOpenerTabIds = popupOpenerTabIds.filter { $0.value != id }
         TabSnapshotStore.shared.remove(forTabId: id)
@@ -1207,7 +1647,7 @@ final class BrowserViewController: UIViewController,
             }
         }
         config.save()
-        renderActiveTab()
+        renderActiveTab(keepHibernatedStandby: true)
     }
 
     private func handleAddressSwipeStep(_ step: Int) {
@@ -1382,6 +1822,7 @@ final class BrowserViewController: UIViewController,
             ])
             webContainerView.layoutIfNeeded()
         }
+        ensurePinchZoomTracking(for: wv)
     }
 
     private static var didLogUnlockedWebKitFeatures = false
@@ -1391,6 +1832,8 @@ final class BrowserViewController: UIViewController,
         if inheritedConfiguration == nil {
             wkConfig.websiteDataStore = dataStore(for: tab.space)
             JBBridgeAttachSharedBFCacheProcessPool(wkConfig)
+            let osVer = ProcessInfo.processInfo.operatingSystemVersion
+            wkConfig.applicationNameForUserAgent = "Version/\(osVer.majorVersion).\(osVer.minorVersion) Mobile/15E148 Safari/604.1"
         }
         wkConfig.allowsInlineMediaPlayback = true
         wkConfig.mediaTypesRequiringUserActionForPlayback = [.audio]
@@ -1432,7 +1875,7 @@ final class BrowserViewController: UIViewController,
         wv.allowsBackForwardNavigationGestures = true
         wv.navigationDelegate = self
         wv.uiDelegate = self
-        JBBridgeConfigureWebViewModernExtras(wv)
+        JBBridgeConfigureWebViewModernExtras(wv, config.effectiveLogLevel == .verbose)
 
         let uaMode = WebCompatEngine.effectiveUAMode(
             forURL: tab.urlString,
@@ -1459,6 +1902,7 @@ final class BrowserViewController: UIViewController,
         }
         kvoTokens[tab.id] = [obsTitle, obsURL, obsProgress, obsLoading]
         webViews[tab.id] = wv
+        ensurePinchZoomTracking(for: wv)
         return wv
     }
 
@@ -1527,8 +1971,11 @@ final class BrowserViewController: UIViewController,
         kvoTokens.removeValue(forKey: id)?.forEach { $0.invalidate() }
         downloadOnlyTabIds.remove(id)
         pendingColdCookieReplayByTabId.removeValue(forKey: id)
+        lastBFCacheTrimByTabId.removeValue(forKey: id)
+        pendingRotationReconcileTabIds.remove(id)
         tabLoadGeneration[id] = (tabLoadGeneration[id] ?? 0) &+ 1
         guard let wv = webViews.removeValue(forKey: id) else { return [] }
+        cleanupZoomTracking(for: wv)
         PageTranslationEngine.shared.removeWebView(wv)
 
         let store = wv.configuration.websiteDataStore
@@ -1573,8 +2020,11 @@ final class BrowserViewController: UIViewController,
         kvoTokens.removeValue(forKey: id)?.forEach { $0.invalidate() }
         downloadOnlyTabIds.remove(id)
         pendingColdCookieReplayByTabId.removeValue(forKey: id)
+        lastBFCacheTrimByTabId.removeValue(forKey: id)
+        pendingRotationReconcileTabIds.remove(id)
         tabLoadGeneration[id] = (tabLoadGeneration[id] ?? 0) &+ 1
         guard let wv = webViews.removeValue(forKey: id) else { return 0 }
+        cleanupZoomTracking(for: wv)
         PageTranslationEngine.shared.removeWebView(wv)
 
         let store = wv.configuration.websiteDataStore
@@ -1594,12 +2044,16 @@ final class BrowserViewController: UIViewController,
         wv.removeFromSuperview()
 
         JBBridgeTrimWebViewMemory(wv, true, true)
+        JBBridgeTrimSharedProcessPool(wv)
         return 0
     }
 
     // MARK: - Rendering Active Tab & Navigation
 
     func renderActiveTab(keepHibernatedStandby: Bool = false) {
+        cancelPendingPostLoadHeavyTrim()
+        resetKeyboardZoomTracking()
+        resetRotationZoomTracking()
         dismissFloatingZoomPill(animated: false)
         ensureValidSelection(in: config.activeSpace)
         guard let idx = currentTabIndex else { return }
@@ -1610,9 +2064,23 @@ final class BrowserViewController: UIViewController,
         errorOverlay.isHidden = true
         findBar.deactivate()
 
+        let now = Date().timeIntervalSince1970
         // Detach non-selected webViews from view hierarchy to save IOSurface backing memory
         for (tid, wv) in webViews where tid != tab.id {
+            let wasVisible = (wv.superview != nil)
             wv.removeFromSuperview()
+            if wasVisible {
+                let oldMB = webContentFootprintMB(forTabId: tid)
+                let lastTrim = lastBFCacheTrimByTabId[tid] ?? 0
+                if oldMB >= 400 && (now - lastTrim) >= 60.0 {
+                    lastBFCacheTrimByTabId[tid] = now
+                    JBBridgeTrimWebViewMemory(wv, true, false)
+                    JBBridgeTrimSharedProcessPool(wv)
+                    let oldURL = wv.url?.absoluteString ?? config.tabs.first(where: { $0.id == tid })?.urlString ?? ""
+                    let oldHost = JBURLHelper.hostKey(oldURL)
+                    JBLogVerbose("MEMORY", "Trimmed offscreen heavy tab BFCache host=\(oldHost) fpMB=\(oldMB)")
+                }
+            }
         }
 
         if tab.isStartPage && webViews[tab.id] == nil {
@@ -1623,6 +2091,9 @@ final class BrowserViewController: UIViewController,
             startPageView.updateSpace(config.activeSpace)
             startPageView.reloadBookmarks()
             refreshAddressBarState()
+            if hasLiveBackgroundLockedTabs() {
+                applyForegroundJetsamProtectionSoon()
+            }
             return
         }
 
@@ -1631,7 +2102,14 @@ final class BrowserViewController: UIViewController,
             dehydratedStandbyView.isHidden = true
             attachWebViewIfNeeded(existing)
             applyPageZoom(to: existing, url: existing.url ?? URL(string: tab.urlString))
-        } else if keepHibernatedStandby && tab.isHibernated {
+            if pendingRotationReconcileTabIds.remove(tab.id) != nil {
+                scheduleOffscreenTabRotationReconcile(forTabId: tab.id, webView: existing)
+            }
+        } else if keepHibernatedStandby {
+            if !config.tabs[idx].isHibernated {
+                config.tabs[idx].isHibernated = true
+                config.save()
+            }
             let snap = TabSnapshotStore.shared.cachedImage(forTabId: tab.id, isIncognito: tab.space.isIncognito)
             let dom = JBURLHelper.displayDomain(tab.urlString)
             dehydratedStandbyView.configure(tabId: tab.id, title: tab.title, domain: dom, snapshot: snap)
@@ -1646,6 +2124,9 @@ final class BrowserViewController: UIViewController,
                 setAddressBarMinimized(false, animated: false)
             }
             refreshAddressBarState()
+            if hasLiveBackgroundLockedTabs() {
+                applyForegroundJetsamProtectionSoon()
+            }
             return
         } else {
             // Wake from dehydrated/hibernated state seamlessly!
@@ -2208,17 +2689,23 @@ final class BrowserViewController: UIViewController,
         }
         sheet.onCloseAllUnpinnedInSpace = { [weak self] space in
             guard let self = self else { return }
-            let victims = self.config.tabs.filter { $0.space == space && !$0.isPinned }
+            let victims = self.config.tabs.filter { $0.space == space && !$0.isPinned && !$0.keepAliveLocked }
+            guard !victims.isEmpty else { return }
+            let victimIds = Set(victims.map { $0.id })
             var victimPIDs: [NSNumber] = []
             for v in victims {
+                self.fgTransientRetryEpochByTabId.removeValue(forKey: v.id)
+                self.coldCookieReplayedNetPIDByTabId.removeValue(forKey: v.id)
+                self.lastBFCacheTrimByTabId.removeValue(forKey: v.id)
                 TabSnapshotStore.shared.remove(forTabId: v.id)
                 victimPIDs.append(contentsOf: self.destroyWebViewCollectingVictims(forTabId: v.id))
             }
+            self.popupOpenerTabIds = self.popupOpenerTabIds.filter { !victimIds.contains($0.key) && !victimIds.contains($0.value) }
             self.reapVictimPIDsAsync(victimPIDs)
-            self.config.tabs.removeAll { $0.space == space && !$0.isPinned }
+            self.config.tabs.removeAll { victimIds.contains($0.id) }
             self.ensureValidSelection(in: space)
             self.config.save()
-            self.renderActiveTab()
+            self.renderActiveTab(keepHibernatedStandby: true)
         }
         sheet.onWipeIncognitoSpace = { [weak self] in
             self?.wipeIncognitoSpace()
@@ -2237,6 +2724,7 @@ final class BrowserViewController: UIViewController,
         let incTabs = config.tabs.filter { $0.space == .incognito }
         var victimPIDs: [NSNumber] = []
         for t in incTabs {
+            lastBFCacheTrimByTabId.removeValue(forKey: t.id)
             victimPIDs.append(contentsOf: destroyWebViewCollectingVictims(forTabId: t.id))
         }
         reapVictimPIDsAsync(victimPIDs)

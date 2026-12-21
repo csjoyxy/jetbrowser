@@ -1012,158 +1012,674 @@ enum WebCompatEngine {
     });
   }
 
-  // 14. Safari 15.0-16.x :popover-open selector compatibility (zero overhead on iOS 17.0+)
-  if (typeof document !== 'undefined' && typeof Element === 'function' && Element.prototype && typeof Element.prototype.matches === 'function') {
-    var isSelectorSyntaxError = function(err) {
-      if (!err) return false;
-      if (err.name === 'SyntaxError') return true;
-      return typeof DOMException === 'function' && err instanceof DOMException && err.code === 12;
+  // 14. Safari 15.0-16.x lightweight HTML Popover API + :popover-open selector compatibility (zero overhead on iOS 17.0+)
+  var hasNativePopoverAPI = (
+    typeof HTMLElement === 'function' &&
+    HTMLElement.prototype &&
+    ('popover' in HTMLElement.prototype) &&
+    typeof HTMLElement.prototype.showPopover === 'function'
+  );
+
+  if (!hasNativePopoverAPI && typeof document !== 'undefined' && typeof HTMLElement === 'function' && HTMLElement.prototype) {
+    var POPOVER_ATTR_OPEN = 'data-jb-popover-open';
+    var POPOVER_UA_CSS =
+      ':where([popover]){position:fixed;z-index:2147483640;inset:0;padding:0.25em;width:fit-content;height:fit-content;border:solid;background-color:canvas;color:canvastext;overflow:auto;margin:auto;}' +
+      ':where([popover]:not([data-jb-popover-open]):not(dialog[open])){display:none;}';
+
+    var hasWeakRef = (typeof WeakRef === 'function');
+    var wrapWeak = function(obj) { return (obj && hasWeakRef) ? new WeakRef(obj) : obj; };
+    var unwrapWeak = function(ref) {
+      if (!ref) return null;
+      return hasWeakRef ? (ref.deref() || null) : ref;
     };
 
-    var supportsPopoverOpenSelector = true;
-    try {
-      var probeEl = document.documentElement || (typeof document.createElement === 'function' ? document.createElement('div') : null);
-      if (probeEl) {
-        Element.prototype.matches.call(probeEl, ':popover-open');
+    var makeDOMError = function(msg, name) {
+      try {
+        return new DOMException(msg, name);
+      } catch (_) {
+        var e = new Error(msg);
+        e.name = name;
+        return e;
       }
-    } catch (probeErr) {
-      if (isSelectorSyntaxError(probeErr)) {
-        supportsPopoverOpenSelector = false;
-      }
+    };
+
+    // 14a. ToggleEvent polyfill
+    if (typeof g.ToggleEvent !== 'function' && typeof Event === 'function') {
+      var ToggleEventPoly = function ToggleEvent(type, eventInitDict) {
+        if (!(this instanceof ToggleEventPoly)) {
+          throw new TypeError("Failed to construct 'ToggleEvent': Please use the 'new' operator.");
+        }
+        var init = eventInitDict || {};
+        var ev = new Event(type, {
+          bubbles: !!init.bubbles,
+          cancelable: !!init.cancelable,
+          composed: !!init.composed
+        });
+        var oldSt = (init.oldState !== undefined) ? String(init.oldState) : '';
+        var newSt = (init.newState !== undefined) ? String(init.newState) : '';
+        try {
+          Object.defineProperty(ev, 'oldState', { value: oldSt, enumerable: true, configurable: true });
+          Object.defineProperty(ev, 'newState', { value: newSt, enumerable: true, configurable: true });
+          if (Object.setPrototypeOf) Object.setPrototypeOf(ev, ToggleEventPoly.prototype);
+        } catch (_) {}
+        return ev;
+      };
+      ToggleEventPoly.prototype = Object.create(Event.prototype);
+      ToggleEventPoly.prototype.constructor = ToggleEventPoly;
+      def(g, 'ToggleEvent', ToggleEventPoly);
     }
 
-    if (!supportsPopoverOpenSelector) {
-      var isPopoverIdentOrParen = function(code) {
-        return (code >= 48 && code <= 57) ||
-          (code >= 65 && code <= 90) ||
-          (code >= 97 && code <= 122) ||
-          code === 45 ||
-          code === 95 ||
-          code === 92 ||
-          code === 40 ||
-          code >= 128;
-      };
-
-      var rewritePopoverOpenSelector = function(sel) {
-        var len = sel.length;
-        var out = '';
-        var lastCopy = 0;
-        var changed = false;
-        var bracketDepth = 0;
-        var i = 0;
-
-        while (i < len) {
-          var c = sel.charCodeAt(i);
-          if (c === 92) {
-            i += (i + 1 < len) ? 2 : 1;
-            continue;
-          }
-          if (c === 34 || c === 39) {
-            var q = c;
-            i++;
-            while (i < len) {
-              var sc = sel.charCodeAt(i);
-              if (sc === 92) {
-                i += (i + 1 < len) ? 2 : 1;
-                continue;
-              }
-              if (sc === q) {
-                i++;
-                break;
-              }
-              i++;
-            }
-            continue;
-          }
-          if (c === 47 && i + 1 < len && sel.charCodeAt(i + 1) === 42) {
-            var endComment = sel.indexOf('*/', i + 2);
-            i = (endComment === -1) ? len : (endComment + 2);
-            continue;
-          }
-          if (c === 91) {
-            bracketDepth++;
-            i++;
-            continue;
-          }
-          if (c === 93) {
-            if (bracketDepth > 0) bracketDepth--;
-            i++;
-            continue;
-          }
-          if (c === 58) {
-            if (i + 1 < len && sel.charCodeAt(i + 1) === 58) {
-              i += 2;
-              continue;
-            }
-            if (bracketDepth === 0 && i + 13 <= len && sel.slice(i + 1, i + 13).toLowerCase() === 'popover-open') {
-              var nextIdx = i + 13;
-              if (nextIdx >= len || !isPopoverIdentOrParen(sel.charCodeAt(nextIdx))) {
-                out += sel.slice(lastCopy, i) + ':not(*)';
-                lastCopy = nextIdx;
-                i = nextIdx;
-                changed = true;
-                continue;
-              }
-            }
-          }
-          i++;
+    // 14b. UA default :where(...) stylesheet injection (adoptedStyleSheets first to bypass strict CSP, fallback to <style>)
+    var popoverStyleInjected = false;
+    var findPopoverNonce = function() {
+      try {
+        var el = document.querySelector && document.querySelector('style[nonce],link[nonce],script[nonce]');
+        if (el) return el.nonce || el.getAttribute('nonce') || '';
+      } catch (_) {}
+      return '';
+    };
+    var ensurePopoverUAStyle = function() {
+      if (popoverStyleInjected) return true;
+      try {
+        if (typeof CSSStyleSheet === 'function' &&
+            CSSStyleSheet.prototype &&
+            typeof CSSStyleSheet.prototype.replaceSync === 'function' &&
+            ('adoptedStyleSheets' in document) &&
+            document.adoptedStyleSheets) {
+          var sheet = new CSSStyleSheet();
+          sheet.replaceSync(POPOVER_UA_CSS);
+          var curSheets = Array.prototype.slice.call(document.adoptedStyleSheets);
+          document.adoptedStyleSheets = [sheet].concat(curSheets);
+          popoverStyleInjected = true;
+          return true;
         }
-        return changed ? (out + sel.slice(lastCopy)) : null;
-      };
+      } catch (_) {}
+      try {
+        if (document.querySelector && document.querySelector('style[data-jb-compat-popover="1"]')) {
+          popoverStyleInjected = true;
+          return true;
+        }
+        var target = document.head || document.documentElement;
+        if (!target || typeof document.createElement !== 'function') return false;
+        var st = document.createElement('style');
+        st.setAttribute('data-jb-compat-popover', '1');
+        var n = findPopoverNonce();
+        if (n) st.nonce = n;
+        st.textContent = POPOVER_UA_CSS;
+        target.insertBefore(st, target.firstChild);
+        if (st.sheet) {
+          popoverStyleInjected = true;
+          return true;
+        }
+        if (st.parentNode) st.parentNode.removeChild(st);
+      } catch (_) {}
+      return false;
+    };
 
-      var wrapPopoverSelectorMethod = function(proto, methodName) {
-        if (!proto || typeof proto[methodName] !== 'function') return;
-        var orig = proto[methodName];
-        if (orig.__jbPopoverOpenWrapped) return;
-        var wrapped = function(selector) {
-          try {
-            return orig.apply(this, arguments);
-          } catch (err) {
-            if (!isSelectorSyntaxError(err) || arguments.length === 0) throw err;
-            var selStr = (typeof selector === 'string') ? selector : String(selector);
-            if (selStr.toLowerCase().indexOf(':popover-open') === -1) throw err;
-            var rewritten = rewritePopoverOpenSelector(selStr);
-            if (rewritten === null) throw err;
-            try {
-              return orig.call(this, rewritten);
-            } catch (retryErr) {
-              if (isSelectorSyntaxError(retryErr)) throw err;
-              throw retryErr;
-            }
+    if (!ensurePopoverUAStyle() && typeof document.addEventListener === 'function') {
+      document.addEventListener('readystatechange', function() {
+        if (!popoverStyleInjected) ensurePopoverUAStyle();
+      });
+      document.addEventListener('DOMContentLoaded', function() {
+        if (!popoverStyleInjected) ensurePopoverUAStyle();
+      }, { once: true });
+    }
+
+    // 14c. Popover state management (WeakSet / WeakMap + disconnected pruning for zero DOM retention)
+    var openSet = new WeakSet();
+    var invokerMap = new WeakMap();
+    var openedByEvent = new WeakMap();
+    var pendingToggleMap = new WeakMap();
+    var explicitTargetMap = new WeakMap();
+    var openAutoStack = [];
+    var activeClickEvent = null;
+
+    var getPopoverMode = function(el) {
+      if (!el || typeof el.hasAttribute !== 'function' || !el.hasAttribute('popover')) return null;
+      var raw = (el.getAttribute('popover') || '').toLowerCase();
+      if (raw === '' || raw === 'auto') return 'auto';
+      if (raw === 'hint') return 'hint';
+      return 'manual';
+    };
+
+    var pruneOpenAutoStack = function() {
+      for (var i = openAutoStack.length - 1; i >= 0; i--) {
+        var p = openAutoStack[i];
+        if (!p || !p.isConnected || !openSet.has(p)) {
+          openAutoStack.splice(i, 1);
+          if (p) {
+            openSet.delete(p);
+            invokerMap.delete(p);
+            openedByEvent.delete(p);
+            try { p.removeAttribute(POPOVER_ATTR_OPEN); } catch (_) {}
           }
-        };
+        }
+      }
+    };
+
+    var isNodeWithin = function(container, node) {
+      if (!container || !node) return false;
+      var cur = node;
+      var depth = 0;
+      while (cur && depth < 128) {
+        if (cur === container) return true;
+        cur = cur.parentNode || cur.host || null;
+        depth++;
+      }
+      return false;
+    };
+
+    var isPopoverAncestor = function(candidateAuto, targetPopover) {
+      if (!candidateAuto || !targetPopover || candidateAuto === targetPopover) return false;
+      if (isNodeWithin(candidateAuto, targetPopover)) return true;
+      var inv = unwrapWeak(invokerMap.get(targetPopover));
+      if (inv && isNodeWithin(candidateAuto, inv)) return true;
+      return false;
+    };
+
+    var queueToggleEvent = function(el, oldState, newState) {
+      var prev = pendingToggleMap.get(el);
+      var effOld = oldState;
+      if (prev) {
+        clearTimeout(prev.timer);
+        effOld = prev.oldState;
+      }
+      var rec = { oldState: effOld, newState: newState, timer: 0 };
+      rec.timer = setTimeout(function() {
+        if (pendingToggleMap.get(el) === rec) {
+          pendingToggleMap.delete(el);
+        }
         try {
-          Object.defineProperty(wrapped, 'name', { value: methodName, configurable: true });
-          Object.defineProperty(wrapped, 'length', { value: orig.length, configurable: true });
-          Object.defineProperty(wrapped, '__jbPopoverOpenWrapped', { value: true, enumerable: false });
+          if (typeof el.dispatchEvent === 'function' && typeof g.ToggleEvent === 'function') {
+            el.dispatchEvent(new g.ToggleEvent('toggle', {
+              bubbles: false,
+              cancelable: false,
+              oldState: rec.oldState,
+              newState: rec.newState
+            }));
+          }
         } catch (_) {}
+      }, 0);
+      pendingToggleMap.set(el, rec);
+    };
+
+    var hidePopoverInternal = function(el, fireEvents) {
+      if (!openSet.has(el)) return;
+      pruneOpenAutoStack();
+      var stackIdx = openAutoStack.indexOf(el);
+      if (stackIdx !== -1) {
+        for (var m = openAutoStack.length - 1; m > stackIdx; m--) {
+          var childP = openAutoStack[m];
+          if (childP && childP !== el) {
+            hidePopoverInternal(childP, fireEvents);
+          }
+        }
+      }
+      if (!openSet.has(el)) return;
+      if (fireEvents && typeof el.dispatchEvent === 'function' && typeof g.ToggleEvent === 'function') {
         try {
-          Object.defineProperty(proto, methodName, {
-            value: wrapped,
-            writable: true,
+          el.dispatchEvent(new g.ToggleEvent('beforetoggle', {
+            bubbles: false,
+            cancelable: false,
+            oldState: 'open',
+            newState: 'closed'
+          }));
+        } catch (_) {}
+      }
+      if (!openSet.has(el)) return;
+      var rmIdx = openAutoStack.indexOf(el);
+      if (rmIdx !== -1) openAutoStack.splice(rmIdx, 1);
+      openSet.delete(el);
+      invokerMap.delete(el);
+      openedByEvent.delete(el);
+      try { el.removeAttribute(POPOVER_ATTR_OPEN); } catch (_) {}
+      if (fireEvents) {
+        queueToggleEvent(el, 'open', 'closed');
+      }
+    };
+
+    // 14d. HTMLElement.prototype.{popover, showPopover, hidePopover, togglePopover}
+    try {
+      Object.defineProperty(HTMLElement.prototype, 'popover', {
+        get: function popover() {
+          return getPopoverMode(this);
+        },
+        set: function popover(value) {
+          if (value === null || value === undefined) {
+            if (openSet.has(this)) {
+              try { hidePopoverInternal(this, false); } catch (_) {}
+            }
+            this.removeAttribute('popover');
+            return;
+          }
+          var prevMode = getPopoverMode(this);
+          this.setAttribute('popover', String(value));
+          var nextMode = getPopoverMode(this);
+          if (openSet.has(this) && prevMode !== nextMode) {
+            try { hidePopoverInternal(this, false); } catch (_) {}
+          }
+        },
+        configurable: true,
+        enumerable: true
+      });
+    } catch (_) {}
+
+    def(HTMLElement.prototype, 'showPopover', function showPopover(options) {
+      var mode = getPopoverMode(this);
+      if (!mode) {
+        throw makeDOMError('Not supported on elements that are not popovers.', 'NotSupportedError');
+      }
+      if (!this.isConnected) {
+        throw makeDOMError('Cannot show a disconnected popover.', 'InvalidStateError');
+      }
+      if (openSet.has(this)) return;
+      if (!popoverStyleInjected) ensurePopoverUAStyle();
+
+      if (typeof this.dispatchEvent === 'function' && typeof g.ToggleEvent === 'function') {
+        var beforeEv = new g.ToggleEvent('beforetoggle', {
+          bubbles: false,
+          cancelable: true,
+          oldState: 'closed',
+          newState: 'open'
+        });
+        if (!this.dispatchEvent(beforeEv)) return;
+      }
+
+      mode = getPopoverMode(this);
+      if (!mode || !this.isConnected || openSet.has(this)) return;
+
+      var sourceEl = (options && typeof options === 'object' && options.source && options.source.nodeType === 1)
+        ? options.source
+        : null;
+      if (sourceEl) {
+        invokerMap.set(this, wrapWeak(sourceEl));
+      }
+
+      if (mode === 'auto') {
+        pruneOpenAutoStack();
+        var keepIdx = -1;
+        for (var k = openAutoStack.length - 1; k >= 0; k--) {
+          if (isPopoverAncestor(openAutoStack[k], this)) {
+            keepIdx = k;
+            break;
+          }
+        }
+        for (var m = openAutoStack.length - 1; m > keepIdx; m--) {
+          var other = openAutoStack[m];
+          if (other && other !== this) {
+            hidePopoverInternal(other, true);
+          }
+        }
+        if (!getPopoverMode(this) || !this.isConnected || openSet.has(this)) return;
+        openAutoStack.push(this);
+      }
+
+      openSet.add(this);
+      this.setAttribute(POPOVER_ATTR_OPEN, '1');
+      if (activeClickEvent) {
+        openedByEvent.set(this, activeClickEvent);
+      }
+      queueToggleEvent(this, 'closed', 'open');
+    });
+
+    def(HTMLElement.prototype, 'hidePopover', function hidePopover() {
+      var mode = getPopoverMode(this);
+      if (!mode) {
+        throw makeDOMError('Not supported on elements that are not popovers.', 'NotSupportedError');
+      }
+      if (!openSet.has(this)) return;
+      hidePopoverInternal(this, true);
+    });
+
+    def(HTMLElement.prototype, 'togglePopover', function togglePopover(forceOrOptions) {
+      var mode = getPopoverMode(this);
+      if (!mode) {
+        throw makeDOMError('Not supported on elements that are not popovers.', 'NotSupportedError');
+      }
+      var force;
+      var sourceEl = null;
+      if (typeof forceOrOptions === 'boolean') {
+        force = forceOrOptions;
+      } else if (forceOrOptions && typeof forceOrOptions === 'object') {
+        if (typeof forceOrOptions.force === 'boolean') force = forceOrOptions.force;
+        if (forceOrOptions.source && forceOrOptions.source.nodeType === 1) sourceEl = forceOrOptions.source;
+      }
+      var isOpen = openSet.has(this);
+      if (force === true) {
+        if (!isOpen) this.showPopover(sourceEl ? { source: sourceEl } : undefined);
+      } else if (force === false) {
+        if (isOpen) this.hidePopover();
+      } else if (isOpen) {
+        this.hidePopover();
+      } else {
+        this.showPopover(sourceEl ? { source: sourceEl } : undefined);
+      }
+      return openSet.has(this);
+    });
+
+    // 14e. Lightweight popoverTargetElement / popoverTargetAction reflection on Button & Input
+    var resolvePopoverTarget = function(invoker) {
+      if (!invoker || invoker.nodeType !== 1) return null;
+      if (explicitTargetMap.has(invoker)) {
+        var explicit = unwrapWeak(explicitTargetMap.get(invoker));
+        if (explicit && explicit.isConnected) return explicit;
+        return null;
+      }
+      var id = invoker.getAttribute && invoker.getAttribute('popovertarget');
+      if (!id) return null;
+      try {
+        var root = (typeof invoker.getRootNode === 'function') ? invoker.getRootNode() : document;
+        if (root && typeof root.getElementById === 'function') {
+          var found = root.getElementById(id);
+          if (found) return found;
+        }
+        if (document && typeof document.getElementById === 'function') {
+          return document.getElementById(id);
+        }
+      } catch (_) {}
+      return null;
+    };
+
+    var definePopoverTargetProps = function(ctor) {
+      if (typeof ctor !== 'function' || !ctor.prototype) return;
+      if (!('popoverTargetElement' in ctor.prototype)) {
+        try {
+          Object.defineProperty(ctor.prototype, 'popoverTargetElement', {
+            get: function popoverTargetElement() {
+              return resolvePopoverTarget(this);
+            },
+            set: function popoverTargetElement(el) {
+              if (el === null || el === undefined) {
+                explicitTargetMap.delete(this);
+                this.removeAttribute('popovertarget');
+              } else if (el && el.nodeType === 1) {
+                explicitTargetMap.set(this, wrapWeak(el));
+              } else {
+                throw new TypeError("Failed to set the 'popoverTargetElement' property: value is not an Element.");
+              }
+            },
             configurable: true,
             enumerable: true
           });
         } catch (_) {}
+      }
+      if (!('popoverTargetAction' in ctor.prototype)) {
+        try {
+          Object.defineProperty(ctor.prototype, 'popoverTargetAction', {
+            get: function popoverTargetAction() {
+              var raw = (this.getAttribute('popovertargetaction') || '').toLowerCase();
+              if (raw === 'show' || raw === 'hide') return raw;
+              return 'toggle';
+            },
+            set: function popoverTargetAction(val) {
+              this.setAttribute('popovertargetaction', String(val));
+            },
+            configurable: true,
+            enumerable: true
+          });
+        } catch (_) {}
+      }
+    };
+    definePopoverTargetProps(g.HTMLButtonElement);
+    definePopoverTargetProps(g.HTMLInputElement);
+
+    // 14f. Same-event self-close guard, Shadow DOM light-dismiss, Escape dismiss & [popovertarget] delegation
+    var findPopoverInvokerInEvent = function(ev, path) {
+      var list = path;
+      if (!list) {
+        list = [];
+        var cur = ev && ev.target;
+        var depth = 0;
+        while (cur && depth < 64) {
+          list.push(cur);
+          cur = cur.parentNode || cur.host || null;
+          depth++;
+        }
+      }
+      for (var i = 0; i < list.length; i++) {
+        var nd = list[i];
+        if (!nd || nd.nodeType !== 1) continue;
+        var tag = nd.tagName;
+        if (tag !== 'BUTTON' && tag !== 'INPUT') continue;
+        if (nd.disabled) return null;
+        if (explicitTargetMap.has(nd) || (typeof nd.hasAttribute === 'function' && nd.hasAttribute('popovertarget'))) {
+          return nd;
+        }
+      }
+      return null;
+    };
+
+    var eventHitsContainer = function(ev, path, container) {
+      if (!container) return false;
+      if (path) {
+        for (var i = 0; i < path.length; i++) {
+          if (path[i] === container) return true;
+        }
+        return false;
+      }
+      return isNodeWithin(container, ev && ev.target);
+    };
+
+    if (typeof g.addEventListener === 'function') {
+      g.addEventListener('click', function(ev) {
+        activeClickEvent = ev;
+        var capturedEv = ev;
+        setTimeout(function() {
+          if (activeClickEvent === capturedEv) activeClickEvent = null;
+        }, 0);
+      }, true);
+
+      g.addEventListener('click', function(ev) {
+        try {
+          var path = (ev && typeof ev.composedPath === 'function') ? ev.composedPath() : null;
+          var invokerBtn = (!ev || !ev.defaultPrevented) ? findPopoverInvokerInEvent(ev, path) : null;
+          var invokerTarget = invokerBtn ? resolvePopoverTarget(invokerBtn) : null;
+
+          if (openAutoStack.length > 0) {
+            pruneOpenAutoStack();
+            if (openAutoStack.length > 0) {
+              var keepIdx = -1;
+              for (var k = openAutoStack.length - 1; k >= 0; k--) {
+                var p = openAutoStack[k];
+                var pInv = unwrapWeak(invokerMap.get(p));
+                if (openedByEvent.get(p) === ev ||
+                    eventHitsContainer(ev, path, p) ||
+                    (pInv && eventHitsContainer(ev, path, pInv)) ||
+                    (invokerTarget && invokerTarget === p)) {
+                  keepIdx = k;
+                  break;
+                }
+              }
+              for (var m = openAutoStack.length - 1; m > keepIdx; m--) {
+                var victim = openAutoStack[m];
+                if (victim) {
+                  hidePopoverInternal(victim, true);
+                }
+              }
+            }
+          }
+
+          if (invokerBtn && invokerTarget && (!ev || !ev.defaultPrevented) && getPopoverMode(invokerTarget)) {
+            var act = (invokerBtn.getAttribute('popovertargetaction') || 'toggle').toLowerCase();
+            if (act === 'show') {
+              invokerTarget.showPopover({ source: invokerBtn });
+            } else if (act === 'hide') {
+              invokerTarget.hidePopover();
+            } else {
+              invokerTarget.togglePopover({ source: invokerBtn });
+            }
+          }
+        } catch (_) {}
+        if (activeClickEvent === ev) activeClickEvent = null;
+      }, false);
+
+      g.addEventListener('keydown', function(ev) {
+        if (openAutoStack.length === 0) return;
+        if (!ev || ev.defaultPrevented) return;
+        if (ev.key !== 'Escape' && ev.keyCode !== 27) return;
+        pruneOpenAutoStack();
+        if (openAutoStack.length > 0) {
+          var topPopover = openAutoStack[openAutoStack.length - 1];
+          if (topPopover) {
+            try { hidePopoverInternal(topPopover, true); } catch (_) {}
+          }
+        }
+      }, false);
+    }
+
+    // 14g. :popover-open selector lexical rewrite -> [data-jb-popover-open] (fast path zero alloc)
+    if (typeof Element === 'function' && Element.prototype && typeof Element.prototype.matches === 'function') {
+      var isSelectorSyntaxError = function(err) {
+        if (!err) return false;
+        if (err.name === 'SyntaxError') return true;
+        return typeof DOMException === 'function' && err instanceof DOMException && err.code === 12;
       };
 
-      wrapPopoverSelectorMethod(Element.prototype, 'matches');
-      wrapPopoverSelectorMethod(Element.prototype, 'webkitMatchesSelector');
-      wrapPopoverSelectorMethod(Element.prototype, 'closest');
-      wrapPopoverSelectorMethod(Element.prototype, 'querySelector');
-      wrapPopoverSelectorMethod(Element.prototype, 'querySelectorAll');
+      var supportsPopoverOpenSelector = true;
+      try {
+        var probeEl = document.documentElement || (typeof document.createElement === 'function' ? document.createElement('div') : null);
+        if (probeEl) {
+          Element.prototype.matches.call(probeEl, ':popover-open');
+        }
+      } catch (probeErr) {
+        if (isSelectorSyntaxError(probeErr)) {
+          supportsPopoverOpenSelector = false;
+        }
+      }
 
-      if (typeof Document === 'function' && Document.prototype) {
-        wrapPopoverSelectorMethod(Document.prototype, 'querySelector');
-        wrapPopoverSelectorMethod(Document.prototype, 'querySelectorAll');
-      }
-      if (typeof DocumentFragment === 'function' && DocumentFragment.prototype) {
-        wrapPopoverSelectorMethod(DocumentFragment.prototype, 'querySelector');
-        wrapPopoverSelectorMethod(DocumentFragment.prototype, 'querySelectorAll');
-      }
-      if (typeof ShadowRoot === 'function' && ShadowRoot.prototype) {
-        wrapPopoverSelectorMethod(ShadowRoot.prototype, 'querySelector');
-        wrapPopoverSelectorMethod(ShadowRoot.prototype, 'querySelectorAll');
+      if (!supportsPopoverOpenSelector) {
+        var isPopoverIdentOrParen = function(code) {
+          return (code >= 48 && code <= 57) ||
+            (code >= 65 && code <= 90) ||
+            (code >= 97 && code <= 122) ||
+            code === 45 ||
+            code === 95 ||
+            code === 92 ||
+            code === 40 ||
+            code >= 128;
+        };
+
+        var rewritePopoverOpenSelector = function(sel) {
+          var len = sel.length;
+          var out = '';
+          var lastCopy = 0;
+          var changed = false;
+          var bracketDepth = 0;
+          var i = 0;
+
+          while (i < len) {
+            var c = sel.charCodeAt(i);
+            if (c === 92) {
+              i += (i + 1 < len) ? 2 : 1;
+              continue;
+            }
+            if (c === 34 || c === 39) {
+              var q = c;
+              i++;
+              while (i < len) {
+                var sc = sel.charCodeAt(i);
+                if (sc === 92) {
+                  i += (i + 1 < len) ? 2 : 1;
+                  continue;
+                }
+                if (sc === q) {
+                  i++;
+                  break;
+                }
+                i++;
+              }
+              continue;
+            }
+            if (c === 47 && i + 1 < len && sel.charCodeAt(i + 1) === 42) {
+              var endComment = sel.indexOf('*/', i + 2);
+              i = (endComment === -1) ? len : (endComment + 2);
+              continue;
+            }
+            if (c === 91) {
+              bracketDepth++;
+              i++;
+              continue;
+            }
+            if (c === 93) {
+              if (bracketDepth > 0) bracketDepth--;
+              i++;
+              continue;
+            }
+            if (c === 58) {
+              if (i + 1 < len && sel.charCodeAt(i + 1) === 58) {
+                i += 2;
+                continue;
+              }
+              if (bracketDepth === 0 && i + 13 <= len && sel.slice(i + 1, i + 13).toLowerCase() === 'popover-open') {
+                var nextIdx = i + 13;
+                if (nextIdx >= len || !isPopoverIdentOrParen(sel.charCodeAt(nextIdx))) {
+                  out += sel.slice(lastCopy, i) + '[data-jb-popover-open]';
+                  lastCopy = nextIdx;
+                  i = nextIdx;
+                  changed = true;
+                  continue;
+                }
+              }
+            }
+            i++;
+          }
+          return changed ? (out + sel.slice(lastCopy)) : null;
+        };
+
+        var wrapPopoverSelectorMethod = function(proto, methodName) {
+          if (!proto || typeof proto[methodName] !== 'function') return;
+          var orig = proto[methodName];
+          if (orig.__jbPopoverOpenWrapped) return;
+          var wrapped = function(selector) {
+            try {
+              return orig.apply(this, arguments);
+            } catch (err) {
+              if (!isSelectorSyntaxError(err) || arguments.length === 0) throw err;
+              var selStr = (typeof selector === 'string') ? selector : String(selector);
+              if (selStr.toLowerCase().indexOf(':popover-open') === -1) throw err;
+              var rewritten = rewritePopoverOpenSelector(selStr);
+              if (rewritten === null) throw err;
+              try {
+                return orig.call(this, rewritten);
+              } catch (retryErr) {
+                if (isSelectorSyntaxError(retryErr)) throw err;
+                throw retryErr;
+              }
+            }
+          };
+          try {
+            Object.defineProperty(wrapped, 'name', { value: methodName, configurable: true });
+            Object.defineProperty(wrapped, 'length', { value: orig.length, configurable: true });
+            Object.defineProperty(wrapped, '__jbPopoverOpenWrapped', { value: true, enumerable: false });
+          } catch (_) {}
+          try {
+            Object.defineProperty(proto, methodName, {
+              value: wrapped,
+              writable: true,
+              configurable: true,
+              enumerable: true
+            });
+          } catch (_) {}
+        };
+
+        wrapPopoverSelectorMethod(Element.prototype, 'matches');
+        wrapPopoverSelectorMethod(Element.prototype, 'webkitMatchesSelector');
+        wrapPopoverSelectorMethod(Element.prototype, 'closest');
+        wrapPopoverSelectorMethod(Element.prototype, 'querySelector');
+        wrapPopoverSelectorMethod(Element.prototype, 'querySelectorAll');
+
+        if (typeof Document === 'function' && Document.prototype) {
+          wrapPopoverSelectorMethod(Document.prototype, 'querySelector');
+          wrapPopoverSelectorMethod(Document.prototype, 'querySelectorAll');
+        }
+        if (typeof DocumentFragment === 'function' && DocumentFragment.prototype) {
+          wrapPopoverSelectorMethod(DocumentFragment.prototype, 'querySelector');
+          wrapPopoverSelectorMethod(DocumentFragment.prototype, 'querySelectorAll');
+        }
+        if (typeof ShadowRoot === 'function' && ShadowRoot.prototype) {
+          wrapPopoverSelectorMethod(ShadowRoot.prototype, 'querySelector');
+          wrapPopoverSelectorMethod(ShadowRoot.prototype, 'querySelectorAll');
+        }
       }
     }
   }
@@ -1431,6 +1947,7 @@ enum WebCompatEngine {
   var hasScope = typeof window.CSSScopeRule !== 'undefined';
   var hasStartingStyle = typeof window.CSSStartingStyleRule !== 'undefined';
   var hasRelColorCurrent = hasCSSSupports && CSS.supports('color', 'rgb(from currentColor r g b / 0.5)');
+  var hasPopoverOpen = hasCSSSupports && CSS.supports('selector(:popover-open)');
   var hasNesting = false;
   try {
     var probeDoc = document.implementation.createHTMLDocument('');
@@ -1443,7 +1960,7 @@ enum WebCompatEngine {
     }
   } catch (_) {}
 
-  if (hasNesting && hasLightDark && hasScope && hasStartingStyle && hasRelColorCurrent) {
+  if (hasNesting && hasLightDark && hasScope && hasStartingStyle && hasRelColorCurrent && hasPopoverOpen) {
     return;
   }
 
@@ -1678,12 +2195,83 @@ enum WebCompatEngine {
     return out.join(', ');
   }
 
+  function isPopoverIdentOrParenCSS(code) {
+    return (code >= 48 && code <= 57) ||
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122) ||
+      code === 45 ||
+      code === 95 ||
+      code === 92 ||
+      code === 40 ||
+      code >= 128;
+  }
+
+  function rewriteAuthorPopoverOpen(sel) {
+    if (hasPopoverOpen || !sel || sel.toLowerCase().indexOf(':popover-open') === -1) return sel;
+    var len = sel.length;
+    var out = '';
+    var lastCopy = 0;
+    var changed = false;
+    var bDepth = 0;
+    var i = 0;
+    while (i < len) {
+      var c = sel.charCodeAt(i);
+      if (c === 92) { i += (i + 1 < len) ? 2 : 1; continue; }
+      if (c === 34 || c === 39) { i = skipString(sel, i); continue; }
+      if (c === 47 && i + 1 < len && sel.charCodeAt(i + 1) === 42) { i = skipComment(sel, i); continue; }
+      if (c === 91) { bDepth++; i++; continue; }
+      if (c === 93) { if (bDepth > 0) bDepth--; i++; continue; }
+      if (c === 58) {
+        if (i + 1 < len && sel.charCodeAt(i + 1) === 58) { i += 2; continue; }
+        if (bDepth === 0 && i + 13 <= len && sel.slice(i + 1, i + 13).toLowerCase() === 'popover-open') {
+          var nextIdx = i + 13;
+          if (nextIdx >= len || !isPopoverIdentOrParenCSS(sel.charCodeAt(nextIdx))) {
+            out += sel.slice(lastCopy, i) + '[data-jb-popover-open]';
+            lastCopy = nextIdx;
+            i = nextIdx;
+            changed = true;
+            continue;
+          }
+        }
+      }
+      i++;
+    }
+    return changed ? (out + sel.slice(lastCopy)) : sel;
+  }
+
+  function hasUnescapedPopoverOpenCSS(css) {
+    if (hasPopoverOpen || !css || css.toLowerCase().indexOf(':popover-open') === -1) return false;
+    var len = css.length;
+    var bDepth = 0;
+    var i = 0;
+    while (i < len) {
+      var c = css.charCodeAt(i);
+      if (c === 92) { i += (i + 1 < len) ? 2 : 1; continue; }
+      if (c === 34 || c === 39) { i = skipString(css, i); continue; }
+      if (c === 47 && i + 1 < len && css.charCodeAt(i + 1) === 42) { i = skipComment(css, i); continue; }
+      if (c === 91) { bDepth++; i++; continue; }
+      if (c === 93) { if (bDepth > 0) bDepth--; i++; continue; }
+      if (c === 58) {
+        if (i + 1 < len && css.charCodeAt(i + 1) === 58) { i += 2; continue; }
+        if (bDepth === 0 && i + 13 <= len && css.slice(i + 1, i + 13).toLowerCase() === 'popover-open') {
+          var nextIdx = i + 13;
+          if (nextIdx >= len || !isPopoverIdentOrParenCSS(css.charCodeAt(nextIdx))) {
+            return true;
+          }
+        }
+      }
+      i++;
+    }
+    return false;
+  }
+
   function quickNeedsTranspile(css) {
     if (!css || css.length < 4) return false;
     if (!hasLightDark && (css.indexOf('light-dark(') !== -1 || css.indexOf('LIGHT-DARK(') !== -1)) return true;
     if (!hasScope && css.indexOf('@scope') !== -1) return true;
     if (!hasStartingStyle && css.indexOf('@starting-style') !== -1) return true;
     if (!hasRelColorCurrent && hasColorMix && css.indexOf('from ') !== -1 && /\b(?:rgba?|srgb|oklch|oklab|hsla?)\(\s*from\s+/i.test(css)) return true;
+    if (!hasPopoverOpen && hasUnescapedPopoverOpenCSS(css)) return true;
     if (!hasNesting) {
       var len = css.length;
       var pDepth = 0, bDepth = 0, i = 0, tokenStart = 0;
@@ -1827,7 +2415,7 @@ enum WebCompatEngine {
       if (!prel) continue;
 
       if (!blk.hasInnerBrace && prel.charCodeAt(0) !== 64) {
-        var sel = parentSel ? resolveSelectors(parentSel, prel) : prel;
+        var sel = rewriteAuthorPopoverOpen(parentSel ? resolveSelectors(parentSel, prel) : prel);
         out.push(wrapAt(atWrappers, sel + '{' + transformValues(blk.body) + '}'));
         continue;
       }
@@ -1875,7 +2463,7 @@ enum WebCompatEngine {
         continue;
       }
 
-      var resolvedSel = resolveSelectors(parentSel, prel);
+      var resolvedSel = rewriteAuthorPopoverOpen(resolveSelectors(parentSel, prel));
       emitRuleList(blk.body, resolvedSel, atWrappers, out);
     }
   }
@@ -1983,7 +2571,7 @@ enum WebCompatEngine {
   }
 
   function processStyleElement(styleEl) {
-    if (!styleEl || styleEl.hasAttribute('data-jb-compat-vars') || styleEl.hasAttribute('data-jb-compat-link')) return;
+    if (!styleEl || styleEl.hasAttribute('data-jb-compat-vars') || styleEl.hasAttribute('data-jb-compat-link') || styleEl.hasAttribute('data-jb-compat-popover')) return;
     var raw = styleEl.textContent;
     if (!raw) return;
     var rawFp = cssFingerprint(raw);

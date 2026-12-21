@@ -440,6 +440,9 @@ extension BrowserViewController {
                 JBBridgeReleaseHostMemory()
             }
 
+            // Route A Step 2: Total-pressure LRU & 7-minute idle single-tab BFCache trim (strictly excludes keepAliveLocked)
+            runOffscreenBFCacheGovernanceIfNeeded(now: now, activeId: activeId)
+
             // Proactive foreground-idle high-water gentle trim (active state only; never wakes background processes)
             if activeId != nil,
                let activeWV = currentWebView {
@@ -512,9 +515,68 @@ extension BrowserViewController {
         return config.tabs.contains { $0.keepAliveLocked && webViews[$0.id] != nil }
     }
 
+    func syncBackgroundStateMirror() {
+        bgStateLock.lock()
+        mirroredBgEpoch = UInt64(bgEpochCounter)
+        mirroredInBackground = isInBackgroundFreeze
+        bgStateLock.unlock()
+    }
+
+    func snapshotBackgroundStateMirror() -> (bgEpoch: UInt64, inBackground: Bool) {
+        bgStateLock.lock()
+        let snap = (bgEpoch: mirroredBgEpoch, inBackground: mirroredInBackground)
+        bgStateLock.unlock()
+        return snap
+    }
+
     func hasOffscreenLiveLockedTabs() -> Bool {
         let activeId = currentTab?.id
         return config.tabs.contains { $0.id != activeId && $0.keepAliveLocked && webViews[$0.id] != nil }
+    }
+
+    func collectOffscreenLockedContentPIDs() -> Set<pid_t> {
+        let activeId = currentTab?.id
+        var lockedPIDs: Set<pid_t> = []
+        for tab in config.tabs where tab.id != activeId && tab.keepAliveLocked {
+            guard let wv = webViews[tab.id] else { continue }
+            let pid = JBBridgeWebViewContentPID(wv)
+            if pid > 0 {
+                lockedPIDs.insert(pid)
+            }
+        }
+        return lockedPIDs
+    }
+
+    func trimmableWebViewsExcludingOffscreenLocked() -> (targets: [WKWebView], skippedLockedCount: Int, hasOffscreenLocked: Bool) {
+        let activeId = currentTab?.id
+        let activeWV = currentWebView
+        let offscreenLockedPIDs = collectOffscreenLockedContentPIDs()
+        let hasOffscreenLocked = hasOffscreenLiveLockedTabs()
+
+        var tabById: [String: TabItem] = [:]
+        for tab in config.tabs {
+            tabById[tab.id] = tab
+        }
+
+        var targets: [WKWebView] = []
+        var skippedLockedCount = 0
+        for (tid, wv) in webViews {
+            if tid == activeId || wv === activeWV {
+                targets.append(wv)
+                continue
+            }
+            if tabById[tid]?.keepAliveLocked == true {
+                skippedLockedCount += 1
+                continue
+            }
+            let cpid = JBBridgeWebViewContentPID(wv)
+            if cpid > 0 && offscreenLockedPIDs.contains(cpid) {
+                skippedLockedCount += 1
+                continue
+            }
+            targets.append(wv)
+        }
+        return (targets, skippedLockedCount, hasOffscreenLocked || skippedLockedCount > 0)
     }
 
     private static func hasInterestingJetsamChange(in output: String, rc: Int32) -> Bool {
@@ -720,7 +782,170 @@ extension BrowserViewController {
         return best
     }
 
-    private static let backgroundHostCacheCleanupThresholdMB: Int = 60
+    private static let backgroundHostCacheCleanupThresholdMB: Int = 90
+    private static let backgroundHostCacheCleanupCooldown: TimeInterval = 300.0
+
+    private static let offscreenBFCacheTotalPressureThresholdMB: Int = 950
+    private static let offscreenBFCacheTotalPressureCooldown: TimeInterval = 120.0
+    private static let offscreenBFCacheTotalPressureMinOffscreenSec: TimeInterval = 120.0
+    private static let offscreenBFCacheTotalPressureMinTabMB: Int = 250
+    private static let offscreenBFCacheIdleMinOffscreenSec: TimeInterval = 420.0
+    private static let offscreenBFCacheIdleMinTabMB: Int = 400
+
+    private struct OffscreenBFCacheCandidate {
+        let tabId: String
+        let webView: WKWebView
+        let pid: pid_t
+        let host: String
+        let tabMB: Int
+        let offscreenSince: TimeInterval
+        let offscreenSec: TimeInterval
+    }
+
+    private func runOffscreenBFCacheGovernanceIfNeeded(now: TimeInterval, activeId: String?) {
+        guard UIApplication.shared.applicationState == .active, !webViews.isEmpty else { return }
+
+        let offscreenLockedPIDs = collectOffscreenLockedContentPIDs()
+        var candidates: [OffscreenBFCacheCandidate] = []
+
+        for tab in config.tabs {
+            if tab.id == activeId || tab.isStartPage || tab.keepAliveLocked { continue }
+            if offscreenBFCacheTrimmedTabIds.contains(tab.id) { continue }
+            guard let wv = webViews[tab.id] else { continue }
+            let pid = JBBridgeWebViewContentPID(wv)
+            guard pid > 0, !offscreenLockedPIDs.contains(pid) else { continue }
+
+            let rawSince = tabOffscreenSinceByTabId[tab.id] ?? tab.lastActiveAt
+            if rawSince > now + 60.0 {
+                // Clock rollback safeguard: reset baseline and skip this tab for the current tick
+                tabOffscreenSinceByTabId[tab.id] = now
+                continue
+            }
+            let offscreenSec = max(0.0, now - rawSince)
+            if offscreenSec < BrowserViewController.offscreenBFCacheTotalPressureMinOffscreenSec {
+                continue
+            }
+            let tabMB = max(0, JBBridgeProcessFootprintMB(pid))
+            if tabMB < BrowserViewController.offscreenBFCacheTotalPressureMinTabMB {
+                continue
+            }
+            let rawURL = wv.url?.absoluteString ?? tab.urlString
+            let hostKey = JBURLHelper.hostKey(rawURL)
+            candidates.append(OffscreenBFCacheCandidate(
+                tabId: tab.id,
+                webView: wv,
+                pid: pid,
+                host: hostKey.isEmpty ? "-" : hostKey,
+                tabMB: tabMB,
+                offscreenSince: rawSince,
+                offscreenSec: offscreenSec
+            ))
+        }
+
+        guard !candidates.isEmpty else { return }
+
+        if lastTotalPressureLRUBFCacheTrimAt > now + 60.0 {
+            lastTotalPressureLRUBFCacheTrimAt = 0
+        }
+
+        let snap = captureLiveMemoryPressureSnapshot(includeBgMax: false)
+        let lruSort: (OffscreenBFCacheCandidate, OffscreenBFCacheCandidate) -> Bool = { a, b in
+            if a.offscreenSince != b.offscreenSince {
+                return a.offscreenSince < b.offscreenSince
+            }
+            return a.tabMB > b.tabMB
+        }
+
+        var chosen: OffscreenBFCacheCandidate? = nil
+        var trigger: String = ""
+
+        if snap.webContentTotalMB >= BrowserViewController.offscreenBFCacheTotalPressureThresholdMB,
+           (now - lastTotalPressureLRUBFCacheTrimAt) >= BrowserViewController.offscreenBFCacheTotalPressureCooldown {
+            chosen = candidates
+                .filter {
+                    $0.offscreenSec >= BrowserViewController.offscreenBFCacheTotalPressureMinOffscreenSec
+                        && $0.tabMB >= BrowserViewController.offscreenBFCacheTotalPressureMinTabMB
+                }
+                .sorted(by: lruSort)
+                .first
+            if chosen != nil {
+                trigger = "total_pressure_lru"
+            }
+        }
+
+        if chosen == nil {
+            chosen = candidates
+                .filter {
+                    $0.offscreenSec >= BrowserViewController.offscreenBFCacheIdleMinOffscreenSec
+                        && $0.tabMB >= BrowserViewController.offscreenBFCacheIdleMinTabMB
+                }
+                .sorted(by: lruSort)
+                .first
+            if chosen != nil {
+                trigger = "idle_7m"
+            }
+        }
+
+        guard let target = chosen else { return }
+
+        // Step 2 hard invariant: single-page _clearBackForwardCache ONLY (no JS eval, no shared ProcessPool GC, no jetbrowserctl --trim)
+        JBBridgeTrimWebViewMemory(target.webView, true, false)
+        offscreenBFCacheTrimmedTabIds.insert(target.tabId)
+        if trigger == "total_pressure_lru" {
+            lastTotalPressureLRUBFCacheTrimAt = now
+        }
+
+        JBLog(
+            "MEMORY",
+            "OffscreenBFCache action=trim trigger=\(trigger) host=\(target.host) tabMB=\(target.tabMB) offscreenSec=\(Int(target.offscreenSec)) webTotalMB=\(snap.webContentTotalMB) allTotalMB=\(snap.totalFootprintMB) liveWV=\(snap.liveWVCount) lockedLive=\(snap.lockedLiveCount)"
+        )
+
+        let verifyTabId = target.tabId
+        let verifyPID = target.pid
+        let verifyBeforeMB = target.tabMB
+        let verifyHost = target.host
+        let verifyTrigger = trigger
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+            guard let self = self else { return }
+            guard UIApplication.shared.applicationState == .active else { return }
+            if self.currentTab?.id == verifyTabId {
+                JBLog(
+                    "MEMORY",
+                    "OffscreenBFCache verify trigger=\(verifyTrigger) host=\(verifyHost) before=\(verifyBeforeMB) after=n/a saved=n/a state=tab_became_active"
+                )
+                return
+            }
+            guard let liveWV = self.webViews[verifyTabId],
+                  JBBridgeWebViewContentPID(liveWV) == verifyPID else {
+                JBLog(
+                    "MEMORY",
+                    "OffscreenBFCache verify trigger=\(verifyTrigger) host=\(verifyHost) before=\(verifyBeforeMB) after=0 saved=0 state=pid_gone"
+                )
+                return
+            }
+            let afterMB = JBBridgeProcessFootprintMB(verifyPID)
+            if afterMB <= 0 {
+                JBLog(
+                    "MEMORY",
+                    "OffscreenBFCache verify trigger=\(verifyTrigger) host=\(verifyHost) before=\(verifyBeforeMB) after=\(afterMB) saved=0 state=pid_gone"
+                )
+                return
+            }
+            let savedMB = verifyBeforeMB - afterMB
+            let state: String
+            if savedMB < 0 {
+                state = "page_growing"
+            } else if savedMB < 20 {
+                state = "low_gain"
+            } else {
+                state = "effective"
+            }
+            JBLog(
+                "MEMORY",
+                "OffscreenBFCache verify trigger=\(verifyTrigger) host=\(verifyHost) before=\(verifyBeforeMB) after=\(afterMB) saved=\(savedMB) state=\(state)"
+            )
+        }
+    }
 
     struct LiveMemoryPressureSnapshot {
         let hostMB: Int
@@ -845,12 +1070,58 @@ extension BrowserViewController {
         let beforeMB = beforeSnap.totalFootprintMB
         let hostBeforeText = beforeSnap.hostMB > 0 ? "\(beforeSnap.hostMB)" : "n/a"
         _ = releaseHostCachesWithLog(reason: "manual_settings_trim", pressureSnapshot: beforeSnap)
+
+        let trimPlan = trimmableWebViewsExcludingOffscreenLocked()
+        if trimPlan.hasOffscreenLocked {
+            let activeWV = currentWebView
+            trimJSRetainedMemory(on: trimPlan.targets)
+            for wv in trimPlan.targets {
+                JBBridgeTrimWebViewMemory(wv, true, wv !== activeWV)
+            }
+            JBLog(
+                "MEMORY",
+                "Lossless trim mode=gentle reason=manual_settings_trim beforeMB=\(beforeMB) hostBeforeMB=\(hostBeforeText) webBeforeMB=\(beforeSnap.webContentTotalMB) liveWV=\(beforeSnap.liveWVCount) lockedLive=\(beforeSnap.lockedLiveCount) targets=\(trimPlan.targets.count) skippedLocked=\(trimPlan.skippedLockedCount) hostCache=cleaned poolGC=skipped_locked_guard kernelTrim=skipped_locked_guard"
+            )
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self = self else {
+                    completion("已清理宿主与非锁定页缓存（已跳过内核广播以保护锁定页免重载）")
+                    return
+                }
+                let afterSnap = self.captureLiveMemoryPressureSnapshot(includeBgMax: false)
+                let afterMB = afterSnap.totalFootprintMB
+                let signedSaved = beforeMB - afterMB
+                let deltaMB = afterMB - beforeMB
+                let hostAfterText = afterSnap.hostMB >= 0 ? "\(afterSnap.hostMB)" : "n/a"
+                JBLog(
+                    "MEMORY",
+                    "Lossless trim result reason=manual_settings_trim beforeMB=\(beforeMB) afterMB=\(afterMB) savedMB=\(signedSaved) deltaMB=\(deltaMB) hostBeforeMB=\(hostBeforeText) hostAfterMB=\(hostAfterText) webBeforeMB=\(beforeSnap.webContentTotalMB) webAfterMB=\(afterSnap.webContentTotalMB)"
+                )
+                let uiSaved = max(0, signedSaved)
+                if uiSaved > 0 {
+                    completion("已清理宿主与非锁定页缓存（释放 \(uiSaved) MB，已跳过内核广播以保护锁定页免重载）")
+                } else {
+                    completion("已清理宿主与非锁定页缓存（当前 \(afterMB) MB，已跳过内核广播以保护锁定页免重载）")
+                }
+            }
+            return
+        }
+
         let specs = collectActivePIDSpecs()
+        let startBgSnap = snapshotBackgroundStateMirror()
         JBLog(
             "MEMORY",
-            "Lossless trim mode=gentle reason=manual_settings_trim beforeMB=\(beforeMB) hostBeforeMB=\(hostBeforeText) webBeforeMB=\(beforeSnap.webContentTotalMB) liveWV=\(beforeSnap.liveWVCount) lockedLive=\(beforeSnap.lockedLiveCount) hostCache=cleaned"
+            "Lossless trim mode=gentle reason=manual_settings_trim beforeMB=\(beforeMB) hostBeforeMB=\(hostBeforeText) webBeforeMB=\(beforeSnap.webContentTotalMB) liveWV=\(beforeSnap.liveWVCount) lockedLive=\(beforeSnap.lockedLiveCount) targets=\(trimPlan.targets.count) skippedLocked=0 hostCache=cleaned poolGC=not_used kernelTrim=scheduled"
         )
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let curBgSnap = self.snapshotBackgroundStateMirror()
+            guard curBgSnap.bgEpoch == startBgSnap.bgEpoch && !curBgSnap.inBackground else {
+                JBLog("MEMORY", "Kernel trim mode=gentle reason=manual_settings_trim skipped=bg_transition")
+                DispatchQueue.main.async {
+                    completion("宿主缓存已清理（检测到退后台过渡，已跳过内核广播）")
+                }
+                return
+            }
             var args = ["--trim", "gentle"]
             args.append(contentsOf: specs)
             var rc: Int32 = -1
@@ -864,17 +1135,15 @@ extension BrowserViewController {
                 .joined(separator: " | ")
             JBLog("MEMORY", "Kernel trim mode=gentle reason=manual_settings_trim rc=\(rc) \(compact)")
             DispatchQueue.main.async {
-                if let self = self {
-                    let afterSnap = self.captureLiveMemoryPressureSnapshot(includeBgMax: false)
-                    let afterMB = afterSnap.totalFootprintMB
-                    let signedSaved = beforeMB - afterMB
-                    let deltaMB = afterMB - beforeMB
-                    let hostAfterText = afterSnap.hostMB >= 0 ? "\(afterSnap.hostMB)" : "n/a"
-                    JBLog(
-                        "MEMORY",
-                        "Lossless trim result reason=manual_settings_trim beforeMB=\(beforeMB) afterMB=\(afterMB) savedMB=\(signedSaved) deltaMB=\(deltaMB) hostBeforeMB=\(hostBeforeText) hostAfterMB=\(hostAfterText) webBeforeMB=\(beforeSnap.webContentTotalMB) webAfterMB=\(afterSnap.webContentTotalMB)"
-                    )
-                }
+                let afterSnap = self.captureLiveMemoryPressureSnapshot(includeBgMax: false)
+                let afterMB = afterSnap.totalFootprintMB
+                let signedSaved = beforeMB - afterMB
+                let deltaMB = afterMB - beforeMB
+                let hostAfterText = afterSnap.hostMB >= 0 ? "\(afterSnap.hostMB)" : "n/a"
+                JBLog(
+                    "MEMORY",
+                    "Lossless trim result reason=manual_settings_trim beforeMB=\(beforeMB) afterMB=\(afterMB) savedMB=\(signedSaved) deltaMB=\(deltaMB) hostBeforeMB=\(hostBeforeText) hostAfterMB=\(hostAfterText) webBeforeMB=\(beforeSnap.webContentTotalMB) webAfterMB=\(afterSnap.webContentTotalMB)"
+                )
                 if rc == 0 {
                     let lastLine = out.components(separatedBy: .newlines).last { !$0.isEmpty } ?? "已完成无损内存压缩"
                     completion("内核回收成功：\(lastLine)")
@@ -1026,14 +1295,23 @@ extension BrowserViewController {
         let beforeSnap = captureLiveMemoryPressureSnapshot(includeBgMax: false)
         let beforeMB = beforeSnap.totalFootprintMB
         let hostBeforeText = beforeSnap.hostMB > 0 ? "\(beforeSnap.hostMB)" : "n/a"
-        let liveWebViews = Array(webViews.values)
+        let trimPlan = trimmableWebViewsExcludingOffscreenLocked()
+        let targets = trimPlan.targets
+        let skippedLockedCount = trimPlan.skippedLockedCount
+        let hasOffscreenLocked = trimPlan.hasOffscreenLocked
         let activeWV = currentWebView
 
-        trimJSRetainedMemory(on: liveWebViews)
-        for wv in liveWebViews {
+        trimJSRetainedMemory(on: targets)
+        for wv in targets {
             JBBridgeTrimWebViewMemory(wv, deep, deep && (wv !== activeWV))
         }
-        JBBridgeTrimSharedProcessPool(liveWebViews.first)
+        let poolGCState: String
+        if hasOffscreenLocked {
+            poolGCState = "skipped_locked_guard"
+        } else {
+            JBBridgeTrimSharedProcessPool(targets.first)
+            poolGCState = "executed"
+        }
 
         let shouldCleanHostCaches = isManual || reason == "mem_warning"
         let hostCacheStatus: String
@@ -1046,7 +1324,7 @@ extension BrowserViewController {
         }
 
         let mode = deep ? "deep" : "gentle"
-        let specs = collectAllLivePIDSpecs()
+        let kernelTrimState: String
 
         if isManual || deep || cooldownPassed {
             if !isManual {
@@ -1055,27 +1333,42 @@ extension BrowserViewController {
                     lastDeepTrimAt = now
                 }
             }
-            let modeStr = mode
-            let trimReason = reason
-            DispatchQueue.global(qos: .utility).async {
-                var args = ["--trim", modeStr]
-                args.append(contentsOf: specs)
-                var rc: Int32 = -1
-                let out = JBBridgeRunJetBrowserCtl(args, &rc)
-                let lines = out
-                    .split(whereSeparator: \.isNewline)
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                    .filter { !$0.isEmpty }
-                let summaryLines = lines.filter { $0.hasPrefix("TRIM_SUM ") || $0.hasPrefix("ERR_") }
-                let compact = (summaryLines.isEmpty ? Array(lines.prefix(3)) : summaryLines)
-                    .joined(separator: " | ")
-                JBLog("MEMORY", "Kernel trim mode=\(modeStr) reason=\(trimReason) rc=\(rc) \(compact)")
+            if hasOffscreenLocked {
+                kernelTrimState = "skipped_locked_guard"
+            } else {
+                kernelTrimState = "scheduled"
+                let specs = collectAllLivePIDSpecs()
+                let modeStr = mode
+                let trimReason = reason
+                let startBgSnap = snapshotBackgroundStateMirror()
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    guard let self = self else { return }
+                    let curBgSnap = self.snapshotBackgroundStateMirror()
+                    guard curBgSnap.bgEpoch == startBgSnap.bgEpoch && !curBgSnap.inBackground else {
+                        JBLog("MEMORY", "Kernel trim mode=\(modeStr) reason=\(trimReason) skipped=bg_transition")
+                        return
+                    }
+                    var args = ["--trim", modeStr]
+                    args.append(contentsOf: specs)
+                    var rc: Int32 = -1
+                    let out = JBBridgeRunJetBrowserCtl(args, &rc)
+                    let lines = out
+                        .split(whereSeparator: \.isNewline)
+                        .map { $0.trimmingCharacters(in: .whitespaces) }
+                        .filter { !$0.isEmpty }
+                    let summaryLines = lines.filter { $0.hasPrefix("TRIM_SUM ") || $0.hasPrefix("ERR_") }
+                    let compact = (summaryLines.isEmpty ? Array(lines.prefix(3)) : summaryLines)
+                        .joined(separator: " | ")
+                    JBLog("MEMORY", "Kernel trim mode=\(modeStr) reason=\(trimReason) rc=\(rc) \(compact)")
+                }
             }
+        } else {
+            kernelTrimState = "skipped_cooldown"
         }
 
         JBLog(
             "MEMORY",
-            "Lossless trim mode=\(mode) reason=\(reason) beforeMB=\(beforeMB) hostBeforeMB=\(hostBeforeText) webBeforeMB=\(beforeSnap.webContentTotalMB) liveWV=\(liveWebViews.count) lockedLive=\(beforeSnap.lockedLiveCount) hostCache=\(hostCacheStatus)"
+            "Lossless trim mode=\(mode) reason=\(reason) beforeMB=\(beforeMB) hostBeforeMB=\(hostBeforeText) webBeforeMB=\(beforeSnap.webContentTotalMB) liveWV=\(beforeSnap.liveWVCount) lockedLive=\(beforeSnap.lockedLiveCount) targets=\(targets.count) skippedLocked=\(skippedLockedCount) hostCache=\(hostCacheStatus) poolGC=\(poolGCState) kernelTrim=\(kernelTrimState)"
         )
 
         if UIApplication.shared.applicationState != .background && reason != "enter_bg" && hasOffscreenLiveLockedTabs() {
@@ -1165,12 +1458,14 @@ extension BrowserViewController {
             config.save()
         }
         reapVictimPIDsAsync(victimPIDs)
-        let isBackground = (UIApplication.shared.applicationState == .background)
+        let appState = UIApplication.shared.applicationState
+        let isForegroundActive = (appState == .active)
         var deepTrimExecuted = false
-        if isBackground {
-            // Avoid waking sleeping locked WebViews via IPC/notify_post while in background (prevents band 0 drops)
+        if !isForegroundActive {
+            // Avoid waking sleeping locked WebViews via IPC/notify_post while in background or inactive transition (prevents band 0 drops)
+            let hostReason = (appState == .background) ? "mem_warning_bg" : "mem_warning_inactive"
             _ = releaseHostCachesWithLog(
-                reason: "mem_warning_bg",
+                reason: hostReason,
                 pressureSnapshot: captureLiveMemoryPressureSnapshot(includeBgMax: true)
             )
         } else {
@@ -1195,8 +1490,10 @@ extension BrowserViewController {
         }()
         let tier2Suffix = pinnedCount > 0 ? " pinnedFallback=\(pinnedCount)" : ""
         let trimSuffix: String = {
-            if isBackground {
-                return " + host relief (bg skipped deep trim)"
+            if !isForegroundActive {
+                return (appState == .background)
+                    ? " + host relief (bg skipped deep trim)"
+                    : " + host relief (inactive skipped deep trim)"
             }
             return deepTrimExecuted ? " + deep trim" : " + host relief (deep_trim_cooldown)"
         }()
@@ -1256,8 +1553,8 @@ extension BrowserViewController {
         let bgMode = globalGuard ? "global" : (hasLocked ? "locked_only" : "off")
         let postBgHostMB: Int
 
-        // v0.1.9 Step 1: only clean host-side caches on background transition when Host footprint >= 60 MB;
-        // never wake sleeping/locked WebViews via trim IPC.
+        // v0.1.9 Step 1 calibrated: only clean host-side caches on background transition when Host footprint >= 90 MB
+        // and 300s cooldown has elapsed; never wake sleeping/locked WebViews via trim IPC.
         if isRapidBounce {
             postBgHostMB = bgSnap.hostMB
             logHostCacheSkip(reason: "rapid_bounce", pressureSnapshot: bgSnap, bgMode: bgMode)
@@ -1267,7 +1564,13 @@ extension BrowserViewController {
         } else if bgSnap.hostMB < BrowserViewController.backgroundHostCacheCleanupThresholdMB {
             postBgHostMB = bgSnap.hostMB
             logHostCacheSkip(reason: "below_threshold", pressureSnapshot: bgSnap, bgMode: bgMode)
+        } else if lastBgHostCacheCleanAt > 0
+            && now >= lastBgHostCacheCleanAt
+            && (now - lastBgHostCacheCleanAt) < BrowserViewController.backgroundHostCacheCleanupCooldown {
+            postBgHostMB = bgSnap.hostMB
+            logHostCacheSkip(reason: "cooldown", pressureSnapshot: bgSnap, bgMode: bgMode)
         } else {
+            lastBgHostCacheCleanAt = now
             let res = releaseHostCachesWithLog(
                 reason: "bg_host_high_water",
                 pressureSnapshot: bgSnap,

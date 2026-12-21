@@ -451,8 +451,15 @@ final class BrowserViewController: UIViewController,
     var isAddressBarMinimized: Bool = false
     var isAddressBarManuallyLockedMinimized: Bool = false
     private var panAnchorY: CGFloat = 0
-    var bgEpochCounter: UInt = 1
-    var isInBackgroundFreeze: Bool = false
+    let bgStateLock = NSLock()
+    var mirroredBgEpoch: UInt64 = 1
+    var mirroredInBackground: Bool = false
+    var bgEpochCounter: UInt = 1 {
+        didSet { syncBackgroundStateMirror() }
+    }
+    var isInBackgroundFreeze: Bool = false {
+        didSet { syncBackgroundStateMirror() }
+    }
     var lastBgFreezeAt: TimeInterval = 0
     var lastNavLogKey: String = ""
     var lastNavLogAt: TimeInterval = 0
@@ -466,6 +473,10 @@ final class BrowserViewController: UIViewController,
     var autoHighWaterTrimCooldown: TimeInterval = 180.0
     var postLoadHeavyTrimWorkItem: DispatchWorkItem?
     var autoTrimVerifyWorkItem: DispatchWorkItem?
+    var tabOffscreenSinceByTabId: [String: TimeInterval] = [:]
+    var offscreenBFCacheTrimmedTabIds: Set<String> = []
+    var lastTotalPressureLRUBFCacheTrimAt: TimeInterval = 0
+    var lastBgHostCacheCleanAt: TimeInterval = 0
     var idleDehydrateTimer: Timer?
     var didBrowserEnableLowPowerMode: Bool = false
     var pendingLowPowerRestoreWorkItem: DispatchWorkItem?
@@ -1624,6 +1635,8 @@ final class BrowserViewController: UIViewController,
         let removed = config.tabs.remove(at: idx)
         downloadOnlyTabIds.remove(id)
         pendingRotationReconcileTabIds.remove(id)
+        tabOffscreenSinceByTabId.removeValue(forKey: id)
+        offscreenBFCacheTrimmedTabIds.remove(id)
         fgTransientRetryEpochByTabId.removeValue(forKey: id)
         pendingColdCookieReplayByTabId.removeValue(forKey: id)
         coldCookieReplayedNetPIDByTabId.removeValue(forKey: id)
@@ -1970,6 +1983,8 @@ final class BrowserViewController: UIViewController,
         downloadOnlyTabIds.remove(id)
         pendingColdCookieReplayByTabId.removeValue(forKey: id)
         pendingRotationReconcileTabIds.remove(id)
+        tabOffscreenSinceByTabId.removeValue(forKey: id)
+        offscreenBFCacheTrimmedTabIds.remove(id)
         tabLoadGeneration[id] = (tabLoadGeneration[id] ?? 0) &+ 1
         guard let wv = webViews.removeValue(forKey: id) else { return [] }
         cleanupZoomTracking(for: wv)
@@ -2018,6 +2033,8 @@ final class BrowserViewController: UIViewController,
         downloadOnlyTabIds.remove(id)
         pendingColdCookieReplayByTabId.removeValue(forKey: id)
         pendingRotationReconcileTabIds.remove(id)
+        tabOffscreenSinceByTabId.removeValue(forKey: id)
+        offscreenBFCacheTrimmedTabIds.remove(id)
         tabLoadGeneration[id] = (tabLoadGeneration[id] ?? 0) &+ 1
         guard let wv = webViews.removeValue(forKey: id) else { return 0 }
         cleanupZoomTracking(for: wv)
@@ -2040,7 +2057,9 @@ final class BrowserViewController: UIViewController,
         wv.removeFromSuperview()
 
         JBBridgeTrimWebViewMemory(wv, true, true)
-        JBBridgeTrimSharedProcessPool(wv)
+        if !hasOffscreenLiveLockedTabs() {
+            JBBridgeTrimSharedProcessPool(wv)
+        }
         return 0
     }
 
@@ -2054,7 +2073,8 @@ final class BrowserViewController: UIViewController,
         ensureValidSelection(in: config.activeSpace)
         guard let idx = currentTabIndex else { return }
         defer { reconcileAutoLowPowerMode() }
-        config.tabs[idx].lastActiveAt = Date().timeIntervalSince1970
+        let now = Date().timeIntervalSince1970
+        config.tabs[idx].lastActiveAt = now
         let tab = config.tabs[idx]
 
         errorOverlay.isHidden = true
@@ -2066,6 +2086,9 @@ final class BrowserViewController: UIViewController,
         for (tid, wv) in webViews where tid != tab.id {
             let wasVisible = (wv.superview != nil)
             wv.removeFromSuperview()
+            if wasVisible {
+                tabOffscreenSinceByTabId[tid] = now
+            }
             if wasVisible && logVerbose {
                 let oldMB = webContentFootprintMB(forTabId: tid)
                 if oldMB >= 400 {
@@ -2100,6 +2123,8 @@ final class BrowserViewController: UIViewController,
         startPageView.isHidden = true
         if let existing = webViews[tab.id] {
             dehydratedStandbyView.isHidden = true
+            tabOffscreenSinceByTabId.removeValue(forKey: tab.id)
+            offscreenBFCacheTrimmedTabIds.remove(tab.id)
             attachWebViewIfNeeded(existing)
             applyPageZoom(to: existing, url: existing.url ?? URL(string: tab.urlString))
             if pendingRotationReconcileTabIds.remove(tab.id) != nil {
@@ -2136,6 +2161,8 @@ final class BrowserViewController: UIViewController,
                 pendingScrollRestoreRatio[tab.id] = tab.scrollYRatio
             }
             let wv = buildWebView(for: config.tabs[idx])
+            tabOffscreenSinceByTabId.removeValue(forKey: tab.id)
+            offscreenBFCacheTrimmedTabIds.remove(tab.id)
             attachWebViewIfNeeded(wv)
             if let url = URL(string: tab.urlString) {
                 applyPageZoom(to: wv, url: url)
@@ -2343,6 +2370,8 @@ final class BrowserViewController: UIViewController,
         startPageView.isHidden = true
         let tab = config.tabs[idx]
         downloadOnlyTabIds.remove(tab.id)
+        tabOffscreenSinceByTabId.removeValue(forKey: tab.id)
+        offscreenBFCacheTrimmedTabIds.remove(tab.id)
         let wv = webViews[tab.id] ?? buildWebView(for: tab)
         attachWebViewIfNeeded(wv)
         let enforceLockdown = shouldEnforceLockdown(forURL: url.absoluteString)
@@ -2696,6 +2725,8 @@ final class BrowserViewController: UIViewController,
             for v in victims {
                 self.fgTransientRetryEpochByTabId.removeValue(forKey: v.id)
                 self.coldCookieReplayedNetPIDByTabId.removeValue(forKey: v.id)
+                self.tabOffscreenSinceByTabId.removeValue(forKey: v.id)
+                self.offscreenBFCacheTrimmedTabIds.remove(v.id)
                 TabSnapshotStore.shared.remove(forTabId: v.id)
                 victimPIDs.append(contentsOf: self.destroyWebViewCollectingVictims(forTabId: v.id))
             }

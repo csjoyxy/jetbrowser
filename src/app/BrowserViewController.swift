@@ -466,7 +466,6 @@ final class BrowserViewController: UIViewController,
     var autoHighWaterTrimCooldown: TimeInterval = 180.0
     var postLoadHeavyTrimWorkItem: DispatchWorkItem?
     var autoTrimVerifyWorkItem: DispatchWorkItem?
-    var lastBFCacheTrimByTabId: [String: TimeInterval] = [:]
     var idleDehydrateTimer: Timer?
     var didBrowserEnableLowPowerMode: Bool = false
     var pendingLowPowerRestoreWorkItem: DispatchWorkItem?
@@ -1628,7 +1627,6 @@ final class BrowserViewController: UIViewController,
         fgTransientRetryEpochByTabId.removeValue(forKey: id)
         pendingColdCookieReplayByTabId.removeValue(forKey: id)
         coldCookieReplayedNetPIDByTabId.removeValue(forKey: id)
-        lastBFCacheTrimByTabId.removeValue(forKey: id)
         let openerId = popupOpenerTabIds.removeValue(forKey: id)
         popupOpenerTabIds = popupOpenerTabIds.filter { $0.value != id }
         TabSnapshotStore.shared.remove(forTabId: id)
@@ -1971,7 +1969,6 @@ final class BrowserViewController: UIViewController,
         kvoTokens.removeValue(forKey: id)?.forEach { $0.invalidate() }
         downloadOnlyTabIds.remove(id)
         pendingColdCookieReplayByTabId.removeValue(forKey: id)
-        lastBFCacheTrimByTabId.removeValue(forKey: id)
         pendingRotationReconcileTabIds.remove(id)
         tabLoadGeneration[id] = (tabLoadGeneration[id] ?? 0) &+ 1
         guard let wv = webViews.removeValue(forKey: id) else { return [] }
@@ -2020,7 +2017,6 @@ final class BrowserViewController: UIViewController,
         kvoTokens.removeValue(forKey: id)?.forEach { $0.invalidate() }
         downloadOnlyTabIds.remove(id)
         pendingColdCookieReplayByTabId.removeValue(forKey: id)
-        lastBFCacheTrimByTabId.removeValue(forKey: id)
         pendingRotationReconcileTabIds.remove(id)
         tabLoadGeneration[id] = (tabLoadGeneration[id] ?? 0) &+ 1
         guard let wv = webViews.removeValue(forKey: id) else { return 0 }
@@ -2064,21 +2060,25 @@ final class BrowserViewController: UIViewController,
         errorOverlay.isHidden = true
         findBar.deactivate()
 
-        let now = Date().timeIntervalSince1970
-        // Detach non-selected webViews from view hierarchy to save IOSurface backing memory
+        // Detach non-selected webViews from view hierarchy to save IOSurface backing memory.
+        // v0.1.9 Step 1 debounce: never run 0s BFCache trim or shared ProcessPool GC on tab switch.
+        let logVerbose = (JBLogger.shared.currentLevel() == .verbose)
         for (tid, wv) in webViews where tid != tab.id {
             let wasVisible = (wv.superview != nil)
             wv.removeFromSuperview()
-            if wasVisible {
+            if wasVisible && logVerbose {
                 let oldMB = webContentFootprintMB(forTabId: tid)
-                let lastTrim = lastBFCacheTrimByTabId[tid] ?? 0
-                if oldMB >= 400 && (now - lastTrim) >= 60.0 {
-                    lastBFCacheTrimByTabId[tid] = now
-                    JBBridgeTrimWebViewMemory(wv, true, false)
-                    JBBridgeTrimSharedProcessPool(wv)
-                    let oldURL = wv.url?.absoluteString ?? config.tabs.first(where: { $0.id == tid })?.urlString ?? ""
+                if oldMB >= 400 {
+                    let oldTab = config.tabs.first(where: { $0.id == tid })
+                    let oldURL = wv.url?.absoluteString ?? oldTab?.urlString ?? ""
                     let oldHost = JBURLHelper.hostKey(oldURL)
-                    JBLogVerbose("MEMORY", "Trimmed offscreen heavy tab BFCache host=\(oldHost) fpMB=\(oldMB)")
+                    let oldLocked = oldTab?.keepAliveLocked ?? false
+                    let pressure = captureLiveMemoryPressureSnapshot(includeBgMax: false)
+                    let hostMBText = pressure.hostMB > 0 ? "\(pressure.hostMB)" : "n/a"
+                    JBLogVerbose(
+                        "MEMORY",
+                        "TabSwitch action=detach_only host=\(oldHost.isEmpty ? "-" : oldHost) tabMB=\(oldMB) locked=\(oldLocked) hostMB=\(hostMBText) webTotalMB=\(pressure.webContentTotalMB) allTotalMB=\(pressure.totalFootprintMB) liveWV=\(pressure.liveWVCount) lockedLive=\(pressure.lockedLiveCount)"
+                    )
                 }
             }
         }
@@ -2696,7 +2696,6 @@ final class BrowserViewController: UIViewController,
             for v in victims {
                 self.fgTransientRetryEpochByTabId.removeValue(forKey: v.id)
                 self.coldCookieReplayedNetPIDByTabId.removeValue(forKey: v.id)
-                self.lastBFCacheTrimByTabId.removeValue(forKey: v.id)
                 TabSnapshotStore.shared.remove(forTabId: v.id)
                 victimPIDs.append(contentsOf: self.destroyWebViewCollectingVictims(forTabId: v.id))
             }
@@ -2724,7 +2723,6 @@ final class BrowserViewController: UIViewController,
         let incTabs = config.tabs.filter { $0.space == .incognito }
         var victimPIDs: [NSNumber] = []
         for t in incTabs {
-            lastBFCacheTrimByTabId.removeValue(forKey: t.id)
             victimPIDs.append(contentsOf: destroyWebViewCollectingVictims(forTabId: t.id))
         }
         reapVictimPIDsAsync(victimPIDs)
@@ -3036,22 +3034,7 @@ final class BrowserViewController: UIViewController,
         }
         model.onRunKernelMemoryTrim = { [weak self] done in
             guard let self = self else { return }
-            JBBridgeReleaseHostMemory()
-            let specs = self.collectActivePIDSpecs()
-            DispatchQueue.global(qos: .userInitiated).async {
-                var args = ["--trim", "gentle"]
-                args.append(contentsOf: specs)
-                var rc: Int32 = -1
-                let out = JBBridgeRunJetBrowserCtl(args, &rc)
-                DispatchQueue.main.async {
-                    if rc == 0 {
-                        let lastLine = out.components(separatedBy: .newlines).last { !$0.isEmpty } ?? "已完成无损内存压缩"
-                        done("内核回收成功：\(lastLine)")
-                    } else {
-                        done("宿主缓存已清理（root 助手未激活，返回码 \(rc)）")
-                    }
-                }
-            }
+            self.runManualSettingsKernelMemoryTrim(completion: done)
         }
         model.onPurgePersonaSpace = { [weak self] space in
             guard let self = self, let uuid = space.isolatedUUIDString else { return }

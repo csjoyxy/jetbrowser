@@ -209,6 +209,7 @@ final class TabCardCell: UICollectionViewCell, UIGestureRecognizerDelegate {
     private let statusDot = UIView()
     private let statusLabel = UILabel()
     private let quickDehydrateButton = UIButton(type: .system)
+    private var statusBlurMaxTrailingToQuickDehydrate: NSLayoutConstraint!
 
     private var lastIsSelected = false
     private var lastIsIncognito = false
@@ -344,8 +345,9 @@ final class TabCardCell: UICollectionViewCell, UIGestureRecognizerDelegate {
         statusBlur.contentView.addSubview(statusDot)
 
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
-        statusLabel.font = .systemFont(ofSize: 10, weight: .semibold)
+        statusLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
         statusLabel.textColor = .label
+        statusLabel.lineBreakMode = .byTruncatingTail
         statusBlur.contentView.addSubview(statusLabel)
 
         quickDehydrateButton.translatesAutoresizingMaskIntoConstraints = false
@@ -370,6 +372,7 @@ final class TabCardCell: UICollectionViewCell, UIGestureRecognizerDelegate {
         previewHeightConstraint = initialImgH
         titleTrailingToRightAction = titleLabel.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -4)
         titleTrailingToLockBadge = titleLabel.trailingAnchor.constraint(equalTo: lockBadge.leadingAnchor, constant: -4)
+        statusBlurMaxTrailingToQuickDehydrate = statusBlur.trailingAnchor.constraint(lessThanOrEqualTo: quickDehydrateButton.leadingAnchor, constant: -6)
 
         NSLayoutConstraint.activate([
             shadowContainer.topAnchor.constraint(equalTo: contentView.topAnchor),
@@ -432,6 +435,8 @@ final class TabCardCell: UICollectionViewCell, UIGestureRecognizerDelegate {
             placeholderStack.trailingAnchor.constraint(lessThanOrEqualTo: previewViewport.trailingAnchor, constant: -10),
 
             statusBlur.leadingAnchor.constraint(equalTo: previewViewport.leadingAnchor, constant: 7),
+            statusBlur.trailingAnchor.constraint(lessThanOrEqualTo: previewViewport.trailingAnchor, constant: -7),
+            statusBlurMaxTrailingToQuickDehydrate,
             statusBlur.bottomAnchor.constraint(equalTo: previewViewport.bottomAnchor, constant: -7),
             statusBlur.heightAnchor.constraint(equalToConstant: 20),
 
@@ -477,7 +482,7 @@ final class TabCardCell: UICollectionViewCell, UIGestureRecognizerDelegate {
         }
     }
 
-    func configure(tab: TabItem, isSelected: Bool, isLiveLoaded: Bool, snapshot: UIImage?) {
+    func configure(tab: TabItem, isSelected: Bool, isLiveLoaded: Bool, memoryMB: Int?, snapshot: UIImage?) {
         self.representedTabId = tab.id
         self.lastIsSelected = isSelected
         self.lastIsIncognito = tab.space.isIncognito
@@ -488,7 +493,7 @@ final class TabCardCell: UICollectionViewCell, UIGestureRecognizerDelegate {
         shadowContainer.alpha = 1.0
 
         let domain = tab.isStartPage ? "起始页" : JBURLHelper.displayDomain(tab.urlString)
-        let displayTitle = tab.title.isEmpty ? domain : tab.title
+        let displayTitle = tab.displayTitle
         titleLabel.text = displayTitle
         let showLock = !tab.isStartPage && tab.keepAliveLocked
         lockBadge.isHidden = !showLock
@@ -520,14 +525,19 @@ final class TabCardCell: UICollectionViewCell, UIGestureRecognizerDelegate {
             placeholderDomainLabel.text = domain
             if tab.isHibernated || !isLiveLoaded {
                 statusDot.backgroundColor = .systemOrange
-                statusLabel.text = "已脱水 · 0 MB"
+                statusLabel.text = "待机 · 0 MB"
                 quickDehydrateButton.isHidden = true
             } else {
                 statusDot.backgroundColor = tab.space.isIncognito ? .systemPurple : .systemBlue
-                statusLabel.text = "活跃"
+                if let mb = memoryMB, mb > 0 {
+                    statusLabel.text = "活跃 · \(mb) MB"
+                } else {
+                    statusLabel.text = "活跃"
+                }
                 quickDehydrateButton.isHidden = false
             }
         }
+        statusBlurMaxTrailingToQuickDehydrate.isActive = !quickDehydrateButton.isHidden
 
         applyPreviewSnapshot(snapshot, isStartPage: tab.isStartPage, isDimmed: lastIsDimmedPreview)
 
@@ -828,6 +838,7 @@ final class TabSwitcherSheet: UIViewController,
     var tabsProvider: ((BrowserSpace) -> [TabItem])?
     var selectedTabIdProvider: ((BrowserSpace) -> String?)?
     var isTabLiveProvider: ((String) -> Bool)?
+    var tabMemoryMBProvider: ((String) -> Int?)?
     var snapshotProvider: ((TabItem) -> UIImage?)?
     var asyncSnapshotLoader: ((TabItem, @escaping (UIImage?) -> Void) -> Void)?
     var sourceViewportProvider: (() -> (frameInWindow: CGRect, snapshotView: UIView?))?
@@ -837,6 +848,7 @@ final class TabSwitcherSheet: UIViewController,
     var onCloseTab: ((String) -> Void)?
     var onTogglePinTab: ((String) -> Void)?
     var onToggleBackgroundLockTab: ((String) -> Void)?
+    var onRenameTab: ((String) -> Void)?
     var onDehydrateTab: ((String) -> Void)?
     var onDehydrateAllTabs: (() -> Void)?
     var onCloseAllUnpinnedInSpace: ((BrowserSpace) -> Void)?
@@ -846,6 +858,8 @@ final class TabSwitcherSheet: UIViewController,
 
     private var activeSpace: BrowserSpace
     private var spaceItems: [TabItem] = []
+    private var spaceLiveTabIds: Set<String> = []
+    private var spaceMemoryMBByTabId: [String: Int] = [:]
     private(set) var zoomTargetTabId: String?
 
     private let backdropBlur = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
@@ -1216,6 +1230,21 @@ final class TabSwitcherSheet: UIViewController,
         let raw = tabsProvider?(activeSpace) ?? []
         spaceItems = Array(raw.reversed())
 
+        // On-demand single-pass memory sample (kernel proc_pid_rusage only; zero IPC / zero Timer)
+        var liveIds = Set<String>()
+        var sampledMem: [String: Int] = [:]
+        for tab in spaceItems where !tab.isStartPage {
+            let isLive = isTabLiveProvider?(tab.id) ?? false
+            if isLive {
+                liveIds.insert(tab.id)
+                if let mb = tabMemoryMBProvider?(tab.id), mb > 0 {
+                    sampledMem[tab.id] = mb
+                }
+            }
+        }
+        spaceLiveTabIds = liveIds
+        spaceMemoryMBByTabId = sampledMem
+
         wipeIncognitoPill?.isHidden = !activeSpace.isIncognito
         countBadgeLabel.text = "\(spaceItems.count)"
         updateSpaceThemeChrome()
@@ -1302,9 +1331,10 @@ final class TabSwitcherSheet: UIViewController,
         }
         let tab = spaceItems[indexPath.item]
         let selId = selectedTabIdProvider?(activeSpace)
-        let isLive = isTabLiveProvider?(tab.id) ?? false
+        let isLive = spaceLiveTabIds.contains(tab.id)
+        let memMB = isLive ? spaceMemoryMBByTabId[tab.id] : nil
         let snap = snapshotProvider?(tab)
-        cell.configure(tab: tab, isSelected: tab.id == selId, isLiveLoaded: isLive, snapshot: snap)
+        cell.configure(tab: tab, isSelected: tab.id == selId, isLiveLoaded: isLive, memoryMB: memMB, snapshot: snap)
         if snap == nil && !tab.isStartPage {
             let targetTabId = tab.id
             asyncSnapshotLoader?(tab) { [weak cell] decoded in
@@ -1349,7 +1379,6 @@ final class TabSwitcherSheet: UIViewController,
         point: CGPoint
     ) -> UIContextMenuConfiguration? {
         let tab = spaceItems[indexPath.item]
-        let isLive = isTabLiveProvider?(tab.id) ?? false
         return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
             var actions: [UIMenuElement] = []
 
@@ -1369,10 +1398,11 @@ final class TabSwitcherSheet: UIViewController,
                 })
             }
 
-            if !tab.isStartPage && isLive {
-                actions.append(UIAction(title: "立即强制脱水（释放内存）", image: UIImage(systemName: "moon.zzz.fill")) { _ in
-                    self?.onDehydrateTab?(tab.id)
-                    self?.reloadSpaceTabs()
+            if !tab.isStartPage {
+                actions.append(UIAction(title: "重命名", image: UIImage(systemName: "pencil")) { [weak self] _ in
+                    DispatchQueue.main.async {
+                        self?.onRenameTab?(tab.id)
+                    }
                 })
             }
 
@@ -1399,7 +1429,7 @@ final class TabSwitcherSheet: UIViewController,
     }
 
     private static func compactMenuTitle(for tab: TabItem) -> String {
-        let collapsed = tab.title
+        let collapsed = tab.displayTitle
             .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let fallbackDomain = JBURLHelper.displayDomain(tab.urlString)

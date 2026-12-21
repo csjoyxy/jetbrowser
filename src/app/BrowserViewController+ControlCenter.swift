@@ -1295,7 +1295,7 @@ extension BrowserViewController: UIContextMenuInteractionDelegate {
             }
 
         case .tabs:
-            let actions: [UIAction] = [
+            var actions: [UIAction] = [
                 UIAction(
                     title: "新建标签页",
                     image: UIImage(systemName: "plus")
@@ -1309,7 +1309,22 @@ extension BrowserViewController: UIContextMenuInteractionDelegate {
                 ) { [weak self] _ in
                     self?.switchSpace(to: .incognito)
                     self?.createNewTab(in: .incognito, urlString: "", selectImmediately: true)
-                },
+                }
+            ]
+            if let cur = currentTab, !cur.isStartPage {
+                actions.append(
+                    UIAction(
+                        title: "重命名当前标签",
+                        image: UIImage(systemName: "pencil")
+                    ) { [weak self] _ in
+                        DispatchQueue.main.async {
+                            guard let self = self, let active = self.currentTab, !active.isStartPage else { return }
+                            self.presentRenameTabAlert(forTabId: active.id)
+                        }
+                    }
+                )
+            }
+            actions.append(
                 UIAction(
                     title: "关闭当前标签页",
                     image: UIImage(systemName: "xmark"),
@@ -1318,7 +1333,7 @@ extension BrowserViewController: UIContextMenuInteractionDelegate {
                     guard let self = self, let cur = self.currentTab else { return }
                     self.closeTab(id: cur.id)
                 }
-            ]
+            )
             return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
                 UIMenu(title: "", children: actions)
             }

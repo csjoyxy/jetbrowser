@@ -464,6 +464,7 @@ extension BrowserViewController:
             downloadOnlyTabIds.insert(tid)
             config.tabs[idx].urlString = ""
             config.tabs[idx].title = "起始页"
+            config.tabs[idx].customTitle = nil
             config.tabs[idx].isHibernated = false
         }
         config.save()

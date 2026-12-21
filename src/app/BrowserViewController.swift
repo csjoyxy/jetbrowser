@@ -1019,8 +1019,8 @@ final class BrowserViewController: UIViewController,
             addressBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             addressBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
 
-            findBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
-            findBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            findBar.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+            findBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
 
             floatingZoomOverlay.topAnchor.constraint(equalTo: view.topAnchor),
             floatingZoomOverlay.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -1123,7 +1123,7 @@ final class BrowserViewController: UIViewController,
             next.append(webContainerView.bottomAnchor.constraint(equalTo: addressBar.topAnchor))
             next.append(startPageView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor))
             next.append(startPageView.bottomAnchor.constraint(equalTo: addressBar.topAnchor))
-            next.append(findBar.bottomAnchor.constraint(equalTo: addressBar.topAnchor, constant: -8))
+            next.append(findBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8))
             floatingZoomOverlay.updateBottomConstraint(to: addressBar.topAnchor, constant: -10)
         } else {
             next.append(addressBar.topAnchor.constraint(equalTo: view.topAnchor))
@@ -1286,6 +1286,7 @@ final class BrowserViewController: UIViewController,
             self.destroyWebView(forTabId: tid)
             self.config.tabs[idx].urlString = ""
             self.config.tabs[idx].title = "起始页"
+            self.config.tabs[idx].customTitle = nil
             self.config.tabs[idx].isHibernated = false
             self.config.save()
             self.errorOverlay.isHidden = true
@@ -1673,7 +1674,7 @@ final class BrowserViewController: UIViewController,
             renderActiveTab()
             JBToastBanner.show(
                 in: view,
-                message: "切换至 (\(targetPos + 1)/\(list.count))：\(list[targetPos].title)",
+                message: "切换至 (\(targetPos + 1)/\(list.count))：\(list[targetPos].displayTitle)",
                 symbol: "rectangle.on.rectangle"
             )
         } else if step > 0 && pos == list.count - 1 {
@@ -2137,7 +2138,7 @@ final class BrowserViewController: UIViewController,
             }
             let snap = TabSnapshotStore.shared.cachedImage(forTabId: tab.id, isIncognito: tab.space.isIncognito)
             let dom = JBURLHelper.displayDomain(tab.urlString)
-            dehydratedStandbyView.configure(tabId: tab.id, title: tab.title, domain: dom, snapshot: snap)
+            dehydratedStandbyView.configure(tabId: tab.id, title: tab.displayTitle, domain: dom, snapshot: snap)
             dehydratedStandbyView.isHidden = false
             if snap == nil {
                 let targetId = tab.id
@@ -2631,6 +2632,11 @@ final class BrowserViewController: UIViewController,
         sheet.isTabLiveProvider = { [weak self] tid in
             self?.webViews[tid] != nil
         }
+        sheet.tabMemoryMBProvider = { [weak self] tid in
+            guard let self = self, self.webViews[tid] != nil else { return nil }
+            let mb = self.webContentFootprintMB(forTabId: tid)
+            return mb > 0 ? mb : nil
+        }
         sheet.snapshotProvider = { tab in
             guard !tab.isStartPage else { return nil }
             return TabSnapshotStore.shared.cachedImage(forTabId: tab.id, isIncognito: tab.space.isIncognito)
@@ -2693,6 +2699,12 @@ final class BrowserViewController: UIViewController,
                 tint: locked ? .systemTeal : .secondaryLabel
             )
         }
+        sheet.onRenameTab = { [weak self, weak sheet] id in
+            guard let self = self else { return }
+            self.presentRenameTabAlert(forTabId: id, from: sheet) { [weak sheet] in
+                sheet?.reloadSpaceTabs()
+            }
+        }
         sheet.onDehydrateTab = { [weak self, weak sheet] id in
             guard let self = self else { return }
             let ok = self.dehydrateTab(id: id, reason: "tab_sheet", allowActive: true)
@@ -2748,6 +2760,75 @@ final class BrowserViewController: UIViewController,
         }
 
         present(sheet, animated: true)
+    }
+
+    func presentRenameTabAlert(forTabId id: String, from presenter: UIViewController? = nil, onCompleted: (() -> Void)? = nil) {
+        guard let idx = config.tabs.firstIndex(where: { $0.id == id }) else { return }
+        let tab = config.tabs[idx]
+        guard !tab.isStartPage else { return }
+        let hostVC = presenter ?? self
+        guard hostVC.presentedViewController == nil else { return }
+
+        let alert = UIAlertController(
+            title: "重命名标签",
+            message: "留空保存可恢复网页原标题（最多 \(TabItem.maxCustomTitleLength) 字）",
+            preferredStyle: .alert
+        )
+        alert.addTextField { tf in
+            tf.placeholder = tab.fallbackPageTitle
+            tf.text = tab.normalizedCustomTitle ?? ""
+            tf.clearButtonMode = .whileEditing
+            tf.returnKeyType = .done
+        }
+
+        let applyRename: (String?) -> Void = { [weak self, weak hostVC] rawInput in
+            guard let self = self,
+                  let curIdx = self.config.tabs.firstIndex(where: { $0.id == id }) else {
+                return
+            }
+            let normalized = TabItem.normalizeCustomTitle(rawInput)
+            self.config.tabs[curIdx].customTitle = normalized
+            self.config.save()
+
+            let updated = self.config.tabs[curIdx]
+            if updated.id == self.currentTab?.id && !self.dehydratedStandbyView.isHidden {
+                let dom = JBURLHelper.displayDomain(updated.urlString)
+                let snap = TabSnapshotStore.shared.cachedImage(forTabId: updated.id, isIncognito: updated.space.isIncognito)
+                self.dehydratedStandbyView.configure(tabId: updated.id, title: updated.displayTitle, domain: dom, snapshot: snap)
+            }
+            onCompleted?()
+
+            if let toastTarget = hostVC?.view ?? self.view {
+                if let name = normalized {
+                    JBToastBanner.show(
+                        in: toastTarget,
+                        message: "已重命名为「\(name)」",
+                        symbol: "pencil",
+                        tint: .systemBlue
+                    )
+                } else {
+                    JBToastBanner.show(
+                        in: toastTarget,
+                        message: "已恢复网页默认标题",
+                        symbol: "arrow.uturn.backward",
+                        tint: .secondaryLabel
+                    )
+                }
+            }
+        }
+
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        if tab.hasCustomTitle {
+            alert.addAction(UIAlertAction(title: "恢复默认", style: .destructive) { _ in
+                applyRename(nil)
+            })
+        }
+        let saveAction = UIAlertAction(title: "保存", style: .default) { [weak alert] _ in
+            applyRename(alert?.textFields?.first?.text)
+        }
+        alert.addAction(saveAction)
+        alert.preferredAction = saveAction
+        hostVC.present(alert, animated: true)
     }
 
     private func wipeIncognitoSpace() {

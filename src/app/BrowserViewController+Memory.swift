@@ -286,7 +286,7 @@ extension BrowserViewController {
             JBToastBanner.show(in: view, message: "当前标签页已处于脱水待机（0 MB）", symbol: "moon.zzz.fill", tint: .systemOrange)
             return
         }
-        let title = cur.title.isEmpty ? JBURLHelper.displayDomain(cur.urlString) : cur.title
+        let title = cur.displayTitle
         let ok = dehydrateTab(id: cur.id, reason: "manual_force_active", allowActive: true)
         JBBridgeReleaseHostMemory()
         if ok {

@@ -603,9 +603,12 @@ struct SitePolicyOverride: Codable, Equatable {
 }
 
 struct TabItem: Identifiable, Codable, Equatable {
+    static let maxCustomTitleLength: Int = 40
+
     var id: String
     var space: BrowserSpace
     var title: String
+    var customTitle: String? = nil
     var urlString: String
     var isPinned: Bool
     var isBackgroundLocked: Bool?
@@ -622,6 +625,7 @@ struct TabItem: Identifiable, Codable, Equatable {
         id: String = UUID().uuidString,
         space: BrowserSpace = .standard,
         title: String = "起始页",
+        customTitle: String? = nil,
         urlString: String = "",
         isPinned: Bool = false,
         isBackgroundLocked: Bool? = nil,
@@ -632,6 +636,7 @@ struct TabItem: Identifiable, Codable, Equatable {
         self.id = id
         self.space = space
         self.title = title
+        self.customTitle = Self.normalizeCustomTitle(customTitle)
         self.urlString = JBURLHelper.sanitizePersistedURL(urlString)
         self.isPinned = isPinned
         self.isBackgroundLocked = isBackgroundLocked
@@ -642,6 +647,42 @@ struct TabItem: Identifiable, Codable, Equatable {
 
     var isStartPage: Bool {
         urlString.isEmpty
+    }
+
+    static func normalizeCustomTitle(_ raw: String?) -> String? {
+        guard let raw = raw else { return nil }
+        let collapsed = raw
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !collapsed.isEmpty else { return nil }
+        if collapsed.count > maxCustomTitleLength {
+            return String(collapsed.prefix(maxCustomTitleLength))
+        }
+        return collapsed
+    }
+
+    var normalizedCustomTitle: String? {
+        Self.normalizeCustomTitle(customTitle)
+    }
+
+    var hasCustomTitle: Bool {
+        normalizedCustomTitle != nil
+    }
+
+    var fallbackPageTitle: String {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanTitle.isEmpty {
+            return cleanTitle
+        }
+        if isStartPage {
+            return "起始页"
+        }
+        let domain = JBURLHelper.displayDomain(urlString)
+        return domain.isEmpty ? "标签页" : domain
+    }
+
+    var displayTitle: String {
+        normalizedCustomTitle ?? fallbackPageTitle
     }
 }
 

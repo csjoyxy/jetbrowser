@@ -759,6 +759,11 @@ final class FindInPageBarView: UIView, UITextFieldDelegate {
         isHidden = true
 
         let isDark = (traitCollection.userInterfaceStyle == .dark)
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOpacity = isDark ? 0.28 : 0.12
+        layer.shadowRadius = 10
+        layer.shadowOffset = CGSize(width: 0, height: 3)
+
         blur.translatesAutoresizingMaskIntoConstraints = false
         blur.layer.cornerRadius = 18
         blur.layer.cornerCurve = .continuous
@@ -774,12 +779,15 @@ final class FindInPageBarView: UIView, UITextFieldDelegate {
         textField.autocapitalizationType = .none
         textField.autocorrectionType = .no
         textField.delegate = self
+        textField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        textField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         textField.addTarget(self, action: #selector(editingChanged), for: .editingChanged)
 
         countLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         countLabel.textColor = .secondaryLabel
         countLabel.text = "0/0"
         countLabel.setContentHuggingPriority(.required, for: .horizontal)
+        countLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         let prevBtn = UIButton(type: .system)
         prevBtn.setImage(UIImage(systemName: "chevron.up"), for: .normal)
@@ -796,6 +804,7 @@ final class FindInPageBarView: UIView, UITextFieldDelegate {
         doneBtn.titleLabel?.font = .systemFont(ofSize: 13.5, weight: .semibold)
         doneBtn.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
         doneBtn.setContentHuggingPriority(.required, for: .horizontal)
+        doneBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         let stack = UIStackView(arrangedSubviews: [textField, countLabel, prevBtn, nextBtn, doneBtn])
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -823,7 +832,9 @@ final class FindInPageBarView: UIView, UITextFieldDelegate {
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
-        blur.layer.borderColor = JBGlassPalette.specularBorderColor(isDark: traitCollection.userInterfaceStyle == .dark)
+        let isDark = (traitCollection.userInterfaceStyle == .dark)
+        blur.layer.borderColor = JBGlassPalette.specularBorderColor(isDark: isDark)
+        layer.shadowOpacity = isDark ? 0.28 : 0.12
     }
 
     func activate() {

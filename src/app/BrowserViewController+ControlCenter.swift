@@ -191,7 +191,15 @@ extension BrowserViewController {
             )
             let isDesktop = (curUA == .desktopMac)
             let restoreMode: UAMode = (self.config.defaultUAMode == .nativeIOS16) ? .safari18Mobile : self.config.defaultUAMode
-            let siteAutoTrans = (self.config.siteOverrides[host]?.autoTranslate == true)
+            let siteAutoOverride = self.config.siteOverrides[host]?.autoTranslate
+            let siteAutoTrans = PageTranslationEngine.shouldAutoTranslate(forURL: liveURLStr, config: self.config)
+            let siteAutoSubtitle: String = {
+                if let ov = siteAutoOverride {
+                    if ov { return "已为此域名单独开启" }
+                    return self.config.isAutoTranslateEnabled ? "已为此域名单独关闭（覆盖全局）" : "已为此域名单独关闭"
+                }
+                return self.config.isAutoTranslateEnabled ? "跟随全局设置（已开启）" : ""
+            }()
             let purifierOn = DOMPurifier.isPurifierActive(
                 forURL: liveURLStr,
                 globalEnabled: self.config.domPurifierEnabled,
@@ -230,6 +238,7 @@ extension BrowserViewController {
                     symbol: "globe",
                     tint: .systemTeal,
                     title: "此域名自动翻译外文",
+                    subtitle: siteAutoSubtitle,
                     toggleState: siteAutoTrans,
                     dismissesSheet: false
                 ) { [weak self] in
@@ -435,22 +444,50 @@ extension BrowserViewController {
     private func setSiteAutoTranslate(host: String, enabled: Bool) {
         guard !host.isEmpty else { return }
         var ov = config.siteOverrides[host] ?? SitePolicyOverride()
-        ov.autoTranslate = enabled ? true : nil
+        if enabled == config.isAutoTranslateEnabled {
+            ov.autoTranslate = nil
+        } else {
+            ov.autoTranslate = enabled
+        }
         config.siteOverrides[host] = ov.isDefault ? nil : ov
         config.save()
         refreshAddressBarState()
-        if enabled, let wv = currentWebView, !PageTranslationEngine.shared.isTranslated(webView: wv) {
-            PageTranslationEngine.shared.activateTranslation(
-                on: wv,
-                mode: config.effectiveTranslateDisplayMode,
-                config: config
-            ) { [weak self] _, _ in
-                self?.refreshAddressBarState()
+        if enabled {
+            if let wv = currentWebView, !PageTranslationEngine.shared.isTranslated(webView: wv) {
+                PageTranslationEngine.shared.activateTranslation(
+                    on: wv,
+                    mode: config.effectiveTranslateDisplayMode,
+                    config: config
+                ) { [weak self] _, _ in
+                    self?.refreshAddressBarState()
+                }
             }
+        } else if let wv = currentWebView {
+            if PageTranslationEngine.shared.isTranslated(webView: wv) {
+                PageTranslationEngine.shared.restoreOriginal(on: wv) { [weak self] in
+                    self?.refreshAddressBarState()
+                }
+            } else {
+                // Cancel any in-flight 0.28s auto-translate probe on the current page
+                PageTranslationEngine.shared.resetState(for: wv)
+            }
+        }
+        let storedStr = ov.autoTranslate.map { $0 ? "true" : "false" } ?? "nil"
+        JBLogVerbose(
+            "TRANSLATE",
+            "Site override updated host=\(host) enabled=\(enabled) global=\(config.isAutoTranslateEnabled) stored=\(storedStr)"
+        )
+        let msg: String
+        if enabled {
+            msg = "已开启 \(host) 自动外文翻译"
+        } else {
+            msg = config.isAutoTranslateEnabled
+                ? "已关闭 \(host) 自动翻译（覆盖全局）"
+                : "\(host) 已恢复手动触发翻译"
         }
         JBToastBanner.show(
             in: view,
-            message: enabled ? "已开启 \(host) 自动外文翻译" : "\(host) 已恢复手动触发翻译",
+            message: msg,
             symbol: "globe",
             tint: enabled ? .systemTeal : .systemBlue
         )
@@ -1145,7 +1182,7 @@ extension BrowserViewController: UIContextMenuInteractionDelegate {
             let wv = currentWebView
             let isTranslated = PageTranslationEngine.shared.isTranslated(webView: wv)
             let activeMode = PageTranslationEngine.shared.activeMode(for: wv, fallback: config.effectiveTranslateDisplayMode)
-            let siteAutoTrans = (!host.isEmpty && (config.siteOverrides[host]?.autoTranslate ?? false))
+            let siteAutoTrans = (!host.isEmpty && PageTranslationEngine.shouldAutoTranslate(forURL: liveURLStr, config: config))
             let actions: [UIAction] = [
                 UIAction(
                     title: "仅显示译文",

@@ -227,7 +227,7 @@ enum WebCompatEngine {
       var opts = options || {};
       var signal = opts.signal;
       var delay = (typeof opts.delay === 'number' && opts.delay > 0) ? opts.delay : 0;
-      var prio = opts.priority || 'user-visible';
+      var prio = opts.priority || (signal && signal.priority) || 'user-visible';
       if (delay === 0 && prio === 'background') delay = 4;
       return new Promise(function(resolve, reject) {
         if (signal && signal.aborted) {
@@ -254,6 +254,79 @@ enum WebCompatEngine {
         }, delay);
       });
     });
+  }
+
+  if (typeof g.TaskController !== 'function' && typeof AbortController === 'function') {
+    var validTaskPriorities = { 'user-blocking': 1, 'user-visible': 1, 'background': 1 };
+    var TaskControllerPoly = function TaskController(options) {
+      if (!(this instanceof TaskControllerPoly)) {
+        throw new TypeError("Failed to construct 'TaskController': Please use the 'new' operator.");
+      }
+      var prio = (options && options.priority !== undefined) ? String(options.priority) : 'user-visible';
+      if (!validTaskPriorities[prio]) {
+        throw new TypeError('Invalid TaskController priority: ' + prio);
+      }
+      var ac = new AbortController();
+      var sig = ac.signal;
+      var curPrio = prio;
+      try {
+        Object.defineProperty(sig, 'priority', {
+          get: function() { return curPrio; },
+          configurable: true,
+          enumerable: true
+        });
+      } catch (_) {}
+      this._jbAc = ac;
+      this.signal = sig;
+      this._jbSetPriority = function(nextPrio) {
+        var p = String(nextPrio);
+        if (!validTaskPriorities[p]) {
+          throw new TypeError('Invalid TaskController priority: ' + p);
+        }
+        if (p === curPrio) return;
+        var prev = curPrio;
+        curPrio = p;
+        try {
+          var ev = new Event('prioritychange');
+          try { Object.defineProperty(ev, 'previousPriority', { value: prev }); } catch (_) {}
+          sig.dispatchEvent(ev);
+        } catch (_) {}
+      };
+    };
+    TaskControllerPoly.prototype.abort = function abort(reason) {
+      if (arguments.length > 0) this._jbAc.abort(reason);
+      else this._jbAc.abort();
+    };
+    TaskControllerPoly.prototype.setPriority = function setPriority(priority) {
+      this._jbSetPriority(priority);
+    };
+    def(g, 'TaskController', TaskControllerPoly);
+  }
+
+  if (typeof g.TaskSignal !== 'function' && typeof AbortSignal === 'function') {
+    var TaskSignalPoly = function TaskSignal() {
+      throw new TypeError('Illegal constructor');
+    };
+    TaskSignalPoly.prototype = Object.create(AbortSignal.prototype);
+    TaskSignalPoly.prototype.constructor = TaskSignalPoly;
+    def(TaskSignalPoly, 'any', function any(signals, init) {
+      var sig = typeof AbortSignal.any === 'function' ? AbortSignal.any(signals) : (new AbortController()).signal;
+      var prio = 'user-visible';
+      if (init && init.priority !== undefined) {
+        prio = (typeof init.priority === 'object' && init.priority && init.priority.priority)
+          ? String(init.priority.priority)
+          : String(init.priority);
+      }
+      try {
+        Object.defineProperty(sig, 'priority', {
+          get: function() { return prio; },
+          configurable: true,
+          enumerable: true
+        });
+      } catch (_) {}
+      return sig;
+    });
+    def(g, 'TaskSignal', TaskSignalPoly);
   }
 
   // 3. ReadableStream.prototype.values & [Symbol.asyncIterator] (AI streaming SSE/fetch support)
@@ -502,102 +575,109 @@ enum WebCompatEngine {
           try { it.return(); } catch (_) {}
         }
       };
-      var wrapGen = function(genFn) {
-        return genFn;
-      };
-      def(iterProto, 'map', wrapGen(function* map(mapper) {
+      def(iterProto, 'map', function map(mapper) {
         if (typeof mapper !== 'function') throw new TypeError('mapper must be a function');
-        var i = 0;
         var it = this;
-        try {
-          while (true) {
-            var step = it.next();
-            if (step.done) return;
-            yield mapper(step.value, i++);
+        return (function*() {
+          var i = 0;
+          try {
+            while (true) {
+              var step = it.next();
+              if (step.done) return;
+              yield mapper(step.value, i++);
+            }
+          } catch (e) {
+            closeIter(it);
+            throw e;
           }
-        } catch (e) {
-          closeIter(it);
-          throw e;
-        }
-      }));
-      def(iterProto, 'filter', wrapGen(function* filter(predicate) {
+        })();
+      });
+      def(iterProto, 'filter', function filter(predicate) {
         if (typeof predicate !== 'function') throw new TypeError('predicate must be a function');
-        var i = 0;
         var it = this;
-        try {
-          while (true) {
-            var step = it.next();
-            if (step.done) return;
-            if (predicate(step.value, i++)) yield step.value;
+        return (function*() {
+          var i = 0;
+          try {
+            while (true) {
+              var step = it.next();
+              if (step.done) return;
+              if (predicate(step.value, i++)) yield step.value;
+            }
+          } catch (e) {
+            closeIter(it);
+            throw e;
           }
-        } catch (e) {
-          closeIter(it);
-          throw e;
-        }
-      }));
-      def(iterProto, 'take', wrapGen(function* take(limit) {
+        })();
+      });
+      def(iterProto, 'take', function take(limit) {
         var rem = Math.floor(Number(limit));
         if (Number.isNaN(rem) || rem < 0) throw new RangeError('Invalid take limit');
         var it = this;
-        try {
-          while (rem > 0) {
-            rem--;
-            var step = it.next();
-            if (step.done) return;
-            yield step.value;
+        return (function*() {
+          try {
+            while (rem > 0) {
+              rem--;
+              var step = it.next();
+              if (step.done) return;
+              yield step.value;
+            }
+            closeIter(it);
+          } catch (e) {
+            closeIter(it);
+            throw e;
           }
-          closeIter(it);
-        } catch (e) {
-          closeIter(it);
-          throw e;
-        }
-      }));
-      def(iterProto, 'drop', wrapGen(function* drop(limit) {
+        })();
+      });
+      def(iterProto, 'drop', function drop(limit) {
         var rem = Math.floor(Number(limit));
         if (Number.isNaN(rem) || rem < 0) throw new RangeError('Invalid drop limit');
         var it = this;
-        try {
-          while (rem > 0) {
-            rem--;
-            var skip = it.next();
-            if (skip.done) return;
-          }
-          while (true) {
-            var step = it.next();
-            if (step.done) return;
-            yield step.value;
-          }
-        } catch (e) {
-          closeIter(it);
-          throw e;
-        }
-      }));
-      def(iterProto, 'flatMap', wrapGen(function* flatMap(mapper) {
-        if (typeof mapper !== 'function') throw new TypeError('mapper must be a function');
-        var i = 0;
-        var it = this;
-        try {
-          while (true) {
-            var step = it.next();
-            if (step.done) return;
-            var mapped = mapper(step.value, i++);
-            if (mapped != null && typeof mapped[Symbol.iterator] === 'function') {
-              yield* mapped;
-            } else if (mapped != null && typeof mapped.next === 'function') {
-              while (true) {
-                var inner = mapped.next();
-                if (inner.done) break;
-                yield inner.value;
-              }
-            } else {
-              throw new TypeError('Iterator.prototype.flatMap mapper must return an iterable or iterator');
+        return (function*() {
+          try {
+            while (rem > 0) {
+              rem--;
+              var skip = it.next();
+              if (skip.done) return;
             }
+            while (true) {
+              var step = it.next();
+              if (step.done) return;
+              yield step.value;
+            }
+          } catch (e) {
+            closeIter(it);
+            throw e;
           }
-        } catch (e) {
-          closeIter(it);
-          throw e;
-        }
-      }));
+        })();
+      });
+      def(iterProto, 'flatMap', function flatMap(mapper) {
+        if (typeof mapper !== 'function') throw new TypeError('mapper must be a function');
+        var it = this;
+        return (function*() {
+          var i = 0;
+          try {
+            while (true) {
+              var step = it.next();
+              if (step.done) return;
+              var mapped = mapper(step.value, i++);
+              if (mapped != null && typeof mapped[Symbol.iterator] === 'function') {
+                yield* mapped;
+              } else if (mapped != null && typeof mapped.next === 'function') {
+                while (true) {
+                  var inner = mapped.next();
+                  if (inner.done) break;
+                  yield inner.value;
+                }
+              } else {
+                throw new TypeError('Iterator.prototype.flatMap mapper must return an iterable or iterator');
+              }
+            }
+          } catch (e) {
+            closeIter(it);
+            throw e;
+          }
+        })();
+      });
       def(iterProto, 'reduce', function reduce(reducer) {
         if (typeof reducer !== 'function') throw new TypeError('reducer must be a function');
         var hasInit = arguments.length >= 2;
@@ -697,7 +777,7 @@ enum WebCompatEngine {
 
       if (typeof g.Iterator !== 'function') {
         var IterCtor = function Iterator() {
-          if (new.target === IterCtor || this instanceof IterCtor) {
+          if (!new.target || new.target === IterCtor) {
             throw new TypeError('Abstract class Iterator not directly constructable');
           }
         };
@@ -880,6 +960,55 @@ enum WebCompatEngine {
         out[i] = parseInt(str.slice(i * 2, i * 2 + 2), 16);
       }
       return out;
+    });
+  }
+
+  // 13. Safari 17.0/17.4 lightweight DOM & URL standard APIs (URLSearchParams.size, Element.checkVisibility)
+  if (typeof URLSearchParams === 'function' && URLSearchParams.prototype && !('size' in URLSearchParams.prototype)) {
+    try {
+      Object.defineProperty(URLSearchParams.prototype, 'size', {
+        get: function size() {
+          var count = 0;
+          this.forEach(function() { count++; });
+          return count;
+        },
+        configurable: true,
+        enumerable: true
+      });
+    } catch (_) {}
+  }
+
+  if (typeof Element === 'function' && Element.prototype && typeof Element.prototype.checkVisibility !== 'function') {
+    def(Element.prototype, 'checkVisibility', function checkVisibility(options) {
+      if (!this || !this.isConnected) return false;
+      var opts = options || {};
+      var checkOpacity = !!(opts.checkOpacity || opts.opacityProperty);
+      var checkVisCSS = !!(opts.checkVisibilityCSS || opts.visibilityProperty);
+      var checkCV = (opts.contentVisibilityAuto === true);
+      try {
+        var selfCS = g.getComputedStyle(this);
+        if (!selfCS || selfCS.display === 'none') return false;
+        if (checkVisCSS && (selfCS.visibility === 'hidden' || selfCS.visibility === 'collapse')) return false;
+        var node = this;
+        var depth = 0;
+        while (node && node.nodeType === 1 && depth < 64) {
+          var cs = (node === this) ? selfCS : g.getComputedStyle(node);
+          if (!cs || cs.display === 'none') return false;
+          if (checkOpacity && parseFloat(cs.opacity) === 0) return false;
+          if (node !== this) {
+            var cv = cs.contentVisibility || cs.getPropertyValue('content-visibility');
+            if (cv === 'hidden' || (checkCV && cv === 'auto')) return false;
+          }
+          var next = node.parentElement;
+          if (!next && node.getRootNode) {
+            var rn = node.getRootNode();
+            if (rn && rn.host) next = rn.host;
+          }
+          node = next;
+          depth++;
+        }
+      } catch (_) {}
+      return true;
     });
   }
 })();
@@ -1652,8 +1781,10 @@ enum WebCompatEngine {
     } catch (_) {}
   }
 
+  var inlineStyleBlockedByCSP = false;
+
   function ensureLightDarkVars() {
-    if (!hasColorMix) return;
+    if (!hasColorMix || inlineStyleBlockedByCSP) return;
     if (!varsInjected) {
       var target = document.head || document.documentElement;
       if (!target) return;
@@ -1665,6 +1796,15 @@ enum WebCompatEngine {
         if (n) st.nonce = n;
         st.textContent = LD_VARS_CSS;
         target.insertBefore(st, target.firstChild);
+        if (!st.sheet) {
+          if (st.parentNode) st.parentNode.removeChild(st);
+          if (n || document.readyState !== 'loading') {
+            inlineStyleBlockedByCSP = true;
+          } else {
+            varsInjected = false;
+          }
+          return;
+        }
       } catch (_) {}
     }
     syncExplicitColorScheme();
@@ -1674,6 +1814,7 @@ enum WebCompatEngine {
   // 3. Process <style> and <link rel="stylesheet"> elements (head-only, zero DOM monkey-patches)
   var rewrittenTextByStyle = new WeakMap();
   var processedLinks = new WeakSet();
+  var linkToReplacement = new WeakMap();
   var fetchedHrefs = Object.create(null);
 
   function cssFingerprint(s) {
@@ -1757,9 +1898,12 @@ enum WebCompatEngine {
   }
 
   function processLinkElement(linkEl) {
-    if (!linkEl || processedLinks.has(linkEl)) return;
+    if (!linkEl || inlineStyleBlockedByCSP || processedLinks.has(linkEl)) return;
+    if (linkEl.disabled) return;
     var rel = (linkEl.getAttribute('rel') || '').toLowerCase();
-    if (rel.indexOf('stylesheet') === -1 || rel.indexOf('preload') !== -1) return;
+    if (rel.indexOf('stylesheet') === -1 || rel.indexOf('preload') !== -1 || rel.indexOf('alternate') !== -1) return;
+    var mediaAttr = (linkEl.getAttribute('media') || '').trim().toLowerCase();
+    if (mediaAttr === 'print') return;
     var href = linkEl.href;
     if (!href || !/^https?:\/\//i.test(href)) return;
     // Skip pure Google/Adobe webfont CSS endpoints that never use CSS Nesting or light-dark()
@@ -1769,26 +1913,53 @@ enum WebCompatEngine {
 
     processedLinks.add(linkEl);
     fetchExternalStylesheet(href, function(rawCSS) {
-      if (!rawCSS || !linkEl.isConnected) return;
+      if (!linkEl.isConnected) {
+        if (fetchedHrefs[href]) delete fetchedHrefs[href];
+        return;
+      }
+      if (!rawCSS || inlineStyleBlockedByCSP) return;
       try {
         var transpiled = transpileCSS(rawCSS);
         if (transpiled !== null) {
           var rebased = rebaseRelativeURLs(transpiled, href);
+          if (!rebased) return;
           var replacement = document.createElement('style');
           replacement.setAttribute('data-jb-compat-link', href);
           var nonce = linkEl.nonce || linkEl.getAttribute('nonce') || findPageNonce();
           if (nonce) replacement.nonce = nonce;
           var media = linkEl.getAttribute('media');
           if (media) replacement.setAttribute('media', media);
-          rewrittenTextByStyle.set(replacement, cssFingerprint(rebased));
           replacement.textContent = rebased;
           if (linkEl.parentNode) {
             linkEl.parentNode.insertBefore(replacement, linkEl.nextSibling);
-            linkEl.disabled = true;
+            if (replacement.sheet) {
+              linkToReplacement.set(linkEl, replacement);
+              linkEl.disabled = true;
+            } else {
+              if (replacement.parentNode) replacement.parentNode.removeChild(replacement);
+              if (nonce || document.readyState !== 'loading') {
+                inlineStyleBlockedByCSP = true;
+              }
+            }
           }
         }
       } catch (_) {}
     });
+  }
+
+  function cleanupRemovedHeadChild(node) {
+    if (!node || node.nodeType !== 1 || node.tagName !== 'LINK') return;
+    var rep = linkToReplacement.get(node);
+    if (rep) {
+      linkToReplacement.delete(node);
+      if (rep.parentNode) {
+        try { rep.parentNode.removeChild(rep); } catch (_) {}
+      }
+    }
+    var href = node.href || node.getAttribute('href') || '';
+    if (href && fetchedHrefs[href]) {
+      delete fetchedHrefs[href];
+    }
   }
 
   function processHeadChild(node) {
@@ -1851,8 +2022,25 @@ enum WebCompatEngine {
             if (out.length === 1) {
               return index !== undefined ? origInsertRule.call(this, out[0], index) : origInsertRule.call(this, out[0]);
             } else if (out.length > 1) {
-              var grouped = '@media all{' + out.join('\n') + '}';
-              return index !== undefined ? origInsertRule.call(this, grouped, index) : origInsertRule.call(this, grouped);
+              var hasNonMediaAt = false;
+              for (var oi = 0; oi < out.length; oi++) {
+                if (/^@(?:import|charset|namespace|layer)\b/i.test(out[oi].trim())) {
+                  hasNonMediaAt = true;
+                  break;
+                }
+              }
+              if (!hasNonMediaAt) {
+                var grouped = '@media all{' + out.join('\n') + '}';
+                return index !== undefined ? origInsertRule.call(this, grouped, index) : origInsertRule.call(this, grouped);
+              }
+              var firstIdx = -1;
+              var curIdx = (index !== undefined) ? index : 0;
+              for (var si = 0; si < out.length; si++) {
+                var insIdx = origInsertRule.call(this, out[si], curIdx);
+                if (firstIdx === -1) firstIdx = insIdx;
+                curIdx = insIdx + 1;
+              }
+              return firstIdx >= 0 ? firstIdx : 0;
             }
           } catch (_) {}
         }
@@ -1899,6 +2087,10 @@ enum WebCompatEngine {
     headObserved = true;
     var hmo = new MutationObserver(function(mutations) {
       for (var i = 0; i < mutations.length; i++) {
+        var removed = mutations[i].removedNodes;
+        for (var r = 0; r < removed.length; r++) {
+          cleanupRemovedHeadChild(removed[r]);
+        }
         var added = mutations[i].addedNodes;
         for (var j = 0; j < added.length; j++) {
           processHeadChild(added[j]);
@@ -1987,7 +2179,26 @@ enum WebCompatEngine {
     }
   }
 
-  function postDiag(kind, msg, src, line, col) {
+  function sanitizeStack(raw) {
+    try {
+      if (!raw || typeof raw !== 'string') return '';
+      var lines = raw.split(/\r?\n/);
+      var out = [];
+      for (var i = 0; i < lines.length && out.length < 2; i++) {
+        var ln = lines[i].trim();
+        if (!ln) continue;
+        ln = ln.replace(/https?:\/\/[^\s)]+/gi, function(m) {
+          return m.replace(/\?[^:)\s]*/, '');
+        });
+        out.push(ln);
+      }
+      return out.join(' | ').slice(0, 160);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function postDiag(kind, msg, src, line, col, stack) {
     try {
       if (sent >= maxCount) return;
       var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.jbDiag;
@@ -2002,14 +2213,81 @@ enum WebCompatEngine {
       }
       recentByKey[dedupKey] = now;
       sent += 1;
-      handler.postMessage({
+      var payload = {
         kind: safeKind,
         msg: text,
         src: sanitizeSource(src),
         line: Number(line) || 0,
         col: Number(col) || 0,
         frame: frameTag
-      });
+      };
+      var safeStack = sanitizeStack(stack);
+      if (safeStack) payload.stack = safeStack;
+      handler.postMessage(payload);
+    } catch (_) {}
+  }
+
+  function isErrorReportURL(rawURL) {
+    try {
+      if (!rawURL || typeof rawURL !== 'string') return false;
+      var u = new URL(rawURL, location.href);
+      var p = (u.pathname || '').toLowerCase();
+      return p.indexOf('/browser/errors') !== -1
+        || p.indexOf('/_private/browser/errors') !== -1
+        || p.indexOf('failbot') !== -1
+        || p.indexOf('sentry') !== -1
+        || p.indexOf('bugsnag') !== -1
+        || /(?:^|\/)errors?(?:\/|$)/.test(p);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function extractReportedErrorSummary(obj) {
+    if (!obj || typeof obj !== 'object') return null;
+    var errObj = null;
+    if (obj.error && typeof obj.error === 'object') {
+      errObj = obj.error;
+    } else if (Array.isArray(obj.errors) && obj.errors.length > 0 && typeof obj.errors[0] === 'object') {
+      errObj = obj.errors[0];
+    } else if (obj.exception && Array.isArray(obj.exception.values) && obj.exception.values.length > 0) {
+      errObj = obj.exception.values[0];
+    } else if (obj.type || obj.name || obj.value || obj.message) {
+      errObj = obj;
+    }
+    if (!errObj) return null;
+    var errType = String(errObj.type || errObj.name || '').trim();
+    var errVal = String(errObj.value || errObj.message || '').trim();
+    var summary = errType && errVal ? (errType + ': ' + errVal) : (errVal || errType);
+    if (!summary) return null;
+    var stackLine = '';
+    var firstLine = 0;
+    var frames = errObj.stacktrace;
+    if (frames && !Array.isArray(frames) && Array.isArray(frames.frames)) frames = frames.frames;
+    if (Array.isArray(frames) && frames.length > 0) {
+      var fr = frames[0] || {};
+      var fn = fr.function || fr.func || '';
+      var file = sanitizeSource(String(fr.filename || fr.url || ''));
+      firstLine = Number(fr.lineno || fr.line || 0) || 0;
+      var col = Number(fr.colno || fr.column || 0) || 0;
+      stackLine = (fn ? (fn + '@') : '') + file + (firstLine ? (':' + firstLine + (col ? (':' + col) : '')) : '');
+    } else if (typeof errObj.stack === 'string') {
+      stackLine = sanitizeStack(errObj.stack);
+    }
+    return { msg: summary.slice(0, 240), line: firstLine, stack: stackLine.slice(0, 160) };
+  }
+
+  function inspectErrorReportText(endpoint, rawText) {
+    try {
+      if (!rawText || typeof rawText !== 'string' || rawText.length > 65536) return;
+      var trimmed = rawText.trim();
+      if (!trimmed || (trimmed.charAt(0) !== '{' && trimmed.charAt(0) !== '[')) return;
+      var parsed = JSON.parse(trimmed);
+      var item = Array.isArray(parsed) ? parsed[0] : parsed;
+      var info = extractReportedErrorSummary(item);
+      if (info && info.msg) {
+        postDiag('reported_error', info.msg, endpoint, info.line || 0, 0, info.stack || '');
+      }
     } catch (_) {}
   }
 
@@ -2019,7 +2297,7 @@ enum WebCompatEngine {
         if (!e) return;
         var msg = e.message || (e.error && e.error.message) || '';
         if (msg) {
-          postDiag('error', msg, e.filename || '', e.lineno || 0, e.colno || 0);
+          postDiag('error', msg, e.filename || '', e.lineno || 0, e.colno || 0, e.error && e.error.stack);
           return;
         }
         var target = e.target;
@@ -2028,7 +2306,7 @@ enum WebCompatEngine {
           if (tag === 'SCRIPT' || tag === 'LINK' || tag === 'IFRAME') {
             var rawURL = String(target.src || target.href || '');
             var cleanRes = sanitizeSource(rawURL);
-            postDiag('resource', tag.toLowerCase() + ' load failed: ' + (cleanRes || 'unknown'), rawURL, 0, 0);
+            postDiag('resource', tag.toLowerCase() + ' load failed: ' + (cleanRes || 'unknown'), rawURL, 0, 0, '');
           }
         }
       } catch (_) {}
@@ -2044,11 +2322,13 @@ enum WebCompatEngine {
         } catch (_) {}
         try {
           var parts = [];
+          var stack = '';
           for (var i = 0; i < arguments.length && i < 2; i++) {
             try {
               var arg = arguments[i];
               if (arg && typeof arg === 'object' && arg.message) {
                 parts.push(String(arg.message));
+                if (!stack && typeof arg.stack === 'string') stack = arg.stack;
               } else {
                 parts.push(String(arg));
               }
@@ -2058,9 +2338,64 @@ enum WebCompatEngine {
           }
           var errText = parts.join(' ').trim();
           if (errText) {
-            postDiag('console_error', errText.slice(0, 240), location.pathname || '/', 0, 0);
+            postDiag('console_error', errText.slice(0, 240), location.pathname || '/', 0, 0, stack);
           }
         } catch (_) {}
+      };
+    }
+  } catch (_) {}
+
+  try {
+    if (typeof window.reportError === 'function') {
+      var origReportError = window.reportError;
+      window.reportError = function(err) {
+        try {
+          var msg = (err && typeof err === 'object' && err.message) ? err.message : String(err || 'reportError');
+          postDiag('report_error', msg, location.pathname || '/', 0, 0, err && err.stack);
+        } catch (_) {}
+        return origReportError.apply(window, arguments);
+      };
+    }
+  } catch (_) {}
+
+  try {
+    if (navigator && typeof navigator.sendBeacon === 'function') {
+      var origSendBeacon = navigator.sendBeacon;
+      navigator.sendBeacon = function(url, data) {
+        var result = origSendBeacon.apply(this || navigator, arguments);
+        try {
+          var urlStr = String(url || '');
+          if (isErrorReportURL(urlStr) && data) {
+            var ep = sanitizeSource(urlStr);
+            if (typeof data === 'string') {
+              inspectErrorReportText(ep, data);
+            } else if (typeof Blob !== 'undefined' && data instanceof Blob && data.size > 0 && data.size <= 65536 && typeof data.text === 'function') {
+              data.text().then(function(txt) { inspectErrorReportText(ep, txt); }).catch(function() {});
+            }
+          }
+        } catch (_) {}
+        return result;
+      };
+    }
+  } catch (_) {}
+
+  try {
+    if (typeof window.fetch === 'function') {
+      var origFetch = window.fetch;
+      window.fetch = function(input, init) {
+        var p = origFetch.apply(window, arguments);
+        try {
+          var reqURL = (typeof input === 'string')
+            ? input
+            : (input && typeof input.url === 'string'
+                ? input.url
+                : (input && typeof input.href === 'string' ? input.href : ''));
+          var method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+          if (method === 'POST' && init && typeof init.body === 'string' && isErrorReportURL(reqURL)) {
+            inspectErrorReportText(sanitizeSource(reqURL), init.body);
+          }
+        } catch (_) {}
+        return p;
       };
     }
   } catch (_) {}
@@ -2071,7 +2406,7 @@ enum WebCompatEngine {
         if (!e) return;
         var directive = String(e.violatedDirective || '');
         var blocked = sanitizeSource(String(e.blockedURI || ''));
-        postDiag('csp', 'violated=' + directive + ' blocked=' + (blocked || 'none'), location.pathname || '/', e.lineNumber || 0, e.columnNumber || 0);
+        postDiag('csp', 'violated=' + directive + ' blocked=' + (blocked || 'none'), location.pathname || '/', e.lineNumber || 0, e.columnNumber || 0, '');
       } catch (_) {}
     });
   } catch (_) {}
@@ -2081,7 +2416,7 @@ enum WebCompatEngine {
       try {
         var reason = e && e.reason;
         var msg = (reason && typeof reason === 'object' && reason.message) ? reason.message : String(reason || 'UnhandledRejection');
-        postDiag('rejection', msg, location.pathname || '/', 0, 0);
+        postDiag('rejection', msg, location.pathname || '/', 0, 0, reason && reason.stack);
       } catch (_) {}
     });
   } catch (_) {}

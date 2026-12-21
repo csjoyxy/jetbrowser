@@ -202,20 +202,47 @@ window.__jbTranslateCtl.activate(\(modeLit), \(langLit), \(epoch));
         }
     }
 
+    static func shouldAutoTranslate(forURL urlString: String?, config: BrowserConfig) -> Bool {
+        let host = JBURLHelper.hostKey(urlString)
+        if !host.isEmpty, let siteOverride = config.siteOverrides[host]?.autoTranslate {
+            return siteOverride
+        }
+        return config.isAutoTranslateEnabled
+    }
+
     func probeAndAutoTranslateIfNeeded(
         on webView: WKWebView,
-        config: BrowserConfig,
+        configProvider: @escaping () -> BrowserConfig?,
         onActivated: @escaping () -> Void
     ) {
-        let host = JBURLHelper.hostKey(webView.url?.absoluteString)
-        let siteAuto = (!host.isEmpty && (config.siteOverrides[host]?.autoTranslate == true))
-        guard config.isAutoTranslateEnabled || siteAuto else { return }
+        guard let initialConfig = configProvider() else { return }
+        let initialURL = webView.url?.absoluteString
+        let host = JBURLHelper.hostKey(initialURL)
+        let siteOverride = host.isEmpty ? nil : initialConfig.siteOverrides[host]?.autoTranslate
+        guard Self.shouldAutoTranslate(forURL: initialURL, config: initialConfig) else {
+            if !host.isEmpty && (initialConfig.isAutoTranslateEnabled || siteOverride != nil) {
+                let ovStr = siteOverride.map { $0 ? "true" : "false" } ?? "nil"
+                JBLogVerbose(
+                    "TRANSLATE",
+                    "Auto-probe skip host=\(host) global=\(initialConfig.isAutoTranslateEnabled) siteOverride=\(ovStr)"
+                )
+            }
+            return
+        }
         guard !isTranslated(webView: webView) else { return }
-        if config.effectiveTranslateProvider == .openAICompatible && config.effectiveOpenAIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if initialConfig.effectiveTranslateProvider == .openAICompatible
+            && initialConfig.effectiveOpenAIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return
         }
 
-        let targetLang = config.effectiveTranslateTargetLang.rawValue
+        let oid = ObjectIdentifier(webView)
+        stateLock.lock()
+        let st = states[oid] ?? WebViewState()
+        states[oid] = st
+        let startEpoch = st.epoch
+        stateLock.unlock()
+
+        let targetLang = initialConfig.effectiveTranslateTargetLang.rawValue
         let targetLit = Self.jsStringLiteral(targetLang)
         let probeJS = """
 (function(tl) {
@@ -247,16 +274,55 @@ window.__jbTranslateCtl.activate(\(modeLit), \(langLit), \(epoch));
 })(\(targetLit));
 """
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { [weak self, weak webView] in
-            guard let self = self, let webView = webView, !self.isTranslated(webView: webView) else { return }
+            guard let self = self,
+                  let webView = webView,
+                  let latestConfig = configProvider() else { return }
+            let liveURL = webView.url?.absoluteString
+            let liveHost = JBURLHelper.hostKey(liveURL)
+            self.stateLock.lock()
+            let curEpochPre = self.states[oid]?.epoch ?? -1
+            self.stateLock.unlock()
+            guard curEpochPre == startEpoch,
+                  liveHost == host,
+                  Self.shouldAutoTranslate(forURL: liveURL, config: latestConfig),
+                  !self.isTranslated(webView: webView) else {
+                JBLogVerbose(
+                    "TRANSLATE",
+                    "Auto-probe aborted stage=pre_eval host=\(host) liveHost=\(liveHost)"
+                )
+                return
+            }
             webView.evaluateJavaScript(probeJS, in: nil, in: .page) { [weak self, weak webView] res in
                 guard let self = self,
                       let webView = webView,
                       case .success(let val) = res,
-                      (val as? Bool) == true else { return }
+                      (val as? Bool) == true,
+                      let postConfig = configProvider() else { return }
+                let postURL = webView.url?.absoluteString
+                let postHost = JBURLHelper.hostKey(postURL)
+                self.stateLock.lock()
+                let curEpochPost = self.states[oid]?.epoch ?? -1
+                self.stateLock.unlock()
+                guard curEpochPost == startEpoch,
+                      postHost == host,
+                      Self.shouldAutoTranslate(forURL: postURL, config: postConfig),
+                      !self.isTranslated(webView: webView) else {
+                    JBLogVerbose(
+                        "TRANSLATE",
+                        "Auto-probe aborted stage=post_eval host=\(host) postHost=\(postHost)"
+                    )
+                    return
+                }
+                let postOv = postHost.isEmpty ? nil : postConfig.siteOverrides[postHost]?.autoTranslate
+                let ovStr = postOv.map { $0 ? "true" : "false" } ?? "nil"
+                JBLogVerbose(
+                    "TRANSLATE",
+                    "Auto-probe activate host=\(postHost) global=\(postConfig.isAutoTranslateEnabled) siteOverride=\(ovStr)"
+                )
                 self.activateTranslation(
                     on: webView,
-                    mode: config.effectiveTranslateDisplayMode,
-                    config: config,
+                    mode: postConfig.effectiveTranslateDisplayMode,
+                    config: postConfig,
                     silentToast: true
                 ) { active, _ in
                     if active {
@@ -924,12 +990,56 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
   var curLang = 'zh-CN';
   var curEpoch = 0;
   var nextId = 1;
+  var hasWeakRef = (typeof WeakRef === 'function');
   var idMap = new Map();
   var pendingQueue = [];
   var flushTimer = null;
   var io = null;
   var mo = null;
   var rescanTimer = null;
+  var pendingRescan = false;
+  var pendingPrune = false;
+
+  function wrapNodeRef(el) {
+    return hasWeakRef ? new WeakRef(el) : el;
+  }
+
+  function unwrapNodeRef(entry) {
+    if (!entry) return null;
+    return hasWeakRef ? entry.deref() : entry;
+  }
+
+  function releaseCandidateNode(el) {
+    if (!el) return;
+    try { if (io) io.unobserve(el); } catch (_) {}
+    try {
+      el.removeAttribute('data-jb-tid');
+      el.removeAttribute('data-jb-inflight');
+    } catch (_) {}
+  }
+
+  function getConnectedMappedEl(tid) {
+    var entry = idMap.get(tid);
+    if (!entry) return null;
+    var el = unwrapNodeRef(entry);
+    if (!el || !el.isConnected) {
+      idMap.delete(tid);
+      releaseCandidateNode(el);
+      return null;
+    }
+    return el;
+  }
+
+  function pruneDetachedIds(force) {
+    if (!force && idMap.size <= 48) return;
+    idMap.forEach(function(entry, tid) {
+      var el = unwrapNodeRef(entry);
+      if (!el || !el.isConnected) {
+        idMap.delete(tid);
+        releaseCandidateNode(el);
+      }
+    });
+  }
 
   function ensureStyle() {
     if (document.getElementById('__jb_trans_style')) return;
@@ -1045,6 +1155,7 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
 
   function collectCandidates(root) {
     if (!root || !root.querySelectorAll) return;
+    pruneDetachedIds(false);
     var sel = 'p,h1,h2,h3,h4,h5,h6,li,blockquote,td,th,figcaption,dt,dd,summary,[dir="auto"],.commtext,.comment-body,.markdown-body > div';
     var list = root.querySelectorAll(sel);
     for (var i = 0; i < list.length; i++) {
@@ -1054,6 +1165,7 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
       if (hasBlockCandidateDescendant(raw)) continue;
 
       var target = resolveLeafTarget(raw);
+      if (!target || !target.isConnected) continue;
       if (target.hasAttribute('data-jb-tid') || target.hasAttribute('data-jb-translated')) continue;
       if (target.closest && target.closest(SKIP_CLOSEST)) continue;
 
@@ -1063,7 +1175,7 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
 
       var tid = nextId++;
       target.setAttribute('data-jb-tid', String(tid));
-      idMap.set(tid, target);
+      idMap.set(tid, wrapNodeRef(target));
       if (io) io.observe(target);
     }
   }
@@ -1086,8 +1198,14 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
   function flushPending() {
     flushTimer = null;
     if (!active || !pendingQueue.length) return;
-    var batch = pendingQueue.splice(0, 16);
-    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.jbTranslate) {
+    var batch = [];
+    while (pendingQueue.length > 0 && batch.length < 16) {
+      var nextItem = pendingQueue.shift();
+      if (getConnectedMappedEl(nextItem.id)) {
+        batch.push(nextItem);
+      }
+    }
+    if (batch.length > 0 && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.jbTranslate) {
       window.webkit.messageHandlers.jbTranslate.postMessage({
         action: 'batch',
         epoch: curEpoch,
@@ -1104,8 +1222,17 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
     if (!active || !el || el.hasAttribute('data-jb-translated') || el.hasAttribute('data-jb-inflight')) return;
     var tid = parseInt(el.getAttribute('data-jb-tid') || '0', 10);
     if (!tid) return;
+    if (!el.isConnected) {
+      idMap.delete(tid);
+      releaseCandidateNode(el);
+      return;
+    }
     var txt = extractCleanText(el);
-    if (!shouldTranslateText(txt)) return;
+    if (!shouldTranslateText(txt)) {
+      idMap.delete(tid);
+      releaseCandidateNode(el);
+      return;
+    }
     el.setAttribute('data-jb-inflight', '1');
     pendingQueue.push({ id: tid, text: txt });
     if (!flushTimer) {
@@ -1140,21 +1267,44 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
         mo = new MutationObserver(function(muts) {
           if (!active) return;
           var addedAny = false;
+          var removedAny = false;
           for (var i = 0; i < muts.length; i++) {
-            var added = muts[i].addedNodes;
-            for (var j = 0; j < added.length; j++) {
-              var nd = added[j];
-              if (nd.nodeType === 1 && !(nd.classList && nd.classList.contains('__jb_trans_block'))) {
-                addedAny = true;
-                break;
+            if (!addedAny) {
+              var added = muts[i].addedNodes;
+              for (var j = 0; j < added.length; j++) {
+                var nd = added[j];
+                if (nd.nodeType === 1 && !(nd.classList && nd.classList.contains('__jb_trans_block'))) {
+                  addedAny = true;
+                  break;
+                }
               }
             }
-            if (addedAny) break;
+            if (!removedAny && idMap.size > 0) {
+              var removed = muts[i].removedNodes;
+              for (var r = 0; r < removed.length; r++) {
+                var rm = removed[r];
+                if (rm.nodeType === 1 && !(rm.classList && rm.classList.contains('__jb_trans_block'))) {
+                  removedAny = true;
+                  break;
+                }
+              }
+            }
+            if (addedAny && removedAny) break;
           }
-          if (addedAny && !rescanTimer) {
+          if (addedAny) pendingRescan = true;
+          if (removedAny) pendingPrune = true;
+          if ((pendingRescan || pendingPrune) && !rescanTimer) {
             rescanTimer = setTimeout(function() {
               rescanTimer = null;
-              if (active) collectCandidates(document.body);
+              if (!active) return;
+              if (pendingPrune) {
+                pendingPrune = false;
+                pruneDetachedIds(true);
+              }
+              if (pendingRescan) {
+                pendingRescan = false;
+                collectCandidates(document.body);
+              }
             }, 350);
           }
         });
@@ -1177,12 +1327,12 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
       if (!active || epoch !== curEpoch || !Array.isArray(items)) return;
       for (var i = 0; i < items.length; i++) {
         var it = items[i];
-        var el = idMap.get(it.id);
+        var el = getConnectedMappedEl(it.id);
+        idMap.delete(it.id);
         if (!el) continue;
         el.removeAttribute('data-jb-inflight');
         if (!it.ok || !it.text) {
           el.removeAttribute('data-jb-tid');
-          idMap.delete(it.id);
           continue;
         }
         var existing = null;
@@ -1204,14 +1354,22 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
         }
         existing.textContent = it.text;
         el.setAttribute('data-jb-translated', '1');
+        el.removeAttribute('data-jb-tid');
         syncTextNodesForMode(el, curMode);
       }
+      pruneDetachedIds(false);
+    },
+
+    stats: function() {
+      return { active: active, mapSize: idMap.size, pending: pendingQueue.length };
     },
 
     restore: function() {
       active = false;
       curEpoch++;
       pendingQueue = [];
+      pendingRescan = false;
+      pendingPrune = false;
       if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
       if (rescanTimer) { clearTimeout(rescanTimer); rescanTimer = null; }
       if (io) { io.disconnect(); io = null; }

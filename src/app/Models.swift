@@ -596,7 +596,7 @@ struct SitePolicyOverride: Codable, Equatable {
             && !domPurifierDisabled
             && !webCompatDisabled
             && (allowPopups ?? false) == false
-            && (autoTranslate ?? false) == false
+            && autoTranslate == nil
             && (pageZoomPercent == nil || pageZoomPercent == 100)
             && (autoLowPowerMode ?? false) == false
     }

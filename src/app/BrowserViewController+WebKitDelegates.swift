@@ -118,6 +118,12 @@ extension BrowserViewController:
             let line = (dict["line"] as? NSNumber)?.intValue ?? 0
             let col = (dict["col"] as? NSNumber)?.intValue ?? 0
             let msg = (dict["msg"] as? String) ?? ""
+            let rawStack = (dict["stack"] as? String) ?? ""
+            let cleanStack = rawStack
+                .replacingOccurrences(of: "\r", with: " ")
+                .replacingOccurrences(of: "\n", with: " | ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let stackSuffix = cleanStack.isEmpty ? "" : " stack=\(String(cleanStack.prefix(180)))"
             let frameSuffix = (frame != "top") ? " frame=sub" : ""
             let now = Date().timeIntervalSince1970
 
@@ -133,7 +139,7 @@ extension BrowserViewController:
                 }
                 if sameError {
                     let suffix = (prev.suppressedCount > 0 && age <= staleWindow) ? " suppressed=\(prev.suppressedCount)" : ""
-                    JBLogVerbose("WEB-ERR", "host=\(host) kind=\(kind) src=\(src):\(line):\(col) msg=\(msg)\(frameSuffix)\(suffix)")
+                    JBLogVerbose("WEB-ERR", "host=\(host) kind=\(kind) src=\(src):\(line):\(col) msg=\(msg)\(frameSuffix)\(stackSuffix)\(suffix)")
                     lastWebErrorRecord = WebErrorDedupRecord(
                         host: host,
                         kind: kind,
@@ -155,7 +161,7 @@ extension BrowserViewController:
                 }
             }
 
-            JBLogVerbose("WEB-ERR", "host=\(host) kind=\(kind) src=\(src):\(line):\(col) msg=\(msg)\(frameSuffix)")
+            JBLogVerbose("WEB-ERR", "host=\(host) kind=\(kind) src=\(src):\(line):\(col) msg=\(msg)\(frameSuffix)\(stackSuffix)")
             lastWebErrorRecord = WebErrorDedupRecord(
                 host: host,
                 kind: kind,
@@ -405,9 +411,12 @@ extension BrowserViewController:
                     lastNavLogKey = navKey
                     lastNavLogAt = now
                     let targetSuffix = (navigationAction.targetFrame == nil) ? " target=new" : ""
+                    let siteCompatDisabled = (!targetHost.isEmpty && (config.siteOverrides[targetHost]?.webCompatDisabled == true))
+                    let effectiveCompat = config.webCompatEnabled && !siteCompatDisabled
+                    let compatOverrideSuffix = siteCompatDisabled ? " siteCompatDisabled=true" : ""
                     JBLogVerbose(
                         "NAV",
-                        "url=\(JBLogger.maskURL(url)) ua=\(uaMode.rawValue) lockdown=\(enforceLockdown) compat=\(config.webCompatEnabled) exp=\(config.unlockExperimentalWebKit)\(targetSuffix)"
+                        "url=\(JBLogger.maskURL(url)) ua=\(uaMode.rawValue) lockdown=\(enforceLockdown) compat=\(effectiveCompat)\(compatOverrideSuffix) exp=\(config.unlockExperimentalWebKit)\(targetSuffix)"
                     )
                 }
             }
@@ -977,7 +986,10 @@ setTimeout(function() {
                 self?.captureSnapshotForTab(id: tid)
             }
         }
-        PageTranslationEngine.shared.probeAndAutoTranslateIfNeeded(on: webView, config: config) { [weak self] in
+        PageTranslationEngine.shared.probeAndAutoTranslateIfNeeded(
+            on: webView,
+            configProvider: { [weak self] in self?.config }
+        ) { [weak self] in
             self?.refreshAddressBarState()
         }
         if config.effectiveLogLevel == .verbose,

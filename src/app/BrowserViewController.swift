@@ -380,11 +380,20 @@ final class BrowserViewController: UIViewController,
 {
     var config: BrowserConfig = BrowserConfig.load()
 
-    // DataStores per Space (Standard, Persona 1, Persona 2, Incognito)
-    private lazy var standardDataStore: WKWebsiteDataStore = .default()
-    private var persona1DataStore: WKWebsiteDataStore?
-    private var persona2DataStore: WKWebsiteDataStore?
-    private var incognitoDataStore: WKWebsiteDataStore = .nonPersistent()
+    // DataStores per Space (Standard tracked lazily, Custom dynamic map, Incognito strict lazy)
+    private var _standardDataStore: WKWebsiteDataStore? = nil
+    private var standardDataStoreInstantiated: Bool = false
+    private var standardDataStore: WKWebsiteDataStore {
+        if let existing = _standardDataStore {
+            return existing
+        }
+        let ds = WKWebsiteDataStore.default()
+        _standardDataStore = ds
+        standardDataStoreInstantiated = true
+        return ds
+    }
+    private var isolatedDataStores: [String: WKWebsiteDataStore] = [:]
+    private var incognitoDataStore: WKWebsiteDataStore? = nil
 
     // Live WKWebViews keyed by TabItem.id (StartPage & Dehydrated tabs are NOT in this map -> 0 MB!)
     var webViews: [String: WKWebView] = [:]
@@ -556,12 +565,15 @@ final class BrowserViewController: UIViewController,
             object: nil
         )
 
-        ensureValidSelection(in: config.activeSpace)
+        ensureValidSelection(in: config.activeSpaceId)
         renderActiveTab(keepHibernatedStandby: true)
         startForegroundIdleTimer()
 
         BookmarkSyncEngine.shared.triggerLaunchSilentSyncIfNeeded()
         pruneStaleHTMLPreviewDirs()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            self?.retryPendingPurgeSpacesAndPruneFallbackOrphans()
+        }
 
         if !queuedExternalURLs.isEmpty {
             let pending = queuedExternalURLs
@@ -1341,11 +1353,11 @@ final class BrowserViewController: UIViewController,
         }
         addressBar.onQuickNewTab = { [weak self] in
             guard let self = self else { return }
-            self.createNewTab(in: self.config.activeSpace, urlString: "", selectImmediately: true)
+            self.createNewTab(in: self.config.activeSpaceId, urlString: "", selectImmediately: true)
         }
         addressBar.onQuickNewIncognitoTab = { [weak self] in
-            self?.switchSpace(to: .incognito)
-            self?.createNewTab(in: .incognito, urlString: "", selectImmediately: true)
+            self?.switchSpace(to: SpaceProfile.incognitoID)
+            self?.createNewTab(in: SpaceProfile.incognitoID, urlString: "", selectImmediately: true)
         }
         addressBar.onQuickDehydrateCurrentTab = { [weak self] in
             self?.forceDehydrateCurrentTab()
@@ -1511,10 +1523,10 @@ final class BrowserViewController: UIViewController,
             JBToastBanner.show(in: view, message: "无法读取本地 HTML 文件", symbol: "exclamationmark.triangle.fill", tint: .systemOrange)
             return
         }
-        if config.activeSpace.isIncognito {
-            switchSpace(to: .standard)
+        if config.activeSpaceProfile.isIncognito {
+            switchSpace(to: SpaceProfile.standardID)
         }
-        createNewTab(in: config.activeSpace, urlString: staged.absoluteString, selectImmediately: true)
+        createNewTab(in: config.activeSpaceId, urlString: staged.absoluteString, selectImmediately: true)
     }
 
     private func handleIncomingExternalURL(_ incomingURL: URL) {
@@ -1536,16 +1548,19 @@ final class BrowserViewController: UIViewController,
             }
             resolved = staged
         }
-        if config.activeSpace.isIncognito {
-            switchSpace(to: .standard)
+        if config.activeSpaceProfile.isIncognito {
+            switchSpace(to: SpaceProfile.standardID)
         }
         dismissPresentedIfNeeded { [weak self] in
             guard let self = self else { return }
-            // Reuse current tab if it is an empty StartPage; otherwise open a fresh foreground tab
+            let targetSpaceId = self.config.activeSpaceProfile.isIncognito
+                ? SpaceProfile.standardID
+                : self.config.activeSpaceId
+            // Reuse current tab if it is an empty StartPage; otherwise open a fresh foreground tab in active space
             if let cur = self.currentTab, cur.isStartPage {
                 self.navigateCurrentTab(toURL: resolved)
             } else {
-                self.createNewTab(in: .standard, urlString: resolved.absoluteString, selectImmediately: true)
+                self.createNewTab(in: targetSpaceId, urlString: resolved.absoluteString, selectImmediately: true)
             }
         }
     }
@@ -1560,13 +1575,13 @@ final class BrowserViewController: UIViewController,
 
     // MARK: - Multi-Space & Tab State Management
 
-    private func tabs(in space: BrowserSpace) -> [TabItem] {
-        config.tabs.filter { $0.space == space }
+    private func tabs(in spaceId: String) -> [TabItem] {
+        config.tabs.filter { $0.spaceId == spaceId }
     }
 
     var currentTabIndex: Int? {
-        guard let selId = config.selectedTabIdsBySpace[config.activeSpace.rawValue] else { return nil }
-        return config.tabs.firstIndex { $0.id == selId && $0.space == config.activeSpace }
+        guard let selId = config.selectedTabIdsBySpace[config.activeSpaceId] else { return nil }
+        return config.tabs.firstIndex { $0.id == selId && $0.spaceId == config.activeSpaceId }
     }
 
     var currentTab: TabItem? {
@@ -1579,48 +1594,148 @@ final class BrowserViewController: UIViewController,
         return webViews[tab.id]
     }
 
-    private func ensureValidSelection(in space: BrowserSpace) {
-        let existing = tabs(in: space)
+    private func ensureValidSelection(in spaceId: String) {
+        let resolvedId = config.resolvedSpace(for: spaceId).id
+        let existing = tabs(in: resolvedId)
         if existing.isEmpty {
-            let fresh = TabItem(space: space, title: "起始页", urlString: "")
+            let fresh = TabItem(spaceId: resolvedId, title: "起始页", urlString: "")
             config.tabs.append(fresh)
-            config.selectedTabIdsBySpace[space.rawValue] = fresh.id
+            config.selectedTabIdsBySpace[resolvedId] = fresh.id
             config.save()
             return
         }
-        let sel = config.selectedTabIdsBySpace[space.rawValue]
+        let sel = config.selectedTabIdsBySpace[resolvedId]
         if sel == nil || !existing.contains(where: { $0.id == sel }) {
-            config.selectedTabIdsBySpace[space.rawValue] = existing.last?.id
+            config.selectedTabIdsBySpace[resolvedId] = existing.last?.id
             config.save()
         }
     }
 
-    func switchSpace(to space: BrowserSpace) {
-        captureCurrentTabScrollRatio()
-        config.activeSpace = space
-        ensureValidSelection(in: space)
+    func dehydrateLeavingSpaceNonLockedTabs(leavingSpaceId: String, targetSpaceId: String) {
+        guard leavingSpaceId != targetSpaceId else { return }
+
+        let activeId = currentTab?.id
+        // Capture leaving space's visible tab scroll ratio & snapshot while still in view hierarchy
+        if let cur = currentTab,
+           cur.spaceId == leavingSpaceId,
+           let wv = webViews[cur.id] {
+            captureCurrentTabScrollRatio()
+            if !cur.isStartPage,
+               wv.window != nil,
+               wv.bounds.width > 20,
+               wv.bounds.height > 20,
+               UIApplication.shared.applicationState == .active,
+               !TabSnapshotStore.shared.hasFreshSnapshot(forTabId: cur.id, isIncognito: cur.isIncognitoSpace, maxAge: 2.5) {
+                if let snap = TabSnapshotStore.captureDownsampledImage(from: wv) {
+                    TabSnapshotStore.shared.store(image: snap, forTabId: cur.id, isIncognito: cur.isIncognitoSpace)
+                } else if cur.keepAliveLocked {
+                    captureSnapshotForTab(id: cur.id)
+                }
+            }
+        }
+
+        var dehydrated = 0
+        var skippedLocked = 0
+        var victimPIDs: [NSNumber] = []
+
+        for idx in config.tabs.indices {
+            guard config.tabs[idx].spaceId == leavingSpaceId else { continue }
+            let tab = config.tabs[idx]
+            guard !tab.isStartPage, let wv = webViews[tab.id] else { continue }
+
+            // Hard guard: keepAliveLocked tabs are NEVER dehydrated or killed (zero XPC / JS / BFCache trim)
+            if tab.keepAliveLocked {
+                skippedLocked += 1
+                continue
+            }
+
+            if tab.id == activeId {
+                cancelPendingPostLoadHeavyTrim()
+            }
+            if !downloadOnlyTabIds.contains(tab.id) {
+                let liveURL = JBURLHelper.sanitizePersistedURL(wv.url?.absoluteString)
+                if !liveURL.isEmpty {
+                    config.tabs[idx].urlString = liveURL
+                }
+                if let liveTitle = wv.title?.trimmingCharacters(in: .whitespacesAndNewlines), !liveTitle.isEmpty {
+                    config.tabs[idx].title = liveTitle
+                }
+            }
+            config.tabs[idx].scrollYRatio = captureScrollRatio(for: wv)
+            config.tabs[idx].isHibernated = true
+            let victims = destroyWebViewCollectingVictims(forTabId: tab.id, flushPool: false)
+            victimPIDs.append(contentsOf: victims)
+            dehydrated += 1
+        }
+
+        if !victimPIDs.isEmpty {
+            reapVictimPIDsAsync(victimPIDs)
+        }
+
+        var releasedStore = false
+        let leavingProfile = config.resolvedSpace(for: leavingSpaceId)
+        if leavingProfile.isCustom {
+            let hasRemainingLiveWV = config.tabs.contains { $0.spaceId == leavingSpaceId && webViews[$0.id] != nil }
+            if !hasRemainingLiveWV, let store = isolatedDataStores.removeValue(forKey: leavingSpaceId) {
+                if store.isPersistent {
+                    JBBridgeFlushWebsiteDataStoreCookies(store)
+                }
+                let storeKey = ObjectIdentifier(store)
+                warmedStoreNetPIDs.removeValue(forKey: storeKey)
+                storesKnownWithCookies.remove(storeKey)
+                releasedStore = true
+            }
+        }
+
+        JBLog(
+            "SPACE",
+            "Switch \(leavingSpaceId) -> \(targetSpaceId) dehydrated=\(dehydrated) skippedLocked=\(skippedLocked) victims=\(victimPIDs.count) releasedStore=\(releasedStore)"
+        )
+    }
+
+    func switchSpace(
+        to targetSpaceId: String,
+        autoSelectTabId: String? = nil,
+        keepHibernatedStandby: Bool = true
+    ) {
+        let resolvedTarget = config.resolvedSpace(for: targetSpaceId).id
+        let leavingSpaceId = config.activeSpaceId
+        if leavingSpaceId != resolvedTarget {
+            dehydrateLeavingSpaceNonLockedTabs(leavingSpaceId: leavingSpaceId, targetSpaceId: resolvedTarget)
+        } else {
+            captureCurrentTabScrollRatio()
+        }
+        config.activeSpaceId = resolvedTarget
+        if let tabId = autoSelectTabId,
+           config.tabs.contains(where: { $0.id == tabId && $0.spaceId == resolvedTarget }) {
+            config.selectedTabIdsBySpace[resolvedTarget] = tabId
+        }
+        ensureValidSelection(in: resolvedTarget)
         config.save()
-        renderActiveTab(keepHibernatedStandby: true)
+        renderActiveTab(keepHibernatedStandby: keepHibernatedStandby)
     }
 
     @discardableResult
-    func createNewTab(in space: BrowserSpace, urlString: String, selectImmediately: Bool) -> TabItem {
+    func createNewTab(in spaceId: String, urlString: String, selectImmediately: Bool) -> TabItem {
+        let targetSpaceId = config.resolvedSpace(for: spaceId).id
         let clean = JBURLHelper.sanitizePersistedURL(urlString)
         let item = TabItem(
-            space: space,
+            spaceId: targetSpaceId,
             title: clean.isEmpty ? "起始页" : JBURLHelper.displayDomain(clean),
             urlString: clean
         )
         config.tabs.append(item)
         if selectImmediately {
-            captureCurrentTabScrollRatio()
-            config.activeSpace = space
-            config.selectedTabIdsBySpace[space.rawValue] = item.id
-        }
-        config.save()
-        if selectImmediately {
-            renderActiveTab()
+            if config.activeSpaceId != targetSpaceId {
+                switchSpace(to: targetSpaceId, autoSelectTabId: item.id, keepHibernatedStandby: false)
+            } else {
+                captureCurrentTabScrollRatio()
+                config.selectedTabIdsBySpace[targetSpaceId] = item.id
+                config.save()
+                renderActiveTab()
+            }
         } else {
+            config.save()
             refreshAddressBarState()
         }
         return item
@@ -1646,16 +1761,16 @@ final class BrowserViewController: UIViewController,
         TabSnapshotStore.shared.remove(forTabId: id)
         destroyWebView(forTabId: id, reapProcess: true, flushPool: false)
 
-        let remaining = tabs(in: removed.space)
+        let remaining = tabs(in: removed.spaceId)
         if remaining.isEmpty {
-            let replacement = TabItem(space: removed.space, title: "起始页", urlString: "")
+            let replacement = TabItem(spaceId: removed.spaceId, title: "起始页", urlString: "")
             config.tabs.append(replacement)
-            config.selectedTabIdsBySpace[removed.space.rawValue] = replacement.id
-        } else if config.selectedTabIdsBySpace[removed.space.rawValue] == id {
+            config.selectedTabIdsBySpace[removed.spaceId] = replacement.id
+        } else if config.selectedTabIdsBySpace[removed.spaceId] == id {
             if let openerId = openerId, remaining.contains(where: { $0.id == openerId }) {
-                config.selectedTabIdsBySpace[removed.space.rawValue] = openerId
+                config.selectedTabIdsBySpace[removed.spaceId] = openerId
             } else {
-                config.selectedTabIdsBySpace[removed.space.rawValue] = remaining.last?.id
+                config.selectedTabIdsBySpace[removed.spaceId] = remaining.last?.id
             }
         }
         config.save()
@@ -1663,13 +1778,13 @@ final class BrowserViewController: UIViewController,
     }
 
     private func handleAddressSwipeStep(_ step: Int) {
-        let list = tabs(in: config.activeSpace)
+        let list = tabs(in: config.activeSpaceId)
         guard let cur = currentTab,
               let pos = list.firstIndex(where: { $0.id == cur.id }) else { return }
         let targetPos = pos + step
         if targetPos >= 0 && targetPos < list.count {
             captureCurrentTabScrollRatio()
-            config.selectedTabIdsBySpace[config.activeSpace.rawValue] = list[targetPos].id
+            config.selectedTabIdsBySpace[config.activeSpaceId] = list[targetPos].id
             config.save()
             renderActiveTab()
             JBToastBanner.show(
@@ -1679,58 +1794,58 @@ final class BrowserViewController: UIViewController,
             )
         } else if step > 0 && pos == list.count - 1 {
             // Left swipe on rightmost tab -> quick create new tab!
-            createNewTab(in: config.activeSpace, urlString: "", selectImmediately: true)
+            createNewTab(in: config.activeSpaceId, urlString: "", selectImmediately: true)
             JBToastBanner.show(in: view, message: "已快速新建标签页", symbol: "plus.circle.fill")
         }
     }
 
     // MARK: - DataStore Resolution & WebView Factory
 
-    func dataStore(for space: BrowserSpace) -> WKWebsiteDataStore {
-        switch space {
+    func dataStore(for spaceId: String) -> WKWebsiteDataStore {
+        let profile = config.resolvedSpace(for: spaceId)
+        switch profile.kind {
         case .standard:
             return standardDataStore
-        case .persona1:
-            if let ds = persona1DataStore { return ds }
-            let created = JBBridgeCreateIsolatedDataStore(
-                space.isolatedUUIDString ?? "",
-                JBStoragePaths.isolatedStoresFallbackDir
-            )
-            persona1DataStore = created
-            return created
-        case .persona2:
-            if let ds = persona2DataStore { return ds }
-            let created = JBBridgeCreateIsolatedDataStore(
-                space.isolatedUUIDString ?? "",
-                JBStoragePaths.isolatedStoresFallbackDir
-            )
-            persona2DataStore = created
-            return created
         case .incognito:
-            return incognitoDataStore
+            if let existing = incognitoDataStore {
+                return existing
+            }
+            let ds = WKWebsiteDataStore.nonPersistent()
+            incognitoDataStore = ds
+            return ds
+        case .custom:
+            if let ds = isolatedDataStores[profile.id] {
+                return ds
+            }
+            let uuid = profile.isolatedUUIDString ?? ""
+            var tier: Int = 0
+            let created = JBBridgeCreateIsolatedDataStore(
+                uuid,
+                JBStoragePaths.isolatedStoresFallbackDir,
+                &tier
+            )
+            isolatedDataStores[profile.id] = created
+            JBLog("SPACE", "Created isolated store space=\(profile.id) uuid=\(uuid) tier=\(tier)")
+            return created
         }
     }
 
     func flushPersistentDataStoreCookies() {
-        JBBridgeFlushWebsiteDataStoreCookies(standardDataStore)
-        if let p1 = persona1DataStore {
-            JBBridgeFlushWebsiteDataStoreCookies(p1)
+        if standardDataStoreInstantiated, let std = _standardDataStore {
+            JBBridgeFlushWebsiteDataStoreCookies(std)
         }
-        if let p2 = persona2DataStore {
-            JBBridgeFlushWebsiteDataStoreCookies(p2)
+        for store in isolatedDataStores.values where store.isPersistent {
+            JBBridgeFlushWebsiteDataStoreCookies(store)
         }
     }
 
-    func persistentSpaceRawValue(for store: WKWebsiteDataStore) -> String? {
+    func persistentSpaceId(for store: WKWebsiteDataStore) -> String? {
         guard store.isPersistent else { return nil }
-        if store === standardDataStore {
-            return BrowserSpace.standard.rawValue
+        if standardDataStoreInstantiated, let std = _standardDataStore, store === std {
+            return SpaceProfile.standardID
         }
-        if let p1 = persona1DataStore, store === p1 {
-            return BrowserSpace.persona1.rawValue
-        }
-        if let p2 = persona2DataStore, store === p2 {
-            return BrowserSpace.persona2.rawValue
+        for (spaceId, ds) in isolatedDataStores where ds === store {
+            return spaceId
         }
         return nil
     }
@@ -1751,7 +1866,7 @@ final class BrowserViewController: UIViewController,
         if storesKnownWithCookies.contains(ObjectIdentifier(store)) {
             return true
         }
-        if let raw = persistentSpaceRawValue(for: store) {
+        if let raw = persistentSpaceId(for: store) {
             return persistedSpacesWithCookies.contains(raw)
         }
         return false
@@ -1760,7 +1875,7 @@ final class BrowserViewController: UIViewController,
     func markStoreKnownToHaveCookies(_ store: WKWebsiteDataStore) {
         guard store.isPersistent else { return }
         storesKnownWithCookies.insert(ObjectIdentifier(store))
-        if let raw = persistentSpaceRawValue(for: store),
+        if let raw = persistentSpaceId(for: store),
            persistedSpacesWithCookies.insert(raw).inserted {
             UserDefaults.standard.set(
                 Array(persistedSpacesWithCookies).sorted(),
@@ -1769,13 +1884,13 @@ final class BrowserViewController: UIViewController,
         }
     }
 
-    func clearStoreKnownCookieState(for space: BrowserSpace, store: WKWebsiteDataStore?) {
+    func clearStoreKnownCookieState(for spaceId: String, store: WKWebsiteDataStore?) {
         if let store = store {
             let key = ObjectIdentifier(store)
             warmedStoreNetPIDs.removeValue(forKey: key)
             storesKnownWithCookies.remove(key)
         }
-        if persistedSpacesWithCookies.remove(space.rawValue) != nil {
+        if persistedSpacesWithCookies.remove(spaceId) != nil {
             UserDefaults.standard.set(
                 Array(persistedSpacesWithCookies).sorted(),
                 forKey: BrowserViewController.spacesKnownWithCookiesKey
@@ -1795,16 +1910,21 @@ final class BrowserViewController: UIViewController,
     }
 
     func prewarmPersistentDataStoreCookies() {
-        var stores: [WKWebsiteDataStore] = [standardDataStore]
-        if let p1 = persona1DataStore {
-            stores.append(p1)
+        var stores: [WKWebsiteDataStore] = []
+        if standardDataStoreInstantiated, let std = _standardDataStore {
+            stores.append(std)
         }
-        if let p2 = persona2DataStore {
-            stores.append(p2)
+        for ds in isolatedDataStores.values where ds.isPersistent {
+            if !stores.contains(where: { $0 === ds }) {
+                stores.append(ds)
+            }
         }
-        let activeStore = dataStore(for: config.activeSpace)
-        if activeStore.isPersistent && !stores.contains(where: { $0 === activeStore }) {
-            stores.append(activeStore)
+        let activeProfile = config.activeSpaceProfile
+        if !activeProfile.isIncognito {
+            let activeStore = dataStore(for: activeProfile.id)
+            if activeStore.isPersistent && !stores.contains(where: { $0 === activeStore }) {
+                stores.append(activeStore)
+            }
         }
         for store in stores where store.isPersistent {
             store.fetchDataRecords(ofTypes: [WKWebsiteDataTypeCookies]) { [weak self] _ in
@@ -1814,6 +1934,56 @@ final class BrowserViewController: UIViewController,
                         self.markStoreKnownToHaveCookies(store)
                     }
                 }
+            }
+        }
+    }
+
+    private func retryPendingPurgeSpacesAndPruneFallbackOrphans() {
+        let activeUUIDs = Set(
+            config.effectiveSpaces.compactMap { SpaceProfile.normalizedValidUUIDString($0.isolatedUUIDString) }
+        )
+
+        if let pending = config.pendingPurgeSpaceUUIDs, !pending.isEmpty {
+            var removedStale = false
+            for raw in pending {
+                guard let uuid = SpaceProfile.normalizedValidUUIDString(raw), !activeUUIDs.contains(uuid) else {
+                    config.removePendingPurgeUUID(raw)
+                    removedStale = true
+                    continue
+                }
+                JBBridgePurgeIsolatedDataStore(uuid, JBStoragePaths.isolatedStoresFallbackDir) { [weak self] succeeded, detail in
+                    let detailStr = detail ?? "-"
+                    JBLog("SPACE", "Retry purge isolated store uuid=\(uuid) ok=\(succeeded) detail=\(detailStr)")
+                    guard let self = self else { return }
+                    if succeeded {
+                        self.config.removePendingPurgeUUID(uuid)
+                        self.config.save()
+                    }
+                }
+            }
+            if removedStale {
+                config.save()
+            }
+        }
+
+        // Only scan App-owned Tier 3 fallback dir; never touch system WebKit data directories
+        let fallbackDir = JBStoragePaths.isolatedStoresFallbackDir
+        DispatchQueue.global(qos: .utility).async {
+            let fm = FileManager.default
+            guard let entries = try? fm.contentsOfDirectory(atPath: fallbackDir) else { return }
+            var removedCount = 0
+            for name in entries {
+                guard let normUUID = SpaceProfile.normalizedValidUUIDString(name),
+                      !activeUUIDs.contains(normUUID) else {
+                    continue
+                }
+                let fullPath = (fallbackDir as NSString).appendingPathComponent(name)
+                if (try? fm.removeItem(atPath: fullPath)) != nil {
+                    removedCount += 1
+                }
+            }
+            if removedCount > 0 {
+                JBLog("SPACE", "Pruned orphan Tier3 fallback store dirs count=\(removedCount)")
             }
         }
     }
@@ -1842,7 +2012,7 @@ final class BrowserViewController: UIViewController,
     func buildWebView(for tab: TabItem, inheritedConfiguration: WKWebViewConfiguration? = nil) -> WKWebView {
         let wkConfig = inheritedConfiguration ?? WKWebViewConfiguration()
         if inheritedConfiguration == nil {
-            wkConfig.websiteDataStore = dataStore(for: tab.space)
+            wkConfig.websiteDataStore = dataStore(for: tab.spaceId)
             JBBridgeAttachSharedBFCacheProcessPool(wkConfig)
             let osVer = ProcessInfo.processInfo.operatingSystemVersion
             wkConfig.applicationNameForUserAgent = "Version/\(osVer.majorVersion).\(osVer.minorVersion) Mobile/15E148 Safari/604.1"
@@ -2071,7 +2241,7 @@ final class BrowserViewController: UIViewController,
         resetKeyboardZoomTracking()
         resetRotationZoomTracking()
         dismissFloatingZoomPill(animated: false)
-        ensureValidSelection(in: config.activeSpace)
+        ensureValidSelection(in: config.activeSpaceId)
         guard let idx = currentTabIndex else { return }
         defer { reconcileAutoLowPowerMode() }
         let now = Date().timeIntervalSince1970
@@ -2112,7 +2282,7 @@ final class BrowserViewController: UIViewController,
             startPageView.isHidden = false
             isAddressBarManuallyLockedMinimized = false
             setAddressBarMinimized(false, animated: false)
-            startPageView.updateSpace(config.activeSpace)
+            startPageView.updateSpace(config.activeSpaceProfile)
             startPageView.reloadBookmarks()
             refreshAddressBarState()
             if hasLiveBackgroundLockedTabs() {
@@ -2136,13 +2306,13 @@ final class BrowserViewController: UIViewController,
                 config.tabs[idx].isHibernated = true
                 config.save()
             }
-            let snap = TabSnapshotStore.shared.cachedImage(forTabId: tab.id, isIncognito: tab.space.isIncognito)
+            let snap = TabSnapshotStore.shared.cachedImage(forTabId: tab.id, isIncognito: tab.isIncognitoSpace)
             let dom = JBURLHelper.displayDomain(tab.urlString)
             dehydratedStandbyView.configure(tabId: tab.id, title: tab.displayTitle, domain: dom, snapshot: snap)
             dehydratedStandbyView.isHidden = false
             if snap == nil {
                 let targetId = tab.id
-                TabSnapshotStore.shared.loadImageAsync(forTabId: targetId, isIncognito: tab.space.isIncognito) { [weak self] decoded in
+                TabSnapshotStore.shared.loadImageAsync(forTabId: targetId, isIncognito: tab.isIncognitoSpace) { [weak self] decoded in
                     self?.dehydratedStandbyView.applyAsyncSnapshot(decoded, forTabId: targetId)
                 }
             }
@@ -2355,7 +2525,7 @@ final class BrowserViewController: UIViewController,
             promptAndInstallUserscript(from: url)
             return
         }
-        ensureValidSelection(in: config.activeSpace)
+        ensureValidSelection(in: config.activeSpaceId)
         guard let idx = currentTabIndex else { return }
         errorOverlay.isHidden = true
         dehydratedStandbyView.isHidden = true
@@ -2414,11 +2584,12 @@ final class BrowserViewController: UIViewController,
     }
 
     func refreshAddressBarState() {
-        let spaceTabs = tabs(in: config.activeSpace)
+        let spaceProfile = config.activeSpaceProfile
+        let spaceTabs = tabs(in: spaceProfile.id)
         guard let tab = currentTab else {
             addressBar.updateState(
                 urlString: "",
-                space: config.activeSpace,
+                space: spaceProfile,
                 canGoBack: false,
                 canGoForward: false,
                 isLoading: false,
@@ -2443,7 +2614,7 @@ final class BrowserViewController: UIViewController,
         let hasCustomSitePolicy = isHTTP && ((ov != nil && !ov!.isDefault) || isLockdownWhitelisted)
         addressBar.updateState(
             urlString: urlStr,
-            space: config.activeSpace,
+            space: spaceProfile,
             canGoBack: wv?.canGoBack ?? false,
             canGoForward: wv?.canGoForward ?? false,
             isLoading: wv?.isLoading ?? false,
@@ -2616,18 +2787,18 @@ final class BrowserViewController: UIViewController,
            wv.window != nil,
            wv.bounds.width > 20,
            wv.bounds.height > 20,
-           !TabSnapshotStore.shared.hasFreshSnapshot(forTabId: cur.id, isIncognito: cur.space.isIncognito, maxAge: 2.5),
+           !TabSnapshotStore.shared.hasFreshSnapshot(forTabId: cur.id, isIncognito: cur.isIncognitoSpace, maxAge: 2.5),
            let snap = TabSnapshotStore.captureDownsampledImage(from: wv) {
-            TabSnapshotStore.shared.store(image: snap, forTabId: cur.id, isIncognito: cur.space.isIncognito)
+            TabSnapshotStore.shared.store(image: snap, forTabId: cur.id, isIncognito: cur.isIncognitoSpace)
         }
         config.save()
 
-        let sheet = TabSwitcherSheet(initialSpace: config.activeSpace)
-        sheet.tabsProvider = { [weak self] space in
-            self?.tabs(in: space) ?? []
+        let sheet = TabSwitcherSheet(spaces: config.effectiveSpaces, initialSpaceId: config.activeSpaceId)
+        sheet.tabsProvider = { [weak self] spaceId in
+            self?.tabs(in: spaceId) ?? []
         }
-        sheet.selectedTabIdProvider = { [weak self] space in
-            self?.config.selectedTabIdsBySpace[space.rawValue]
+        sheet.selectedTabIdProvider = { [weak self] spaceId in
+            self?.config.selectedTabIdsBySpace[spaceId]
         }
         sheet.isTabLiveProvider = { [weak self] tid in
             self?.webViews[tid] != nil
@@ -2639,14 +2810,14 @@ final class BrowserViewController: UIViewController,
         }
         sheet.snapshotProvider = { tab in
             guard !tab.isStartPage else { return nil }
-            return TabSnapshotStore.shared.cachedImage(forTabId: tab.id, isIncognito: tab.space.isIncognito)
+            return TabSnapshotStore.shared.cachedImage(forTabId: tab.id, isIncognito: tab.isIncognitoSpace)
         }
         sheet.asyncSnapshotLoader = { tab, done in
             guard !tab.isStartPage else {
                 done(nil)
                 return
             }
-            TabSnapshotStore.shared.loadImageAsync(forTabId: tab.id, isIncognito: tab.space.isIncognito, completion: done)
+            TabSnapshotStore.shared.loadImageAsync(forTabId: tab.id, isIncognito: tab.isIncognitoSpace, completion: done)
         }
         sheet.sourceViewportProvider = { [weak self] in
             guard let self = self, let win = self.view.window else { return (.zero, nil) }
@@ -2663,16 +2834,19 @@ final class BrowserViewController: UIViewController,
             }
             return (frameInWin, targetView.snapshotView(afterScreenUpdates: false))
         }
-        sheet.onSwitchSpace = { [weak self] space in
-            self?.switchSpace(to: space)
+        sheet.onSwitchSpace = { [weak self] spaceId in
+            self?.switchSpace(to: spaceId)
         }
         sheet.onSelectTab = { [weak self] item in
             guard let self = self else { return }
-            self.captureCurrentTabScrollRatio()
-            self.config.activeSpace = item.space
-            self.config.selectedTabIdsBySpace[item.space.rawValue] = item.id
-            self.config.save()
-            self.renderActiveTab()
+            if item.spaceId != self.config.activeSpaceId {
+                self.switchSpace(to: item.spaceId, autoSelectTabId: item.id, keepHibernatedStandby: false)
+            } else {
+                self.captureCurrentTabScrollRatio()
+                self.config.selectedTabIdsBySpace[item.spaceId] = item.id
+                self.config.save()
+                self.renderActiveTab()
+            }
         }
         sheet.onCloseTab = { [weak self] id in
             self?.closeTab(id: id)
@@ -2728,9 +2902,9 @@ final class BrowserViewController: UIViewController,
                 tint: .systemOrange
             )
         }
-        sheet.onCloseAllUnpinnedInSpace = { [weak self] space in
+        sheet.onCloseAllUnpinnedInSpace = { [weak self] spaceId in
             guard let self = self else { return }
-            let victims = self.config.tabs.filter { $0.space == space && !$0.isPinned && !$0.keepAliveLocked }
+            let victims = self.config.tabs.filter { $0.spaceId == spaceId && !$0.isPinned && !$0.keepAliveLocked }
             guard !victims.isEmpty else { return }
             let victimIds = Set(victims.map { $0.id })
             var victimPIDs: [NSNumber] = []
@@ -2745,18 +2919,18 @@ final class BrowserViewController: UIViewController,
             self.popupOpenerTabIds = self.popupOpenerTabIds.filter { !victimIds.contains($0.key) && !victimIds.contains($0.value) }
             self.reapVictimPIDsAsync(victimPIDs)
             self.config.tabs.removeAll { victimIds.contains($0.id) }
-            self.ensureValidSelection(in: space)
+            self.ensureValidSelection(in: spaceId)
             self.config.save()
             self.renderActiveTab(keepHibernatedStandby: true)
         }
         sheet.onWipeIncognitoSpace = { [weak self] in
             self?.wipeIncognitoSpace()
         }
-        sheet.onCreateNewTabInSpace = { [weak self] space in
-            self?.createNewTab(in: space, urlString: "", selectImmediately: true)
+        sheet.onCreateNewTabInSpace = { [weak self] spaceId in
+            self?.createNewTab(in: spaceId, urlString: "", selectImmediately: true)
         }
-        sheet.onCloneTabToSpace = { [weak self] tab, targetSpace in
-            self?.createNewTab(in: targetSpace, urlString: tab.urlString, selectImmediately: true)
+        sheet.onCloneTabToSpace = { [weak self] tab, targetSpaceId in
+            self?.createNewTab(in: targetSpaceId, urlString: tab.urlString, selectImmediately: true)
         }
 
         present(sheet, animated: true)
@@ -2793,7 +2967,7 @@ final class BrowserViewController: UIViewController,
             let updated = self.config.tabs[curIdx]
             if updated.id == self.currentTab?.id && !self.dehydratedStandbyView.isHidden {
                 let dom = JBURLHelper.displayDomain(updated.urlString)
-                let snap = TabSnapshotStore.shared.cachedImage(forTabId: updated.id, isIncognito: updated.space.isIncognito)
+                let snap = TabSnapshotStore.shared.cachedImage(forTabId: updated.id, isIncognito: updated.isIncognitoSpace)
                 self.dehydratedStandbyView.configure(tabId: updated.id, title: updated.displayTitle, domain: dom, snapshot: snap)
             }
             onCompleted?()
@@ -2832,24 +3006,38 @@ final class BrowserViewController: UIViewController,
     }
 
     private func wipeIncognitoSpace() {
-        let incTabs = config.tabs.filter { $0.space == .incognito }
+        let incTabs = config.tabs.filter { $0.isIncognitoSpace }
+        let incIds = Set(incTabs.map { $0.id })
         var victimPIDs: [NSNumber] = []
         for t in incTabs {
+            downloadOnlyTabIds.remove(t.id)
+            pendingRotationReconcileTabIds.remove(t.id)
+            tabOffscreenSinceByTabId.removeValue(forKey: t.id)
+            offscreenBFCacheTrimmedTabIds.remove(t.id)
+            fgTransientRetryEpochByTabId.removeValue(forKey: t.id)
+            pendingColdCookieReplayByTabId.removeValue(forKey: t.id)
+            coldCookieReplayedNetPIDByTabId.removeValue(forKey: t.id)
+            pendingScrollRestoreRatio.removeValue(forKey: t.id)
+            recentCrashByTabId.removeValue(forKey: t.id)
+            crashedReloadOnceSet.remove(t.id)
             victimPIDs.append(contentsOf: destroyWebViewCollectingVictims(forTabId: t.id))
         }
+        popupOpenerTabIds = popupOpenerTabIds.filter { !incIds.contains($0.key) && !incIds.contains($0.value) }
+        downloadOriginTabIds = downloadOriginTabIds.filter { !incIds.contains($0.value) }
         reapVictimPIDsAsync(victimPIDs)
         TabSnapshotStore.shared.clearIncognito()
-        config.tabs.removeAll { $0.space == .incognito }
-        config.selectedTabIdsBySpace.removeValue(forKey: BrowserSpace.incognito.rawValue)
-        let oldStore = incognitoDataStore
-        oldStore.removeData(
-            ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
-            modifiedSince: Date(timeIntervalSince1970: 0),
-            completionHandler: {}
-        )
-        incognitoDataStore = .nonPersistent()
-        if config.activeSpace == .incognito {
-            ensureValidSelection(in: .incognito)
+        config.tabs.removeAll { $0.isIncognitoSpace }
+        config.selectedTabIdsBySpace.removeValue(forKey: SpaceProfile.incognitoID)
+        if let oldStore = incognitoDataStore {
+            oldStore.removeData(
+                ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+                modifiedSince: Date(timeIntervalSince1970: 0),
+                completionHandler: {}
+            )
+            incognitoDataStore = nil
+        }
+        if config.activeSpaceId == SpaceProfile.incognitoID {
+            ensureValidSelection(in: SpaceProfile.incognitoID)
         }
         renderActiveTab()
         JBToastBanner.show(in: view, message: "已彻底销毁全部无痕标签与内存 Cookie", symbol: "flame.fill")
@@ -2932,7 +3120,7 @@ final class BrowserViewController: UIViewController,
                 title: "新标签页打开"
             ) { [weak self] in
                 guard let self = self else { return }
-                self.createNewTab(in: self.config.activeSpace, urlString: node.urlString, selectImmediately: true)
+                self.createNewTab(in: self.config.activeSpaceId, urlString: node.urlString, selectImmediately: true)
             },
             JBGlassRowItem(
                 symbol: "plus.square.on.square",
@@ -2940,7 +3128,7 @@ final class BrowserViewController: UIViewController,
                 title: "后台新标签打开"
             ) { [weak self] in
                 guard let self = self else { return }
-                self.createNewTab(in: self.config.activeSpace, urlString: node.urlString, selectImmediately: false)
+                self.createNewTab(in: self.config.activeSpaceId, urlString: node.urlString, selectImmediately: false)
                 JBToastBanner.show(in: self.view, message: "已在后台打开标签", symbol: "plus.square.on.square", tint: .systemTeal)
             },
             JBGlassRowItem(
@@ -2948,7 +3136,7 @@ final class BrowserViewController: UIViewController,
                 tint: .systemPurple,
                 title: "无痕隐私空间打开"
             ) { [weak self] in
-                self?.createNewTab(in: .incognito, urlString: node.urlString, selectImmediately: true)
+                self?.createNewTab(in: SpaceProfile.incognitoID, urlString: node.urlString, selectImmediately: true)
             },
             JBGlassRowItem(
                 symbol: node.isFavorite ? "star.slash.fill" : "star.fill",
@@ -3059,6 +3247,20 @@ final class BrowserViewController: UIViewController,
             initialSystemLockdownOn: systemLockdownEnabled,
             initialBypassMarkerFound: lockdownAppBypassIgnored
         )
+        model.onSyncWhitelistSiteOverride = { [weak self] domain, addedToWhitelist in
+            guard let self = self else { return }
+            if addedToWhitelist {
+                if var ov = self.config.siteOverrides[domain], ov.lockdownMode == JBLockdownPolicy.enforce {
+                    ov.lockdownMode = JBLockdownPolicy.inherit
+                    self.config.siteOverrides[domain] = ov.isDefault ? nil : ov
+                }
+            } else {
+                if var ov = self.config.siteOverrides[domain], ov.lockdownMode == JBLockdownPolicy.exempt {
+                    ov.lockdownMode = JBLockdownPolicy.inherit
+                    self.config.siteOverrides[domain] = ov.isDefault ? nil : ov
+                }
+            }
+        }
         model.onApplyConfig = { [weak self] updated in
             guard let self = self else { return }
             let prev = self.config
@@ -3072,18 +3274,48 @@ final class BrowserViewController: UIViewController,
                 || (prev.domPurifierEnabled != updated.domPurifierEnabled)
                 || (prev.userscriptsEnabled != updated.userscriptsEnabled)
                 || logLevelChanged
-                || (prev.siteOverrides != updated.siteOverrides)
             let transModeChanged = (prev.effectiveTranslateDisplayMode != updated.effectiveTranslateDisplayMode)
             let bgGuardDisabledNow = (prev.jetsamBgGuardEnabled && !updated.jetsamBgGuardEnabled)
-            self.config = updated
+
+            // Field-by-field merge ONLY for settings edited in BrowserSettingsView.
+            // Never overwrite live runtime state: tabs, spaces, spacesMigrationV019Applied,
+            // activeSpaceId, selectedTabIdsBySpace, pendingPurgeSpaceUUIDs, siteOverrides, trustedCertFingerprints.
+            self.config.addressBarPosition = updated.addressBarPosition
+            self.config.autoMinimizeOnScroll = updated.autoMinimizeOnScroll
+            self.config.searchEngine = updated.searchEngine
+            self.config.customSearchTemplate = updated.customSearchTemplate
+            self.config.defaultUAMode = updated.defaultUAMode
+            self.config.webCompatEnabled = updated.webCompatEnabled
+            self.config.unlockExperimentalWebKit = updated.unlockExperimentalWebKit
+            self.config.lockdownGlobalPolicy = updated.lockdownGlobalPolicy
+            self.config.customLockdownWhitelist = updated.customLockdownWhitelist
+            self.config.domPurifierEnabled = updated.domPurifierEnabled
+            self.config.blockPopupsWithoutGesture = updated.blockPopupsWithoutGesture
+            self.config.popupPolicy = updated.popupPolicy
+            self.config.userscriptsEnabled = updated.userscriptsEnabled
+            self.config.idleDehydrateMinutes = updated.idleDehydrateMinutes
+            self.config.jetsamBgGuardEnabled = updated.jetsamBgGuardEnabled
+            self.config.targetJetsamBand = updated.targetJetsamBand
+            self.config.maxWebContentMB = updated.maxWebContentMB
+            self.config.appearanceMode = updated.appearanceMode
+            self.config.translateProvider = updated.translateProvider
+            self.config.translateDisplayMode = updated.translateDisplayMode
+            self.config.translateTargetLang = updated.translateTargetLang
+            self.config.autoTranslateForeignPages = updated.autoTranslateForeignPages
+            self.config.translateOpenAIBaseURL = updated.translateOpenAIBaseURL
+            self.config.translateOpenAIKey = updated.translateOpenAIKey
+            self.config.translateOpenAIModel = updated.translateOpenAIModel
+            self.config.logLevel = updated.logLevel
+            self.config.save()
+
             if autoMinChanged {
-                self.webScrollPanObserver?.isEnabled = updated.autoMinimizeBarOnScroll
+                self.webScrollPanObserver?.isEnabled = self.config.autoMinimizeBarOnScroll
             }
             if bgGuardDisabledNow {
                 self.releaseJetsamFloorAsync()
             }
             if logLevelChanged {
-                JBLogger.shared.setLevel(updated.effectiveLogLevel)
+                JBLogger.shared.setLevel(self.config.effectiveLogLevel)
             }
             if appearanceChanged {
                 self.applyAppearanceStyle()
@@ -3091,10 +3323,10 @@ final class BrowserViewController: UIViewController,
             if lockdownPolicyChanged || customWhitelistChanged {
                 self.syncGlobalLockdownPolicy(refreshSystemDomains: false)
             }
-            if barChanged && updated.addressBarPosition != .bottom {
+            if barChanged && self.config.addressBarPosition != .bottom {
                 self.isAddressBarManuallyLockedMinimized = false
                 self.setAddressBarMinimized(false, animated: true)
-            } else if autoMinChanged && !updated.autoMinimizeBarOnScroll && !self.isAddressBarManuallyLockedMinimized {
+            } else if autoMinChanged && !self.config.autoMinimizeBarOnScroll && !self.isAddressBarManuallyLockedMinimized {
                 self.setAddressBarMinimized(false, animated: true)
             }
             if barChanged {
@@ -3112,8 +3344,8 @@ final class BrowserViewController: UIViewController,
                       PageTranslationEngine.shared.isTranslated(webView: wv) {
                 PageTranslationEngine.shared.switchDisplayMode(
                     on: wv,
-                    to: updated.effectiveTranslateDisplayMode,
-                    config: updated
+                    to: self.config.effectiveTranslateDisplayMode,
+                    config: self.config
                 ) { [weak self] _, _ in
                     self?.refreshAddressBarState()
                 }
@@ -3148,22 +3380,8 @@ final class BrowserViewController: UIViewController,
             guard let self = self else { return }
             self.runManualSettingsKernelMemoryTrim(completion: done)
         }
-        model.onPurgePersonaSpace = { [weak self] space in
-            guard let self = self, let uuid = space.isolatedUUIDString else { return }
-            var victimPIDs: [NSNumber] = []
-            for t in self.config.tabs where t.space == space {
-                victimPIDs.append(contentsOf: self.destroyWebViewCollectingVictims(forTabId: t.id))
-            }
-            self.reapVictimPIDsAsync(victimPIDs)
-            self.config.tabs.removeAll { $0.space == space }
-            let live = (space == .persona1) ? self.persona1DataStore : self.persona2DataStore
-            self.clearStoreKnownCookieState(for: space, store: live)
-            JBBridgePurgeIsolatedDataStore(uuid, JBStoragePaths.isolatedStoresFallbackDir, live)
-            if space == .persona1 { self.persona1DataStore = nil }
-            if space == .persona2 { self.persona2DataStore = nil }
-            self.ensureValidSelection(in: space)
-            self.config.save()
-            self.renderActiveTab()
+        model.onPurgePersonaSpace = { [weak self] spaceId in
+            self?.purgeCustomSpaceData(spaceId: spaceId, deleteSpace: false)
         }
         model.onClearStandardCache = { [weak self] in
             guard let self = self else { return }
@@ -3197,6 +3415,86 @@ final class BrowserViewController: UIViewController,
             }
         ))
         present(hostVC, animated: true)
+    }
+
+    func purgeCustomSpaceData(spaceId: String, deleteSpace: Bool) {
+        guard let profile = config.spaceProfile(for: spaceId),
+              profile.isCustom,
+              let uuid = SpaceProfile.normalizedValidUUIDString(profile.isolatedUUIDString) else {
+            return
+        }
+
+        let victims = config.tabs.filter { $0.spaceId == spaceId }
+        let victimIds = Set(victims.map { $0.id })
+        var victimPIDs: [NSNumber] = []
+
+        for tab in victims {
+            let tid = tab.id
+            if tid == currentTab?.id {
+                cancelPendingPostLoadHeavyTrim()
+                resetKeyboardZoomTracking()
+                resetRotationZoomTracking()
+            }
+            downloadOnlyTabIds.remove(tid)
+            pendingRotationReconcileTabIds.remove(tid)
+            tabOffscreenSinceByTabId.removeValue(forKey: tid)
+            offscreenBFCacheTrimmedTabIds.remove(tid)
+            fgTransientRetryEpochByTabId.removeValue(forKey: tid)
+            pendingColdCookieReplayByTabId.removeValue(forKey: tid)
+            coldCookieReplayedNetPIDByTabId.removeValue(forKey: tid)
+            pendingScrollRestoreRatio.removeValue(forKey: tid)
+            recentCrashByTabId.removeValue(forKey: tid)
+            crashedReloadOnceSet.remove(tid)
+            if bgTerminatedActiveTabId == tid {
+                bgTerminatedActiveTabId = nil
+            }
+            TabSnapshotStore.shared.remove(forTabId: tid)
+            victimPIDs.append(contentsOf: destroyWebViewCollectingVictims(forTabId: tid, flushPool: false))
+        }
+        popupOpenerTabIds = popupOpenerTabIds.filter {
+            !victimIds.contains($0.key) && !victimIds.contains($0.value)
+        }
+        downloadOriginTabIds = downloadOriginTabIds.filter { !victimIds.contains($0.value) }
+        reapVictimPIDsAsync(victimPIDs)
+
+        config.tabs.removeAll { $0.spaceId == spaceId }
+        config.selectedTabIdsBySpace.removeValue(forKey: spaceId)
+
+        // Release strong DataStore reference BEFORE invoking WebKit store purge (prevents store lock/leak)
+        let removedStore = isolatedDataStores.removeValue(forKey: spaceId)
+        clearStoreKnownCookieState(for: spaceId, store: removedStore)
+
+        if deleteSpace {
+            if var list = config.spaces {
+                list.removeAll { $0.id == spaceId }
+                config.spaces = list
+            }
+            if config.activeSpaceId == spaceId {
+                config.activeSpaceId = SpaceProfile.standardID
+            }
+        }
+
+        config.enqueuePendingPurgeUUID(uuid)
+        if deleteSpace {
+            ensureValidSelection(in: config.activeSpaceId)
+        } else {
+            ensureValidSelection(in: spaceId)
+            if config.activeSpaceId != spaceId {
+                ensureValidSelection(in: config.activeSpaceId)
+            }
+        }
+        config.save(immediate: true)
+        renderActiveTab(keepHibernatedStandby: true)
+
+        JBBridgePurgeIsolatedDataStore(uuid, JBStoragePaths.isolatedStoresFallbackDir) { [weak self] succeeded, detail in
+            let detailStr = detail ?? "-"
+            JBLog("SPACE", "Purge isolated store uuid=\(uuid) ok=\(succeeded) detail=\(detailStr)")
+            guard let self = self else { return }
+            if succeeded {
+                self.config.removePendingPurgeUUID(uuid)
+                self.config.save()
+            }
+        }
     }
 
     private func presentBookmarkDocumentImporter() {

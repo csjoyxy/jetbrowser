@@ -183,7 +183,7 @@ extension BrowserViewController {
         let snapCfg = WKSnapshotConfiguration()
         snapCfg.afterScreenUpdates = false
         snapCfg.snapshotWidth = NSNumber(value: Int(min(320, max(220, wv.bounds.width))))
-        let isIncog = tab.space.isIncognito
+        let isIncog = tab.isIncognitoSpace
         wv.takeSnapshot(with: snapCfg) { image, _ in
             if let img = image {
                 TabSnapshotStore.shared.store(image: img, forTabId: id, isIncognito: isIncog)
@@ -192,7 +192,7 @@ extension BrowserViewController {
         }
     }
 
-    private func captureScrollRatio(for wv: WKWebView) -> Double {
+    func captureScrollRatio(for wv: WKWebView) -> Double {
         let sv = wv.scrollView
         let scrollable = sv.contentSize.height - sv.bounds.height
         guard scrollable > 20 else { return 0 }
@@ -229,9 +229,9 @@ extension BrowserViewController {
             && wv.bounds.height > 20
             && UIApplication.shared.applicationState == .active
             && !reason.contains("terminated")
-            && !TabSnapshotStore.shared.hasFreshSnapshot(forTabId: id, isIncognito: config.tabs[idx].space.isIncognito, maxAge: 2.5),
+            && !TabSnapshotStore.shared.hasFreshSnapshot(forTabId: id, isIncognito: config.tabs[idx].isIncognitoSpace, maxAge: 2.5),
            let snap = TabSnapshotStore.captureDownsampledImage(from: wv) {
-            TabSnapshotStore.shared.store(image: snap, forTabId: id, isIncognito: config.tabs[idx].space.isIncognito)
+            TabSnapshotStore.shared.store(image: snap, forTabId: id, isIncognito: config.tabs[idx].isIncognitoSpace)
         }
         if !downloadOnlyTabIds.contains(id) {
             let liveURL = JBURLHelper.sanitizePersistedURL(wv.url?.absoluteString)

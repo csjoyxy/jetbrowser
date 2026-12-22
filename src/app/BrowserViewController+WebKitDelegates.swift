@@ -231,7 +231,7 @@ extension BrowserViewController:
         UserscriptManager.shared.handleScriptMessage(message) { [weak self] url, inBackground in
             guard let self = self else { return }
             self.createNewTab(
-                in: self.config.activeSpace,
+                in: self.config.activeSpaceId,
                 urlString: url.absoluteString,
                 selectImmediately: !inBackground
             )
@@ -969,7 +969,7 @@ extension BrowserViewController:
             HistoryStore.shared.recordVisit(
                 title: tab.title,
                 urlString: tab.urlString,
-                isIncognito: tab.space.isIncognito
+                isIncognito: tab.isIncognitoSpace
             )
             config.save()
 
@@ -1293,9 +1293,9 @@ setTimeout(function() {
     ) -> WKWebView {
         let openerEntry = webViews.first(where: { $0.value === openerWebView })
         let openerTabId = openerEntry?.key
-        let openerSpace = openerTabId.flatMap { id in
-            config.tabs.first(where: { $0.id == id })?.space
-        } ?? config.activeSpace
+        let openerSpaceId = openerTabId.flatMap { id in
+            config.tabs.first(where: { $0.id == id })?.spaceId
+        } ?? config.activeSpaceId
 
         let rawURL = targetURL?.absoluteString ?? ""
         let cleanURL = JBURLHelper.sanitizePersistedURL(rawURL)
@@ -1309,17 +1309,22 @@ setTimeout(function() {
         }
 
         let item = TabItem(
-            space: openerSpace,
+            spaceId: openerSpaceId,
             title: displayTitle,
             urlString: cleanURL
         )
         if let openerTabId = openerTabId {
             popupOpenerTabIds[item.id] = openerTabId
         }
-        captureCurrentTabScrollRatio()
+        let oldSpaceId = config.activeSpaceId
+        if openerSpaceId != oldSpaceId {
+            dehydrateLeavingSpaceNonLockedTabs(leavingSpaceId: oldSpaceId, targetSpaceId: openerSpaceId)
+        } else {
+            captureCurrentTabScrollRatio()
+        }
         config.tabs.append(item)
-        config.activeSpace = openerSpace
-        config.selectedTabIdsBySpace[openerSpace.rawValue] = item.id
+        config.activeSpaceId = openerSpaceId
+        config.selectedTabIdsBySpace[openerSpaceId] = item.id
 
         // Crucial: reuse WebKit's passed-in WKWebViewConfiguration so _relatedWebView
         // preserves window.opener & window.close() for OAuth popups (e.g. Google Drive)!
@@ -1394,7 +1399,7 @@ setTimeout(function() {
 
     private func presentPopupPermissionPrompt(targetURL: URL, sourceHost: String) {
         if presentedViewController != nil {
-            createNewTab(in: config.activeSpace, urlString: targetURL.absoluteString, selectImmediately: true)
+            createNewTab(in: config.activeSpaceId, urlString: targetURL.absoluteString, selectImmediately: true)
             return
         }
 
@@ -1405,7 +1410,7 @@ setTimeout(function() {
                 title: "允许打开新标签页"
             ) { [weak self] in
                 guard let self = self else { return }
-                self.createNewTab(in: self.config.activeSpace, urlString: targetURL.absoluteString, selectImmediately: true)
+                self.createNewTab(in: self.config.activeSpaceId, urlString: targetURL.absoluteString, selectImmediately: true)
             },
             JBGlassRowItem(
                 symbol: "plus.square.on.square",
@@ -1413,7 +1418,7 @@ setTimeout(function() {
                 title: "在后台静默打开标签"
             ) { [weak self] in
                 guard let self = self else { return }
-                self.createNewTab(in: self.config.activeSpace, urlString: targetURL.absoluteString, selectImmediately: false)
+                self.createNewTab(in: self.config.activeSpaceId, urlString: targetURL.absoluteString, selectImmediately: false)
                 JBToastBanner.show(in: self.view, message: "已在后台打开新标签", symbol: "plus.square.on.square", tint: .systemTeal)
             }
         ]
@@ -1427,7 +1432,7 @@ setTimeout(function() {
                 ) { [weak self] in
                     guard let self = self else { return }
                     self.setSiteAllowPopups(host: sourceHost, allow: true)
-                    self.createNewTab(in: self.config.activeSpace, urlString: targetURL.absoluteString, selectImmediately: true)
+                    self.createNewTab(in: self.config.activeSpaceId, urlString: targetURL.absoluteString, selectImmediately: true)
                 }
             )
         }
@@ -1487,15 +1492,15 @@ setTimeout(function() {
                 if let linkURL = linkURL {
                     items.append(UIAction(title: "新标签页打开", image: UIImage(systemName: "plus.square")) { _ in
                         guard let self = self else { return }
-                        self.createNewTab(in: self.config.activeSpace, urlString: linkURL.absoluteString, selectImmediately: true)
+                        self.createNewTab(in: self.config.activeSpaceId, urlString: linkURL.absoluteString, selectImmediately: true)
                     })
                     items.append(UIAction(title: "后台新标签打开", image: UIImage(systemName: "plus.square.on.square")) { _ in
                         guard let self = self else { return }
-                        self.createNewTab(in: self.config.activeSpace, urlString: linkURL.absoluteString, selectImmediately: false)
+                        self.createNewTab(in: self.config.activeSpaceId, urlString: linkURL.absoluteString, selectImmediately: false)
                         JBToastBanner.show(in: self.view, message: "已在后台新建标签", symbol: "plus.square.on.square")
                     })
                     items.append(UIAction(title: "无痕隐私打开", image: UIImage(systemName: "eye.slash")) { _ in
-                        self?.createNewTab(in: .incognito, urlString: linkURL.absoluteString, selectImmediately: true)
+                        self?.createNewTab(in: SpaceProfile.incognitoID, urlString: linkURL.absoluteString, selectImmediately: true)
                     })
                     items.append(UIAction(title: "拷贝链接地址", image: UIImage(systemName: "doc.on.doc")) { _ in
                         UIPasteboard.general.string = linkURL.absoluteString
@@ -1511,7 +1516,7 @@ setTimeout(function() {
                     if let imgURL = URL(string: JBURLHelper.sanitizePersistedURL(imgSrc)) {
                         items.append(UIAction(title: "新标签查看原图", image: UIImage(systemName: "photo")) { _ in
                             guard let self = self else { return }
-                            self.createNewTab(in: self.config.activeSpace, urlString: imgURL.absoluteString, selectImmediately: true)
+                            self.createNewTab(in: self.config.activeSpaceId, urlString: imgURL.absoluteString, selectImmediately: true)
                         })
                         items.append(UIAction(title: "拷贝图片链接", image: UIImage(systemName: "link")) { _ in
                             UIPasteboard.general.string = imgURL.absoluteString

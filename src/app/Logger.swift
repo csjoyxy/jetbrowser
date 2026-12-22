@@ -47,6 +47,10 @@ enum JBStoragePaths {
         (effectiveDir() as NSString).appendingPathComponent("config.json")
     }
 
+    static var preV019SpacesBackupPath: String {
+        (effectiveDir() as NSString).appendingPathComponent("config.pre-v019-spaces.json")
+    }
+
     static var bookmarksPath: String {
         (effectiveDir() as NSString).appendingPathComponent("bookmarks.json")
     }

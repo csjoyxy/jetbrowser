@@ -485,7 +485,7 @@ final class TabCardCell: UICollectionViewCell, UIGestureRecognizerDelegate {
     func configure(tab: TabItem, isSelected: Bool, isLiveLoaded: Bool, memoryMB: Int?, snapshot: UIImage?) {
         self.representedTabId = tab.id
         self.lastIsSelected = isSelected
-        self.lastIsIncognito = tab.space.isIncognito
+        self.lastIsIncognito = tab.isIncognitoSpace
         self.isPinnedCard = tab.isPinned
         self.lastIsDimmedPreview = (tab.isHibernated || !isLiveLoaded)
         self.isDismissingBySwipe = false
@@ -528,7 +528,7 @@ final class TabCardCell: UICollectionViewCell, UIGestureRecognizerDelegate {
                 statusLabel.text = "待机 · 0 MB"
                 quickDehydrateButton.isHidden = true
             } else {
-                statusDot.backgroundColor = tab.space.isIncognito ? .systemPurple : .systemBlue
+                statusDot.backgroundColor = tab.isIncognitoSpace ? .systemPurple : .systemBlue
                 if let mb = memoryMB, mb > 0 {
                     statusLabel.text = "活跃 · \(mb) MB"
                 } else {
@@ -835,15 +835,15 @@ final class TabSwitcherSheet: UIViewController,
     UICollectionViewDelegateFlowLayout,
     UIViewControllerTransitioningDelegate
 {
-    var tabsProvider: ((BrowserSpace) -> [TabItem])?
-    var selectedTabIdProvider: ((BrowserSpace) -> String?)?
+    var tabsProvider: ((String) -> [TabItem])?
+    var selectedTabIdProvider: ((String) -> String?)?
     var isTabLiveProvider: ((String) -> Bool)?
     var tabMemoryMBProvider: ((String) -> Int?)?
     var snapshotProvider: ((TabItem) -> UIImage?)?
     var asyncSnapshotLoader: ((TabItem, @escaping (UIImage?) -> Void) -> Void)?
     var sourceViewportProvider: (() -> (frameInWindow: CGRect, snapshotView: UIView?))?
 
-    var onSwitchSpace: ((BrowserSpace) -> Void)?
+    var onSwitchSpace: ((String) -> Void)?
     var onSelectTab: ((TabItem) -> Void)?
     var onCloseTab: ((String) -> Void)?
     var onTogglePinTab: ((String) -> Void)?
@@ -851,12 +851,16 @@ final class TabSwitcherSheet: UIViewController,
     var onRenameTab: ((String) -> Void)?
     var onDehydrateTab: ((String) -> Void)?
     var onDehydrateAllTabs: (() -> Void)?
-    var onCloseAllUnpinnedInSpace: ((BrowserSpace) -> Void)?
+    var onCloseAllUnpinnedInSpace: ((String) -> Void)?
     var onWipeIncognitoSpace: (() -> Void)?
-    var onCreateNewTabInSpace: ((BrowserSpace) -> Void)?
-    var onCloneTabToSpace: ((TabItem, BrowserSpace) -> Void)?
+    var onCreateNewTabInSpace: ((String) -> Void)?
+    var onCloneTabToSpace: ((TabItem, String) -> Void)?
 
-    private var activeSpace: BrowserSpace
+    private let spaces: [SpaceProfile]
+    private var activeSpaceId: String
+    private var activeSpace: SpaceProfile {
+        spaces.first(where: { $0.id == activeSpaceId }) ?? spaces.first ?? SpaceProfile.standardDefault()
+    }
     private var spaceItems: [TabItem] = []
     private var spaceLiveTabIds: Set<String> = []
     private var spaceMemoryMBByTabId: [String: Int] = [:]
@@ -867,7 +871,7 @@ final class TabSwitcherSheet: UIViewController,
     private let spaceAvatar = JBSquircleAvatarView(frame: .zero)
     private let countBadgeView = UIView()
     private let countBadgeLabel = UILabel()
-    private let segmented = UISegmentedControl(items: BrowserSpace.allCases.map { $0.shortTitle })
+    private let segmented: UISegmentedControl
     private let spaceHintLabel = UILabel()
     private var wipeIncognitoPill: TabDockActionPill!
     private var collectionView: UICollectionView!
@@ -878,8 +882,13 @@ final class TabSwitcherSheet: UIViewController,
     private var newTabPill: TabDockActionPill!
     private var clearPill: TabDockActionPill!
 
-    init(initialSpace: BrowserSpace) {
-        self.activeSpace = initialSpace
+    init(spaces: [SpaceProfile], initialSpaceId: String) {
+        let resolvedSpaces = spaces.isEmpty ? SpaceProfile.defaultSpaces() : spaces
+        self.spaces = resolvedSpaces
+        self.activeSpaceId = resolvedSpaces.contains(where: { $0.id == initialSpaceId })
+            ? initialSpaceId
+            : (resolvedSpaces.first?.id ?? SpaceProfile.standardID)
+        self.segmented = UISegmentedControl(items: resolvedSpaces.map { $0.shortTitle })
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .overFullScreen
         transitioningDelegate = self
@@ -905,7 +914,7 @@ final class TabSwitcherSheet: UIViewController,
         setupAmbientGlow()
         buildLayout()
         reloadSpaceTabs()
-        zoomTargetTabId = selectedTabIdProvider?(activeSpace)
+        zoomTargetTabId = selectedTabIdProvider?(activeSpaceId)
     }
 
     override func viewDidLayoutSubviews() {
@@ -946,7 +955,7 @@ final class TabSwitcherSheet: UIViewController,
     func prepareForZoomPresentation() {
         view.layoutIfNeeded()
         collectionView.layoutIfNeeded()
-        if let selId = selectedTabIdProvider?(activeSpace),
+        if let selId = selectedTabIdProvider?(activeSpaceId),
            let idx = spaceItems.firstIndex(where: { $0.id == selId }) {
             zoomTargetTabId = selId
             let ip = IndexPath(item: idx, section: 0)
@@ -1063,7 +1072,7 @@ final class TabSwitcherSheet: UIViewController,
         headerStack.addArrangedSubview(topBar)
 
         // 2. Segmented Space Switcher + Caption
-        if let idx = BrowserSpace.allCases.firstIndex(of: activeSpace) {
+        if let idx = spaces.firstIndex(where: { $0.id == activeSpaceId }) {
             segmented.selectedSegmentIndex = idx
         }
         segmented.addTarget(self, action: #selector(spaceSegmentChanged), for: .valueChanged)
@@ -1193,26 +1202,41 @@ final class TabSwitcherSheet: UIViewController,
         let topGrad: UIColor
         let botGrad: UIColor
 
-        switch activeSpace {
+        let space = activeSpace
+        switch space.kind {
         case .standard:
             role = .cobalt
             topGrad = UIColor(red: 0.16, green: 0.50, blue: 0.98, alpha: 1.0)
             botGrad = UIColor(red: 0.12, green: 0.34, blue: 0.88, alpha: 1.0)
-        case .persona1:
-            role = .teal
-            topGrad = UIColor(red: 0.08, green: 0.68, blue: 0.68, alpha: 1.0)
-            botGrad = UIColor(red: 0.06, green: 0.46, blue: 0.72, alpha: 1.0)
-        case .persona2:
-            role = .indigo
-            topGrad = UIColor(red: 0.38, green: 0.36, blue: 0.95, alpha: 1.0)
-            botGrad = UIColor(red: 0.25, green: 0.22, blue: 0.82, alpha: 1.0)
         case .incognito:
             role = .purple
             topGrad = UIColor(red: 0.58, green: 0.29, blue: 0.96, alpha: 1.0)
             botGrad = UIColor(red: 0.40, green: 0.16, blue: 0.84, alpha: 1.0)
+        case .custom:
+            if space.id == SpaceProfile.legacyPersona1ID {
+                role = .teal
+                topGrad = UIColor(red: 0.08, green: 0.68, blue: 0.68, alpha: 1.0)
+                botGrad = UIColor(red: 0.06, green: 0.46, blue: 0.72, alpha: 1.0)
+            } else if space.id == SpaceProfile.legacyPersona2ID {
+                role = .indigo
+                topGrad = UIColor(red: 0.38, green: 0.36, blue: 0.95, alpha: 1.0)
+                botGrad = UIColor(red: 0.25, green: 0.22, blue: 0.82, alpha: 1.0)
+            } else {
+                let customIndex = spaces.filter { $0.isCustom }.firstIndex(where: { $0.id == space.id }) ?? 0
+                let palette: [(JBGlassPalette.SemanticRole, UIColor, UIColor)] = [
+                    (.teal, UIColor(red: 0.08, green: 0.68, blue: 0.68, alpha: 1.0), UIColor(red: 0.06, green: 0.46, blue: 0.72, alpha: 1.0)),
+                    (.indigo, UIColor(red: 0.38, green: 0.36, blue: 0.95, alpha: 1.0), UIColor(red: 0.25, green: 0.22, blue: 0.82, alpha: 1.0)),
+                    (.emerald, UIColor(red: 0.10, green: 0.68, blue: 0.45, alpha: 1.0), UIColor(red: 0.05, green: 0.48, blue: 0.36, alpha: 1.0)),
+                    (.amber, UIColor(red: 0.95, green: 0.58, blue: 0.14, alpha: 1.0), UIColor(red: 0.84, green: 0.38, blue: 0.10, alpha: 1.0))
+                ]
+                let picked = palette[customIndex % palette.count]
+                role = picked.0
+                topGrad = picked.1
+                botGrad = picked.2
+            }
         }
 
-        spaceAvatar.configureWithSymbol(activeSpace.symbolName, topColor: topGrad, bottomColor: botGrad, pointSize: 14)
+        spaceAvatar.configureWithSymbol(space.symbolName, topColor: topGrad, bottomColor: botGrad, pointSize: 14)
         countBadgeView.backgroundColor = JBGlassPalette.pillBackground(for: role)
         countBadgeView.layer.borderColor = JBGlassPalette.chipBorder(for: role).cgColor
         countBadgeLabel.textColor = JBGlassPalette.foreground(for: role)
@@ -1222,12 +1246,13 @@ final class TabSwitcherSheet: UIViewController,
             UIColor.clear.cgColor
         ]
 
-        newTabPill?.applyStyle(.primaryAccent(isIncognito: activeSpace.isIncognito))
+        newTabPill?.applyStyle(.primaryAccent(isIncognito: space.isIncognito))
     }
 
     func reloadSpaceTabs() {
         // Reverse order so the newest opened/created tabs ALWAYS sit at the very top of the grid!
-        let raw = tabsProvider?(activeSpace) ?? []
+        let space = activeSpace
+        let raw = tabsProvider?(activeSpaceId) ?? []
         spaceItems = Array(raw.reversed())
 
         // On-demand single-pass memory sample (kernel proc_pid_rusage only; zero IPC / zero Timer)
@@ -1245,38 +1270,42 @@ final class TabSwitcherSheet: UIViewController,
         spaceLiveTabIds = liveIds
         spaceMemoryMBByTabId = sampledMem
 
-        wipeIncognitoPill?.isHidden = !activeSpace.isIncognito
+        wipeIncognitoPill?.isHidden = !space.isIncognito
         countBadgeLabel.text = "\(spaceItems.count)"
         updateSpaceThemeChrome()
 
-        switch activeSpace {
+        switch space.kind {
         case .standard:
             spaceHintLabel.text = "最新标签置顶 · 点卡片右下角月亮或底部「全量脱水」可强制清空内存"
-        case .persona1:
-            spaceHintLabel.text = "分身空间 1：独立持久化容器，支持同网站多号同时在线"
-        case .persona2:
-            spaceHintLabel.text = "分身空间 2：第二套物理隔离存储，Cookie / 缓存互不串号"
         case .incognito:
             spaceHintLabel.text = "无痕隐私空间：纯内存非持久沙盒，点右上角一键彻底销毁"
+        case .custom:
+            if space.id == SpaceProfile.legacyPersona1ID {
+                spaceHintLabel.text = "分身空间 1：独立持久化容器，支持同网站多号同时在线"
+            } else if space.id == SpaceProfile.legacyPersona2ID {
+                spaceHintLabel.text = "分身空间 2：第二套物理隔离存储，Cookie / 缓存互不串号"
+            } else {
+                spaceHintLabel.text = "\(space.displayName)：独立持久化容器，Cookie / 缓存互不串号"
+            }
         }
         collectionView?.reloadData()
     }
 
     @objc private func spaceSegmentChanged() {
         let idx = segmented.selectedSegmentIndex
-        guard idx >= 0 && idx < BrowserSpace.allCases.count else { return }
+        guard idx >= 0 && idx < spaces.count else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        activeSpace = BrowserSpace.allCases[idx]
-        onSwitchSpace?(activeSpace)
+        activeSpaceId = spaces[idx].id
+        onSwitchSpace?(activeSpaceId)
         reloadSpaceTabs()
-        zoomTargetTabId = selectedTabIdProvider?(activeSpace)
+        zoomTargetTabId = selectedTabIdProvider?(activeSpaceId)
     }
 
     @objc private func newTabTapped() {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        onCreateNewTabInSpace?(activeSpace)
+        onCreateNewTabInSpace?(activeSpaceId)
         reloadSpaceTabs()
-        zoomTargetTabId = selectedTabIdProvider?(activeSpace)
+        zoomTargetTabId = selectedTabIdProvider?(activeSpaceId)
         collectionView.layoutIfNeeded()
         dismiss(animated: true)
     }
@@ -1290,9 +1319,9 @@ final class TabSwitcherSheet: UIViewController,
     @objc private func closeUnpinnedTapped() {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         let closableCount = spaceItems.filter { !$0.isPinned && !$0.keepAliveLocked }.count
-        onCloseAllUnpinnedInSpace?(activeSpace)
+        onCloseAllUnpinnedInSpace?(activeSpaceId)
         reloadSpaceTabs()
-        zoomTargetTabId = selectedTabIdProvider?(activeSpace)
+        zoomTargetTabId = selectedTabIdProvider?(activeSpaceId)
         JBToastBanner.show(
             in: view,
             message: closableCount > 0 ? "已清理当前空间 \(closableCount) 个普通标签（已保留固定/锁定）" : "当前空间没有可清理的普通标签",
@@ -1305,7 +1334,7 @@ final class TabSwitcherSheet: UIViewController,
         UINotificationFeedbackGenerator().notificationOccurred(.warning)
         onWipeIncognitoSpace?()
         reloadSpaceTabs()
-        zoomTargetTabId = selectedTabIdProvider?(activeSpace)
+        zoomTargetTabId = selectedTabIdProvider?(activeSpaceId)
         JBToastBanner.show(
             in: view,
             message: "已彻底销毁无痕空间内存沙盒与会话数据",
@@ -1315,7 +1344,7 @@ final class TabSwitcherSheet: UIViewController,
     }
 
     @objc private func doneTapped() {
-        zoomTargetTabId = selectedTabIdProvider?(activeSpace)
+        zoomTargetTabId = selectedTabIdProvider?(activeSpaceId)
         dismiss(animated: true)
     }
 
@@ -1330,7 +1359,7 @@ final class TabSwitcherSheet: UIViewController,
             return UICollectionViewCell()
         }
         let tab = spaceItems[indexPath.item]
-        let selId = selectedTabIdProvider?(activeSpace)
+        let selId = selectedTabIdProvider?(activeSpaceId)
         let isLive = spaceLiveTabIds.contains(tab.id)
         let memMB = isLive ? spaceMemoryMBByTabId[tab.id] : nil
         let snap = snapshotProvider?(tab)
@@ -1345,7 +1374,7 @@ final class TabSwitcherSheet: UIViewController,
             guard let self = self else { return }
             self.onCloseTab?(tab.id)
             self.reloadSpaceTabs()
-            self.zoomTargetTabId = self.selectedTabIdProvider?(self.activeSpace)
+            self.zoomTargetTabId = self.selectedTabIdProvider?(self.activeSpaceId)
         }
         cell.onTapQuickDehydrate = { [weak self] in
             guard let self = self else { return }
@@ -1407,11 +1436,11 @@ final class TabSwitcherSheet: UIViewController,
             }
 
             if !tab.isStartPage {
-                let otherSpaces = BrowserSpace.allCases.filter { $0 != tab.space }
+                let otherSpaces = (self?.spaces ?? SpaceProfile.defaultSpaces()).filter { $0.id != tab.spaceId }
                 let spaceSubActions = otherSpaces.map { targetSpace in
                     UIAction(title: "在「\(targetSpace.displayName)」打开", image: UIImage(systemName: targetSpace.symbolName)) { _ in
-                        self?.onCloneTabToSpace?(tab, targetSpace)
-                        self?.zoomTargetTabId = self?.selectedTabIdProvider?(targetSpace)
+                        self?.onCloneTabToSpace?(tab, targetSpace.id)
+                        self?.zoomTargetTabId = self?.selectedTabIdProvider?(targetSpace.id)
                         self?.dismiss(animated: true)
                     }
                 }
@@ -1422,7 +1451,7 @@ final class TabSwitcherSheet: UIViewController,
                 guard let self = self else { return }
                 self.onCloseTab?(tab.id)
                 self.reloadSpaceTabs()
-                self.zoomTargetTabId = self.selectedTabIdProvider?(self.activeSpace)
+                self.zoomTargetTabId = self.selectedTabIdProvider?(self.activeSpaceId)
             })
             return UIMenu(title: Self.compactMenuTitle(for: tab), children: actions)
         }

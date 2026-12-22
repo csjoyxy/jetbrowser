@@ -17,12 +17,13 @@ final class BrowserSettingsBridgeModel: ObservableObject {
     @Published var isTestingTranslation: Bool = false
 
     var onApplyConfig: ((BrowserConfig) -> Void)?
+    var onSyncWhitelistSiteOverride: ((String, Bool) -> Void)?
     var onLockdownWhitelistChanged: (() -> Void)?
     var onDefaultBrowserChanged: (() -> Void)?
     var onDehydrateAllBackground: (() -> Int)?
     var onDehydrateAllIncludingActive: (() -> Int)?
     var onRunKernelMemoryTrim: ((@escaping (String) -> Void) -> Void)?
-    var onPurgePersonaSpace: ((BrowserSpace) -> Void)?
+    var onPurgePersonaSpace: ((String) -> Void)?
     var onClearStandardCache: (() -> Void)?
 
     var isJetBrowserDefault: Bool {
@@ -139,6 +140,7 @@ final class BrowserSettingsBridgeModel: ObservableObject {
             ov.lockdownMode = JBLockdownPolicy.inherit
             config.siteOverrides[domain] = ov.isDefault ? nil : ov
         }
+        onSyncWhitelistSiteOverride?(domain, true)
         commitChange()
         statusToast = "已将 \(domain) 加入锁定模式例外白名单（正在后台同步安全模式数据库…）"
 
@@ -173,6 +175,7 @@ final class BrowserSettingsBridgeModel: ObservableObject {
                 ov.lockdownMode = JBLockdownPolicy.inherit
                 config.siteOverrides[key] = ov.isDefault ? nil : ov
             }
+            onSyncWhitelistSiteOverride?(key, false)
         }
         commitChange()
         statusToast = "已将 \(target) 移出白名单（恢复默认锁定模式防护）"
@@ -229,7 +232,6 @@ final class BrowserSettingsBridgeModel: ObservableObject {
     func commitChange() {
         debouncedTextCommitWorkItem?.cancel()
         debouncedTextCommitWorkItem = nil
-        config.save()
         processExemptActive = (JBLockdownPolicy.normalizeGlobal(config.lockdownGlobalPolicy) == JBLockdownPolicy.exempt)
         whitelistedDomains = Self.mergedDomains(system: cachedSystemDomains, custom: config.effectiveCustomWhitelist)
         onApplyConfig?(config)
@@ -240,7 +242,6 @@ final class BrowserSettingsBridgeModel: ObservableObject {
         let work = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
             self.debouncedTextCommitWorkItem = nil
-            self.config.save()
             self.onApplyConfig?(self.config)
         }
         debouncedTextCommitWorkItem = work
@@ -251,7 +252,6 @@ final class BrowserSettingsBridgeModel: ObservableObject {
         guard let work = debouncedTextCommitWorkItem else { return }
         work.cancel()
         debouncedTextCommitWorkItem = nil
-        config.save()
         onApplyConfig?(config)
     }
 
@@ -1000,13 +1000,11 @@ private struct StorageAndDiagnosticsSettingsView: View {
             }
 
             Section(header: Text("多空间数据隔离与缓存清理")) {
-                Button("清空「分身空间 1」登录态与缓存", role: .destructive) {
-                    model.onPurgePersonaSpace?(.persona1)
-                    model.statusToast = "分身空间 1 数据已清空"
-                }
-                Button("清空「分身空间 2」登录态与缓存", role: .destructive) {
-                    model.onPurgePersonaSpace?(.persona2)
-                    model.statusToast = "分身空间 2 数据已清空"
+                ForEach(model.config.customSpaces) { space in
+                    Button("清空「\(space.displayName)」登录态与缓存", role: .destructive) {
+                        model.onPurgePersonaSpace?(space.id)
+                        model.statusToast = "\(space.displayName) 数据已清空"
+                    }
                 }
                 Button("清理默认空间网页缓存（保留 Cookie 登录态）") {
                     model.onClearStandardCache?()

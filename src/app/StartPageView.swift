@@ -32,7 +32,7 @@ final class StartPageView: UIView {
     private let recentListStack = UIStackView()
     private let syncStatusLabel = UILabel()
 
-    private var currentSpace: BrowserSpace = .standard
+    private var currentSpace: SpaceProfile = SpaceProfile.standardDefault()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -375,7 +375,7 @@ final class StartPageView: UIView {
         return row
     }
 
-    func updateSpace(_ space: BrowserSpace) {
+    func updateSpace(_ space: SpaceProfile) {
         currentSpace = space
         var cfg = spaceChip.configuration ?? .tinted()
         cfg.title = space.displayName

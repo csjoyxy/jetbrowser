@@ -75,7 +75,7 @@ final class BottomBarView: UIView {
     private var didTriggerSwipeInGesture: Bool = false
     private struct RenderedBarState: Equatable {
         let urlString: String
-        let space: BrowserSpace
+        let space: SpaceProfile
         let canGoBack: Bool
         let canGoForward: Bool
         let isLoading: Bool
@@ -528,7 +528,7 @@ final class BottomBarView: UIView {
 
     func updateState(
         urlString: String,
-        space: BrowserSpace,
+        space: SpaceProfile,
         canGoBack: Bool,
         canGoForward: Bool,
         isLoading: Bool,

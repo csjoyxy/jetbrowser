@@ -1493,6 +1493,7 @@ struct BookmarkHubSheetView: View {
     @State private var items: [BookmarkNode] = []
     @State private var syncSettings: GitHubSyncSettings = BookmarkSyncEngine.shared.syncSettings
     @State private var isSyncing: Bool = BookmarkSyncEngine.shared.isSyncing
+    @State private var keychainNotice: String = ""
     @State private var isImportingSafari: Bool = false
     @State private var bannerMessage: String = ""
 
@@ -1681,6 +1682,12 @@ struct BookmarkHubSheetView: View {
                             .multilineTextAlignment(.trailing)
                     }
 
+                    if !keychainNotice.isEmpty {
+                        Text(keychainNotice)
+                            .font(.system(size: 12))
+                            .foregroundColor(.orange)
+                    }
+
                     Button(action: triggerManualSync) {
                         HStack {
                             Image(systemName: "arrow.triangle.2.circlepath")
@@ -1729,9 +1736,23 @@ struct BookmarkHubSheetView: View {
     }
 
     private func refreshList() {
+        BookmarkSyncEngine.shared.retryPendingTokenOperationsIfNeeded()
         items = BookmarkSyncEngine.shared.children(of: currentFolderId)
         syncSettings = BookmarkSyncEngine.shared.syncSettings
         isSyncing = BookmarkSyncEngine.shared.isSyncing
+        updateKeychainNotice()
+    }
+
+    private func updateKeychainNotice() {
+        let engine = BookmarkSyncEngine.shared
+        if engine.tokenMigrationPending {
+            let codeText = engine.lastKeychainErrorStatus.map { " (OSStatus \($0))" } ?? ""
+            keychainNotice = "Keychain 迁移暂未完成\(codeText)，原配置已保留，将在下次同步或重进页面时自动重试。"
+        } else if let status = engine.lastKeychainErrorStatus {
+            keychainNotice = "Keychain 访问异常 (OSStatus \(status))，原配置已保留，可稍后重试同步或重新保存 Token。"
+        } else {
+            keychainNotice = ""
+        }
     }
 
     private func enterFolder(_ folder: BookmarkNode) {
@@ -1749,6 +1770,7 @@ struct BookmarkHubSheetView: View {
 
     private func persistSyncSettings() {
         BookmarkSyncEngine.shared.updateSyncSettings(syncSettings)
+        updateKeychainNotice()
     }
 
     private func triggerManualSync() {

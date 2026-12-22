@@ -55,6 +55,14 @@ enum JBStoragePaths {
         (effectiveDir() as NSString).appendingPathComponent("bookmarks.json")
     }
 
+    static var githubSyncSettingsPath: String {
+        (effectiveDir() as NSString).appendingPathComponent("github_sync.json")
+    }
+
+    static var bookmarkSyncBasePath: String {
+        (effectiveDir() as NSString).appendingPathComponent("bookmark_sync_base.json")
+    }
+
     static var historyPath: String {
         (effectiveDir() as NSString).appendingPathComponent("history.json")
     }

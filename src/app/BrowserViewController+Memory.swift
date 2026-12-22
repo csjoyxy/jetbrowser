@@ -1404,19 +1404,79 @@ extension BrowserViewController {
         return true
     }
 
+    private static let memWarningRecentNormalGraceSeconds: TimeInterval = 120.0
+    private static let memWarningRecentNormalMaxMB: Int = 250
+
+    private struct MemoryWarningTier1Candidate {
+        let tabId: String
+        let host: String
+        let rawSince: TimeInterval
+        let offscreenSec: TimeInterval
+        let tabMB: Int
+        let isClockRollback: Bool
+    }
+
     @objc private func handleMemoryWarning() {
         let activeId = currentTab?.id
-        // Tier 1: Sort background non-pinned, non-locked live tabs oldest-first (LRU eviction)
-        let candidates = config.tabs
-            .filter { $0.id != activeId && !$0.isPinned && !$0.keepAliveLocked && webViews[$0.id] != nil }
-            .sorted { $0.lastActiveAt < $1.lastActiveAt }
+        let now = Date().timeIntervalSince1970
+        let recentFallbackThresholdMB = max(900, config.maxWebContentMB + 400)
+
+        // Tier 1: Collect offscreen normal live tabs (exclude active, pinned, keepAliveLocked, start pages)
+        let tier1Candidates: [MemoryWarningTier1Candidate] = config.tabs.compactMap { tab in
+            guard tab.id != activeId,
+                  !tab.isPinned,
+                  !tab.keepAliveLocked,
+                  !tab.isStartPage,
+                  let wv = webViews[tab.id] else {
+                return nil
+            }
+            let rawSince = tabOffscreenSinceByTabId[tab.id] ?? tab.lastActiveAt
+            let isClockRollback = (rawSince > now + 60.0)
+            let offscreenSec = isClockRollback ? 0.0 : max(0.0, now - rawSince)
+            let tabMB = webContentFootprintMB(forTabId: tab.id)
+            let rawHost = JBURLHelper.hostKey(wv.url?.absoluteString ?? tab.urlString)
+            return MemoryWarningTier1Candidate(
+                tabId: tab.id,
+                host: rawHost.isEmpty ? "-" : rawHost,
+                rawSince: rawSince,
+                offscreenSec: offscreenSec,
+                tabMB: tabMB,
+                isClockRollback: isClockRollback
+            )
+        }
+
+        // MRU-1 grace selection: pick the single most-recently-left Tier 1 normal tab (rawSince desc, tabMB asc)
+        let mruFirst = tier1Candidates.sorted { lhs, rhs in
+            if lhs.rawSince != rhs.rawSince { return lhs.rawSince > rhs.rawSince }
+            if lhs.tabMB != rhs.tabMB { return lhs.tabMB < rhs.tabMB }
+            return lhs.tabId < rhs.tabId
+        }.first
+
+        let gracedRecentCandidate: MemoryWarningTier1Candidate? = {
+            guard let top = mruFirst,
+                  !top.isClockRollback,
+                  top.offscreenSec < BrowserViewController.memWarningRecentNormalGraceSeconds,
+                  top.tabMB > 0,
+                  top.tabMB < BrowserViewController.memWarningRecentNormalMaxMB else {
+                return nil
+            }
+            return top
+        }()
+
+        // Phase 1A: Evict all older normal tabs first (oldest rawSince first)
+        let olderNormalCandidates = tier1Candidates
+            .filter { $0.tabId != gracedRecentCandidate?.tabId }
+            .sorted { lhs, rhs in
+                if lhs.rawSince != rhs.rawSince { return lhs.rawSince < rhs.rawSince }
+                return lhs.tabId < rhs.tabId
+            }
 
         var count = 0
         var pinnedCount = 0
         var victimPIDs: [NSNumber] = []
-        for c in candidates {
+        for c in olderNormalCandidates {
             if dehydrateTabInternal(
-                id: c.id,
+                id: c.tabId,
                 reason: "memory_warning_lru",
                 allowActive: false,
                 deferSave: true,
@@ -1425,6 +1485,29 @@ extension BrowserViewController {
             ) {
                 count += 1
             }
+        }
+
+        // Phase 1B: Check remaining footprint after older tabs are destroyed; evict MRU-1 only if still above fallback line
+        let recentNormalStatus: String
+        if let graced = gracedRecentCandidate {
+            let totalAfterOlder = currentTotalFootprintMB()
+            if totalAfterOlder > recentFallbackThresholdMB {
+                if dehydrateTabInternal(
+                    id: graced.tabId,
+                    reason: "memory_warning_recent_fallback",
+                    allowActive: false,
+                    deferSave: true,
+                    deferRenderActive: true,
+                    collectedVictimPIDs: &victimPIDs
+                ) {
+                    count += 1
+                }
+                recentNormalStatus = "evicted_fallback(\(graced.host),\(Int(graced.offscreenSec))s,\(graced.tabMB)M,total=\(totalAfterOlder)M>\(recentFallbackThresholdMB)M)"
+            } else {
+                recentNormalStatus = "kept(\(graced.host),\(Int(graced.offscreenSec))s,\(graced.tabMB)M,total=\(totalAfterOlder)M<=\(recentFallbackThresholdMB)M)"
+            }
+        } else {
+            recentNormalStatus = "none"
         }
 
         // Tier 2: Fallback eviction for heavy pinned background tabs (still respecting explicit keepAliveLocked)
@@ -1499,7 +1582,7 @@ extension BrowserViewController {
         }()
         JBLog(
             "MEMORY",
-            "System didReceiveMemoryWarning -> dehydrated \(count) background tabs\(tier2Suffix)\(trimSuffix) (active=\(logActiveHost) appMB=\(appMBText) activeWebMB=\(activeWebMBText) webTotalMB=\(postSnap.webContentTotalMB) allTotalMB=\(postSnap.totalFootprintMB) liveWV=\(postSnap.liveWVCount) lockedLive=\(postSnap.lockedLiveCount)\(bgMaxSuffix))"
+            "System didReceiveMemoryWarning -> dehydrated \(count) background tabs\(tier2Suffix)\(trimSuffix) (active=\(logActiveHost) appMB=\(appMBText) activeWebMB=\(activeWebMBText) webTotalMB=\(postSnap.webContentTotalMB) allTotalMB=\(postSnap.totalFootprintMB) liveWV=\(postSnap.liveWVCount) lockedLive=\(postSnap.lockedLiveCount)\(bgMaxSuffix)) recentNormal=\(recentNormalStatus)"
         )
     }
 

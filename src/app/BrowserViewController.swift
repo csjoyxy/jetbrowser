@@ -2794,6 +2794,12 @@ final class BrowserViewController: UIViewController,
         config.save()
 
         let sheet = TabSwitcherSheet(spaces: config.effectiveSpaces, initialSpaceId: config.activeSpaceId)
+        sheet.spacesProvider = { [weak self] in
+            self?.config.effectiveSpaces ?? SpaceProfile.defaultSpaces()
+        }
+        sheet.canCreateCustomSpaceProvider = { [weak self] in
+            self?.config.canCreateCustomSpace ?? false
+        }
         sheet.tabsProvider = { [weak self] spaceId in
             self?.tabs(in: spaceId) ?? []
         }
@@ -2931,6 +2937,15 @@ final class BrowserViewController: UIViewController,
         }
         sheet.onCloneTabToSpace = { [weak self] tab, targetSpaceId in
             self?.createNewTab(in: targetSpaceId, urlString: tab.urlString, selectImmediately: true)
+        }
+        sheet.onCreateCustomSpace = { [weak self] name in
+            self?.createCustomSpace(name: name, symbolName: nil)
+        }
+        sheet.onRenameCustomSpace = { [weak self] spaceId, name in
+            self?.renameCustomSpace(spaceId: spaceId, name: name, symbolName: nil)
+        }
+        sheet.onDeleteCustomSpace = { [weak self] spaceId in
+            self?.deleteCustomSpace(spaceId: spaceId) ?? false
         }
 
         present(sheet, animated: true)
@@ -3380,8 +3395,42 @@ final class BrowserViewController: UIViewController,
             guard let self = self else { return }
             self.runManualSettingsKernelMemoryTrim(completion: done)
         }
+        let syncSpaceStateToModel: () -> Void = { [weak self, weak model] in
+            guard let self = self, let model = model else { return }
+            model.config.spaces = self.config.effectiveSpaces
+            model.config.activeSpaceId = self.config.activeSpaceId
+            model.config.pendingPurgeSpaceUUIDs = self.config.pendingPurgeSpaceUUIDs
+        }
+        model.tabCountForSpace = { [weak self] spaceId in
+            self?.tabs(in: spaceId).count ?? 0
+        }
+        model.onCreateCustomSpace = { [weak self] name, symbolName in
+            guard let self = self else { return nil }
+            let created = self.createCustomSpace(name: name, symbolName: symbolName)
+            if created != nil {
+                syncSpaceStateToModel()
+            }
+            return created
+        }
+        model.onRenameCustomSpace = { [weak self] spaceId, name, symbolName in
+            guard let self = self else { return nil }
+            let updated = self.renameCustomSpace(spaceId: spaceId, name: name, symbolName: symbolName)
+            if updated != nil {
+                syncSpaceStateToModel()
+            }
+            return updated
+        }
+        model.onDeleteCustomSpace = { [weak self] spaceId in
+            guard let self = self else { return false }
+            let ok = self.deleteCustomSpace(spaceId: spaceId)
+            if ok {
+                syncSpaceStateToModel()
+            }
+            return ok
+        }
         model.onPurgePersonaSpace = { [weak self] spaceId in
             self?.purgeCustomSpaceData(spaceId: spaceId, deleteSpace: false)
+            syncSpaceStateToModel()
         }
         model.onClearStandardCache = { [weak self] in
             guard let self = self else { return }
@@ -3415,6 +3464,49 @@ final class BrowserViewController: UIViewController,
             }
         ))
         present(hostVC, animated: true)
+    }
+
+    @discardableResult
+    func createCustomSpace(name: String, symbolName: String? = nil) -> SpaceProfile? {
+        guard let profile = config.createCustomSpace(name: name, symbolName: symbolName) else {
+            return nil
+        }
+        config.save(immediate: true)
+        JBLog(
+            "SPACE",
+            "Created custom space id=\(profile.id) name=\(profile.displayName) uuid=\(profile.isolatedUUIDString ?? "-") customCount=\(config.customSpaces.count)"
+        )
+        if currentTab?.isStartPage == true {
+            startPageView.updateSpace(config.activeSpaceProfile)
+        }
+        refreshAddressBarState()
+        return profile
+    }
+
+    @discardableResult
+    func renameCustomSpace(spaceId: String, name: String, symbolName: String? = nil) -> SpaceProfile? {
+        guard let profile = config.renameCustomSpace(id: spaceId, name: name, symbolName: symbolName) else {
+            return nil
+        }
+        config.save(immediate: true)
+        JBLog("SPACE", "Renamed custom space id=\(profile.id) name=\(profile.displayName)")
+        if config.activeSpaceId == profile.id {
+            startPageView.updateSpace(profile)
+            refreshAddressBarState()
+        }
+        return profile
+    }
+
+    @discardableResult
+    func deleteCustomSpace(spaceId: String) -> Bool {
+        guard let profile = config.spaceProfile(for: spaceId),
+              profile.isDeletable,
+              let uuid = SpaceProfile.normalizedValidUUIDString(profile.isolatedUUIDString) else {
+            return false
+        }
+        purgeCustomSpaceData(spaceId: spaceId, deleteSpace: true)
+        JBLog("SPACE", "Deleted custom space id=\(profile.id) name=\(profile.displayName) uuid=\(uuid)")
+        return true
     }
 
     func purgeCustomSpaceData(spaceId: String, deleteSpace: Bool) {
@@ -3465,16 +3557,15 @@ final class BrowserViewController: UIViewController,
         clearStoreKnownCookieState(for: spaceId, store: removedStore)
 
         if deleteSpace {
-            if var list = config.spaces {
-                list.removeAll { $0.id == spaceId }
-                config.spaces = list
-            }
+            var list = config.effectiveSpaces
+            list.removeAll { $0.id == spaceId }
+            config.spaces = list
             if config.activeSpaceId == spaceId {
                 config.activeSpaceId = SpaceProfile.standardID
             }
+            config.enqueuePendingPurgeUUID(uuid)
         }
 
-        config.enqueuePendingPurgeUUID(uuid)
         if deleteSpace {
             ensureValidSelection(in: config.activeSpaceId)
         } else {
@@ -3490,7 +3581,7 @@ final class BrowserViewController: UIViewController,
             let detailStr = detail ?? "-"
             JBLog("SPACE", "Purge isolated store uuid=\(uuid) ok=\(succeeded) detail=\(detailStr)")
             guard let self = self else { return }
-            if succeeded {
+            if deleteSpace && succeeded {
                 self.config.removePendingPurgeUUID(uuid)
                 self.config.save()
             }

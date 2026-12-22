@@ -828,6 +828,145 @@ private final class SafariTabZoomAnimator: NSObject, UIViewControllerAnimatedTra
     }
 }
 
+// MARK: - Horizontal Scrollable Space Capsule Pill (iOS 15.0+ UIKit)
+
+private final class SpaceCapsulePillView: UIControl, UIContextMenuInteractionDelegate {
+    let space: SpaceProfile
+    private var role: JBGlassPalette.SemanticRole
+    private var isSelectedPill: Bool
+
+    var onSelect: ((SpaceProfile) -> Void)?
+    var onRequestRename: ((SpaceProfile) -> Void)?
+    var onRequestDelete: ((SpaceProfile) -> Void)?
+
+    private let iconView = UIImageView()
+    private let titleLabel = UILabel()
+
+    init(space: SpaceProfile, role: JBGlassPalette.SemanticRole, isSelected: Bool) {
+        self.space = space
+        self.role = role
+        self.isSelectedPill = isSelected
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        layer.cornerRadius = 16
+        layer.cornerCurve = .continuous
+        clipsToBounds = true
+
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.contentMode = .scaleAspectFit
+        let symCfg = UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        iconView.image = UIImage(systemName: space.symbolName, withConfiguration: symCfg)
+            ?? UIImage(systemName: SpaceProfile.defaultCustomSymbolName, withConfiguration: symCfg)
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.text = space.isStandard ? "默认" : (space.isIncognito ? "无痕" : space.displayName)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let stack = UIStackView(arrangedSubviews: [iconView, titleLabel])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.axis = .horizontal
+        stack.alignment = .center
+        stack.spacing = 5
+        stack.isUserInteractionEnabled = false
+        addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 32),
+            widthAnchor.constraint(lessThanOrEqualToConstant: 180),
+            iconView.widthAnchor.constraint(equalToConstant: 14),
+            iconView.heightAnchor.constraint(equalToConstant: 14),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 11),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -11),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+
+        addTarget(self, action: #selector(handleTap), for: .touchUpInside)
+        if space.isCustom {
+            let interaction = UIContextMenuInteraction(delegate: self)
+            addInteraction(interaction)
+        }
+        applyVisualState()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func update(role: JBGlassPalette.SemanticRole, isSelected: Bool) {
+        self.role = role
+        self.isSelectedPill = isSelected
+        applyVisualState()
+    }
+
+    private func applyVisualState() {
+        let isDark = (traitCollection.userInterfaceStyle == .dark)
+        if isSelectedPill {
+            let accentFg = JBGlassPalette.foreground(for: role)
+            backgroundColor = JBGlassPalette.pillBackground(for: role)
+            layer.borderWidth = 1.2
+            layer.borderColor = accentFg.withAlphaComponent(isDark ? 0.55 : 0.45).cgColor
+            iconView.tintColor = accentFg
+            titleLabel.textColor = accentFg
+            titleLabel.font = .systemFont(ofSize: 13, weight: .bold)
+        } else {
+            backgroundColor = UIColor.secondarySystemFill.withAlphaComponent(isDark ? 0.72 : 0.82)
+            layer.borderWidth = 1.0 / UIScreen.main.scale
+            layer.borderColor = UIColor.separator.withAlphaComponent(isDark ? 0.35 : 0.25).cgColor
+            iconView.tintColor = .secondaryLabel
+            titleLabel.textColor = .secondaryLabel
+            titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        }
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        applyVisualState()
+    }
+
+    override var isHighlighted: Bool {
+        didSet {
+            UIView.animate(withDuration: 0.12) {
+                self.transform = self.isHighlighted
+                    ? CGAffineTransform(scaleX: 0.96, y: 0.96)
+                    : .identity
+                self.alpha = self.isHighlighted ? 0.85 : 1.0
+            }
+        }
+    }
+
+    @objc private func handleTap() {
+        onSelect?(space)
+    }
+
+    func contextMenuInteraction(
+        _ interaction: UIContextMenuInteraction,
+        configurationForMenuAtLocation location: CGPoint
+    ) -> UIContextMenuConfiguration? {
+        guard space.isCustom else { return nil }
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+            guard let self = self else { return UIMenu(title: "", children: []) }
+            let renameAction = UIAction(title: "重命名分身", image: UIImage(systemName: "pencil")) { [weak self] _ in
+                guard let self = self else { return }
+                DispatchQueue.main.async {
+                    self.onRequestRename?(self.space)
+                }
+            }
+            let deleteAction = UIAction(
+                title: "删除分身",
+                image: UIImage(systemName: "trash"),
+                attributes: .destructive
+            ) { [weak self] _ in
+                guard let self = self else { return }
+                DispatchQueue.main.async {
+                    self.onRequestDelete?(self.space)
+                }
+            }
+            return UIMenu(title: self.space.displayName, children: [renameAction, deleteAction])
+        }
+    }
+}
+
 // MARK: - Multi-Space & Incognito Safari-Style Preview Tab Switcher
 
 final class TabSwitcherSheet: UIViewController,
@@ -835,6 +974,8 @@ final class TabSwitcherSheet: UIViewController,
     UICollectionViewDelegateFlowLayout,
     UIViewControllerTransitioningDelegate
 {
+    var spacesProvider: (() -> [SpaceProfile])?
+    var canCreateCustomSpaceProvider: (() -> Bool)?
     var tabsProvider: ((String) -> [TabItem])?
     var selectedTabIdProvider: ((String) -> String?)?
     var isTabLiveProvider: ((String) -> Bool)?
@@ -855,8 +996,11 @@ final class TabSwitcherSheet: UIViewController,
     var onWipeIncognitoSpace: (() -> Void)?
     var onCreateNewTabInSpace: ((String) -> Void)?
     var onCloneTabToSpace: ((TabItem, String) -> Void)?
+    var onCreateCustomSpace: ((String) -> SpaceProfile?)?
+    var onRenameCustomSpace: ((String, String) -> SpaceProfile?)?
+    var onDeleteCustomSpace: ((String) -> Bool)?
 
-    private let spaces: [SpaceProfile]
+    private var spaces: [SpaceProfile]
     private var activeSpaceId: String
     private var activeSpace: SpaceProfile {
         spaces.first(where: { $0.id == activeSpaceId }) ?? spaces.first ?? SpaceProfile.standardDefault()
@@ -871,7 +1015,11 @@ final class TabSwitcherSheet: UIViewController,
     private let spaceAvatar = JBSquircleAvatarView(frame: .zero)
     private let countBadgeView = UIView()
     private let countBadgeLabel = UILabel()
-    private let segmented: UISegmentedControl
+    private let spaceScrollView = UIScrollView()
+    private let spaceStackView = UIStackView()
+    private var spacePillViews: [SpaceCapsulePillView] = []
+    private var addSpacePillButton: UIButton?
+    private var didInitialSpaceBarScroll = false
     private let spaceHintLabel = UILabel()
     private var wipeIncognitoPill: TabDockActionPill!
     private var collectionView: UICollectionView!
@@ -888,7 +1036,6 @@ final class TabSwitcherSheet: UIViewController,
         self.activeSpaceId = resolvedSpaces.contains(where: { $0.id == initialSpaceId })
             ? initialSpaceId
             : (resolvedSpaces.first?.id ?? SpaceProfile.standardID)
-        self.segmented = UISegmentedControl(items: resolvedSpaces.map { $0.shortTitle })
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .overFullScreen
         transitioningDelegate = self
@@ -929,6 +1076,11 @@ final class TabSwitcherSheet: UIViewController,
                 roundedRect: dockShadowWrap.bounds,
                 cornerRadius: 29
             ).cgPath
+        }
+
+        if !didInitialSpaceBarScroll && spaceScrollView.bounds.width > 0 {
+            didInitialSpaceBarScroll = true
+            scrollActiveSpacePillIntoView(animated: false)
         }
     }
 
@@ -1071,12 +1223,29 @@ final class TabSwitcherSheet: UIViewController,
         ])
         headerStack.addArrangedSubview(topBar)
 
-        // 2. Segmented Space Switcher + Caption
-        if let idx = spaces.firstIndex(where: { $0.id == activeSpaceId }) {
-            segmented.selectedSegmentIndex = idx
-        }
-        segmented.addTarget(self, action: #selector(spaceSegmentChanged), for: .valueChanged)
-        headerStack.addArrangedSubview(segmented)
+        // 2. Horizontal Scrollable Space Capsule Bar + Caption (supports up to 14 dynamic spaces cleanly)
+        spaceScrollView.translatesAutoresizingMaskIntoConstraints = false
+        spaceScrollView.showsHorizontalScrollIndicator = false
+        spaceScrollView.showsVerticalScrollIndicator = false
+        spaceScrollView.alwaysBounceHorizontal = true
+        spaceScrollView.clipsToBounds = true
+
+        spaceStackView.translatesAutoresizingMaskIntoConstraints = false
+        spaceStackView.axis = .horizontal
+        spaceStackView.alignment = .center
+        spaceStackView.spacing = 8
+        spaceScrollView.addSubview(spaceStackView)
+
+        NSLayoutConstraint.activate([
+            spaceScrollView.heightAnchor.constraint(equalToConstant: 36),
+            spaceStackView.leadingAnchor.constraint(equalTo: spaceScrollView.contentLayoutGuide.leadingAnchor),
+            spaceStackView.trailingAnchor.constraint(equalTo: spaceScrollView.contentLayoutGuide.trailingAnchor),
+            spaceStackView.topAnchor.constraint(equalTo: spaceScrollView.contentLayoutGuide.topAnchor),
+            spaceStackView.bottomAnchor.constraint(equalTo: spaceScrollView.contentLayoutGuide.bottomAnchor),
+            spaceStackView.heightAnchor.constraint(equalTo: spaceScrollView.frameLayoutGuide.heightAnchor)
+        ])
+        rebuildSpacePills()
+        headerStack.addArrangedSubview(spaceScrollView)
 
         spaceHintLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
         spaceHintLabel.textColor = .secondaryLabel
@@ -1196,31 +1365,33 @@ final class TabSwitcherSheet: UIViewController,
         dockBlurView.layer.borderColor = UIColor.white.withAlphaComponent(isDark ? 0.18 : 0.78).cgColor
     }
 
-    private func updateSpaceThemeChrome() {
-        let isDark = (traitCollection.userInterfaceStyle == .dark)
-        let role: JBGlassPalette.SemanticRole
-        let topGrad: UIColor
-        let botGrad: UIColor
-
-        let space = activeSpace
+    private func spaceThemeSpec(for space: SpaceProfile) -> (role: JBGlassPalette.SemanticRole, topGrad: UIColor, botGrad: UIColor) {
         switch space.kind {
         case .standard:
-            role = .cobalt
-            topGrad = UIColor(red: 0.16, green: 0.50, blue: 0.98, alpha: 1.0)
-            botGrad = UIColor(red: 0.12, green: 0.34, blue: 0.88, alpha: 1.0)
+            return (
+                .cobalt,
+                UIColor(red: 0.16, green: 0.50, blue: 0.98, alpha: 1.0),
+                UIColor(red: 0.12, green: 0.34, blue: 0.88, alpha: 1.0)
+            )
         case .incognito:
-            role = .purple
-            topGrad = UIColor(red: 0.58, green: 0.29, blue: 0.96, alpha: 1.0)
-            botGrad = UIColor(red: 0.40, green: 0.16, blue: 0.84, alpha: 1.0)
+            return (
+                .purple,
+                UIColor(red: 0.58, green: 0.29, blue: 0.96, alpha: 1.0),
+                UIColor(red: 0.40, green: 0.16, blue: 0.84, alpha: 1.0)
+            )
         case .custom:
             if space.id == SpaceProfile.legacyPersona1ID {
-                role = .teal
-                topGrad = UIColor(red: 0.08, green: 0.68, blue: 0.68, alpha: 1.0)
-                botGrad = UIColor(red: 0.06, green: 0.46, blue: 0.72, alpha: 1.0)
+                return (
+                    .teal,
+                    UIColor(red: 0.08, green: 0.68, blue: 0.68, alpha: 1.0),
+                    UIColor(red: 0.06, green: 0.46, blue: 0.72, alpha: 1.0)
+                )
             } else if space.id == SpaceProfile.legacyPersona2ID {
-                role = .indigo
-                topGrad = UIColor(red: 0.38, green: 0.36, blue: 0.95, alpha: 1.0)
-                botGrad = UIColor(red: 0.25, green: 0.22, blue: 0.82, alpha: 1.0)
+                return (
+                    .indigo,
+                    UIColor(red: 0.38, green: 0.36, blue: 0.95, alpha: 1.0),
+                    UIColor(red: 0.25, green: 0.22, blue: 0.82, alpha: 1.0)
+                )
             } else {
                 let customIndex = spaces.filter { $0.isCustom }.firstIndex(where: { $0.id == space.id }) ?? 0
                 let palette: [(JBGlassPalette.SemanticRole, UIColor, UIColor)] = [
@@ -1229,12 +1400,94 @@ final class TabSwitcherSheet: UIViewController,
                     (.emerald, UIColor(red: 0.10, green: 0.68, blue: 0.45, alpha: 1.0), UIColor(red: 0.05, green: 0.48, blue: 0.36, alpha: 1.0)),
                     (.amber, UIColor(red: 0.95, green: 0.58, blue: 0.14, alpha: 1.0), UIColor(red: 0.84, green: 0.38, blue: 0.10, alpha: 1.0))
                 ]
-                let picked = palette[customIndex % palette.count]
-                role = picked.0
-                topGrad = picked.1
-                botGrad = picked.2
+                return palette[customIndex % palette.count]
             }
         }
+    }
+
+    private func rebuildSpacePills() {
+        for arranged in spaceStackView.arrangedSubviews {
+            spaceStackView.removeArrangedSubview(arranged)
+            arranged.removeFromSuperview()
+        }
+        spacePillViews.removeAll()
+
+        for space in spaces {
+            let role = spaceThemeSpec(for: space).role
+            let pill = SpaceCapsulePillView(space: space, role: role, isSelected: space.id == activeSpaceId)
+            pill.onSelect = { [weak self] selected in
+                self?.handleSelectSpacePill(selected)
+            }
+            pill.onRequestRename = { [weak self] target in
+                self?.presentRenameSpaceAlert(for: target)
+            }
+            pill.onRequestDelete = { [weak self] target in
+                self?.presentDeleteSpaceConfirm(for: target)
+            }
+            spacePillViews.append(pill)
+            spaceStackView.addArrangedSubview(pill)
+        }
+
+        let canCreate = canCreateCustomSpaceProvider?() ?? (spaces.filter { $0.isCustom }.count < SpaceProfile.maxCustomSpaces)
+        let addBtn = UIButton(type: .system)
+        addBtn.translatesAutoresizingMaskIntoConstraints = false
+        let symCfg = UIImage.SymbolConfiguration(pointSize: 13, weight: .bold)
+        addBtn.setImage(UIImage(systemName: "plus", withConfiguration: symCfg), for: .normal)
+        addBtn.tintColor = canCreate ? .label : .tertiaryLabel
+        addBtn.backgroundColor = UIColor.secondarySystemFill.withAlphaComponent(canCreate ? 0.88 : 0.45)
+        addBtn.layer.cornerRadius = 16
+        addBtn.layer.cornerCurve = .continuous
+        addBtn.layer.borderWidth = 1.0 / UIScreen.main.scale
+        addBtn.layer.borderColor = UIColor.separator.withAlphaComponent(0.32).cgColor
+        addBtn.accessibilityLabel = "新建自定义分身"
+        addBtn.addTarget(self, action: #selector(addSpacePillTapped), for: .touchUpInside)
+        NSLayoutConstraint.activate([
+            addBtn.widthAnchor.constraint(equalToConstant: 32),
+            addBtn.heightAnchor.constraint(equalToConstant: 32)
+        ])
+        addSpacePillButton = addBtn
+        spaceStackView.addArrangedSubview(addBtn)
+    }
+
+    private func updateSpacePillSelectionStates() {
+        for pill in spacePillViews {
+            let role = spaceThemeSpec(for: pill.space).role
+            pill.update(role: role, isSelected: pill.space.id == activeSpaceId)
+        }
+    }
+
+    private func scrollActiveSpacePillIntoView(animated: Bool) {
+        spaceScrollView.layoutIfNeeded()
+        guard let pill = spacePillViews.first(where: { $0.space.id == activeSpaceId }) else { return }
+        let targetRect = pill.frame.insetBy(dx: -16, dy: 0)
+        spaceScrollView.scrollRectToVisible(targetRect, animated: animated)
+    }
+
+    private func refreshSpacesFromHost(targetSpaceId: String? = nil, notifyHostSwitch: Bool = false, animatedScroll: Bool = true) {
+        if let latest = spacesProvider?(), !latest.isEmpty {
+            spaces = latest
+        }
+        if let wanted = targetSpaceId, spaces.contains(where: { $0.id == wanted }) {
+            activeSpaceId = wanted
+        } else if !spaces.contains(where: { $0.id == activeSpaceId }) {
+            activeSpaceId = spaces.first?.id ?? SpaceProfile.standardID
+        }
+        rebuildSpacePills()
+        if notifyHostSwitch {
+            onSwitchSpace?(activeSpaceId)
+        }
+        reloadSpaceTabs()
+        zoomTargetTabId = selectedTabIdProvider?(activeSpaceId)
+        scrollActiveSpacePillIntoView(animated: animatedScroll)
+    }
+
+    private func updateSpaceThemeChrome() {
+        let isDark = (traitCollection.userInterfaceStyle == .dark)
+        let space = activeSpace
+        let theme = spaceThemeSpec(for: space)
+        let role = theme.role
+        let topGrad = theme.topGrad
+        let botGrad = theme.botGrad
 
         spaceAvatar.configureWithSymbol(space.symbolName, topColor: topGrad, bottomColor: botGrad, pointSize: 14)
         countBadgeView.backgroundColor = JBGlassPalette.pillBackground(for: role)
@@ -1247,6 +1500,7 @@ final class TabSwitcherSheet: UIViewController,
         ]
 
         newTabPill?.applyStyle(.primaryAccent(isIncognito: space.isIncognito))
+        updateSpacePillSelectionStates()
     }
 
     func reloadSpaceTabs() {
@@ -1280,25 +1534,143 @@ final class TabSwitcherSheet: UIViewController,
         case .incognito:
             spaceHintLabel.text = "无痕隐私空间：纯内存非持久沙盒，点右上角一键彻底销毁"
         case .custom:
-            if space.id == SpaceProfile.legacyPersona1ID {
-                spaceHintLabel.text = "分身空间 1：独立持久化容器，支持同网站多号同时在线"
-            } else if space.id == SpaceProfile.legacyPersona2ID {
-                spaceHintLabel.text = "分身空间 2：第二套物理隔离存储，Cookie / 缓存互不串号"
+            if space.id == SpaceProfile.legacyPersona1ID && space.displayName == "分身空间 1" {
+                spaceHintLabel.text = "分身空间 1：独立持久化容器，长按分身胶囊可重命名或删除"
+            } else if space.id == SpaceProfile.legacyPersona2ID && space.displayName == "分身空间 2" {
+                spaceHintLabel.text = "分身空间 2：第二套物理隔离存储，长按分身胶囊可重命名或删除"
             } else {
-                spaceHintLabel.text = "\(space.displayName)：独立持久化容器，Cookie / 缓存互不串号"
+                spaceHintLabel.text = "\(space.displayName)：独立持久化容器，长按分身胶囊可重命名或删除"
             }
         }
         collectionView?.reloadData()
     }
 
-    @objc private func spaceSegmentChanged() {
-        let idx = segmented.selectedSegmentIndex
-        guard idx >= 0 && idx < spaces.count else { return }
+    private func handleSelectSpacePill(_ space: SpaceProfile) {
+        guard space.id != activeSpaceId else {
+            scrollActiveSpacePillIntoView(animated: true)
+            return
+        }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        activeSpaceId = spaces[idx].id
+        activeSpaceId = space.id
         onSwitchSpace?(activeSpaceId)
         reloadSpaceTabs()
         zoomTargetTabId = selectedTabIdProvider?(activeSpaceId)
+        scrollActiveSpacePillIntoView(animated: true)
+    }
+
+    @objc private func addSpacePillTapped() {
+        let canCreate = canCreateCustomSpaceProvider?() ?? (spaces.filter { $0.isCustom }.count < SpaceProfile.maxCustomSpaces)
+        guard canCreate else {
+            JBToastBanner.show(
+                in: view,
+                message: "已达自定义分身上限（\(SpaceProfile.maxCustomSpaces) 个）",
+                symbol: "exclamationmark.triangle.fill",
+                tint: .systemOrange
+            )
+            return
+        }
+        guard presentedViewController == nil else { return }
+
+        let nextIndex = spaces.filter { $0.isCustom }.count + 1
+        let alert = UIAlertController(
+            title: "新建分身空间",
+            message: "输入名称（最多 \(SpaceProfile.maxNameLength) 字，留空默认「分身 \(nextIndex)」），独立 Cookie 与登录态",
+            preferredStyle: .alert
+        )
+        alert.addTextField { tf in
+            tf.placeholder = "分身 \(nextIndex)"
+            tf.clearButtonMode = .whileEditing
+            tf.returnKeyType = .done
+        }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "新建并切入", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            let raw = alert.textFields?.first?.text ?? ""
+            if let created = self.onCreateCustomSpace?(raw) {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                self.refreshSpacesFromHost(targetSpaceId: created.id, notifyHostSwitch: true, animatedScroll: true)
+                JBToastBanner.show(
+                    in: self.view,
+                    message: "已新建分身「\(created.displayName)」",
+                    symbol: created.symbolName,
+                    tint: .systemTeal
+                )
+            } else {
+                JBToastBanner.show(
+                    in: self.view,
+                    message: "新建失败（可能已达 \(SpaceProfile.maxCustomSpaces) 个上限）",
+                    symbol: "exclamationmark.triangle.fill",
+                    tint: .systemOrange
+                )
+            }
+        })
+        present(alert, animated: true)
+    }
+
+    private func presentRenameSpaceAlert(for space: SpaceProfile) {
+        guard space.isCustom, presentedViewController == nil else { return }
+        let alert = UIAlertController(
+            title: "重命名分身",
+            message: "最多 \(SpaceProfile.maxNameLength) 字，底层隔离容器不变、零掉登录",
+            preferredStyle: .alert
+        )
+        alert.addTextField { tf in
+            tf.placeholder = space.displayName
+            tf.text = space.displayName
+            tf.clearButtonMode = .whileEditing
+            tf.returnKeyType = .done
+        }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "保存", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            let raw = alert.textFields?.first?.text ?? ""
+            let cleaned = SpaceProfile.normalizeName(raw, fallback: "")
+            guard !cleaned.isEmpty else {
+                JBToastBanner.show(
+                    in: self.view,
+                    message: "分身名称不能为空",
+                    symbol: "exclamationmark.triangle.fill",
+                    tint: .systemOrange
+                )
+                return
+            }
+            if let updated = self.onRenameCustomSpace?(space.id, raw) {
+                self.refreshSpacesFromHost(targetSpaceId: self.activeSpaceId, notifyHostSwitch: false, animatedScroll: false)
+                JBToastBanner.show(
+                    in: self.view,
+                    message: "已重命名为「\(updated.displayName)」",
+                    symbol: "pencil",
+                    tint: .systemBlue
+                )
+            }
+        })
+        present(alert, animated: true)
+    }
+
+    private func presentDeleteSpaceConfirm(for space: SpaceProfile) {
+        guard space.isDeletable, presentedViewController == nil else { return }
+        let alert = UIAlertController(
+            title: "删除分身「\(space.displayName)」？",
+            message: "将彻底移除该分身全部标签、独立 Cookie 登录态与缓存数据，此操作不可撤销。",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "彻底删除", style: .destructive) { [weak self] _ in
+            guard let self = self else { return }
+            let wasViewingDeleted = (self.activeSpaceId == space.id)
+            if self.onDeleteCustomSpace?(space.id) == true {
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                let nextTarget = wasViewingDeleted ? SpaceProfile.standardID : self.activeSpaceId
+                self.refreshSpacesFromHost(targetSpaceId: nextTarget, notifyHostSwitch: false, animatedScroll: true)
+                JBToastBanner.show(
+                    in: self.view,
+                    message: "已删除分身「\(space.displayName)」",
+                    symbol: "trash.fill",
+                    tint: .systemRed
+                )
+            }
+        })
+        present(alert, animated: true)
     }
 
     @objc private func newTabTapped() {

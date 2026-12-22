@@ -17,6 +17,18 @@ struct SpaceProfile: Identifiable, Codable, Equatable {
     static let maxCustomSpaces = 12
     static let maxNameLength = 16
     static let defaultCustomSymbolName = "person.crop.circle.fill"
+    static let presetCustomSymbols: [String] = [
+        "person.crop.circle.fill",
+        "briefcase.fill",
+        "bubble.left.and.bubble.right.fill",
+        "cart.fill",
+        "gamecontroller.fill",
+        "book.fill",
+        "globe.asia.australia.fill",
+        "sparkles",
+        "star.circle.fill",
+        "terminal.fill"
+    ]
 
     var id: String
     var kind: SpaceKind
@@ -967,6 +979,79 @@ struct BrowserConfig: Codable {
 
     var customSpaces: [SpaceProfile] {
         effectiveSpaces.filter { $0.isCustom }
+    }
+
+    var canCreateCustomSpace: Bool {
+        customSpaces.count < SpaceProfile.maxCustomSpaces
+    }
+
+    mutating func createCustomSpace(name: String, symbolName: String? = nil) -> SpaceProfile? {
+        guard canCreateCustomSpace else { return nil }
+        var list = effectiveSpaces
+        let fallbackName = "分身 \(customSpaces.count + 1)"
+        let normalizedName = SpaceProfile.normalizeName(name, fallback: fallbackName)
+        let trimmedSymbol = symbolName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedSymbol = trimmedSymbol.isEmpty ? SpaceProfile.defaultCustomSymbolName : trimmedSymbol
+
+        let existingIds = Set(list.map { $0.id })
+        var candidateId = "space-\(UUID().uuidString.lowercased().prefix(8))"
+        while existingIds.contains(candidateId) {
+            candidateId = "space-\(UUID().uuidString.lowercased().prefix(8))"
+        }
+
+        var usedUUIDs = Set(list.compactMap { SpaceProfile.normalizedValidUUIDString($0.isolatedUUIDString) })
+        for rawPending in (pendingPurgeSpaceUUIDs ?? []) {
+            if let norm = SpaceProfile.normalizedValidUUIDString(rawPending) {
+                usedUUIDs.insert(norm)
+            }
+        }
+        usedUUIDs.insert(SpaceProfile.legacyPersona1UUID)
+        usedUUIDs.insert(SpaceProfile.legacyPersona2UUID)
+
+        var freshUUID = UUID().uuidString.uppercased()
+        while usedUUIDs.contains(freshUUID) {
+            freshUUID = UUID().uuidString.uppercased()
+        }
+
+        let profile = SpaceProfile(
+            id: candidateId,
+            kind: .custom,
+            name: normalizedName,
+            symbolName: resolvedSymbol,
+            isolatedUUIDString: freshUUID,
+            createdAt: Date().timeIntervalSince1970,
+            appModeEnabled: nil
+        )
+
+        if let incIdx = list.firstIndex(where: { $0.kind == .incognito || $0.id == SpaceProfile.incognitoID }) {
+            list.insert(profile, at: incIdx)
+        } else {
+            list.append(profile)
+            list.append(SpaceProfile.incognitoDefault())
+        }
+        spaces = list
+        return profile
+    }
+
+    mutating func renameCustomSpace(id: String, name: String, symbolName: String? = nil) -> SpaceProfile? {
+        var list = effectiveSpaces
+        guard let idx = list.firstIndex(where: { $0.id == id }),
+              list[idx].kind == .custom else {
+            return nil
+        }
+        let normalizedName = SpaceProfile.normalizeName(name, fallback: "")
+        guard !normalizedName.isEmpty else {
+            return nil
+        }
+        list[idx].name = normalizedName
+        if let rawSymbol = symbolName {
+            let trimmedSymbol = rawSymbol.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedSymbol.isEmpty {
+                list[idx].symbolName = trimmedSymbol
+            }
+        }
+        spaces = list
+        return list[idx]
     }
 
     func spaceProfile(for id: String) -> SpaceProfile? {

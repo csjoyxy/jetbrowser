@@ -25,7 +25,7 @@ final class PageTranslationEngine {
     private let cacheLock = NSLock()
     private var memoryCache: [String: String] = [:]
     private var cacheOrder: [String] = []
-    private let maxCacheEntries = 600
+    private let maxCacheEntries = 1500
 
     private lazy var urlSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -163,18 +163,23 @@ window.__jbTranslateCtl.activate(\(modeLit), \(langLit), \(epoch));
         config: BrowserConfig,
         onStateChanged: @escaping (Bool, String?) -> Void
     ) {
-        if isTranslated(webView: webView) {
-            let oid = ObjectIdentifier(webView)
-            stateLock.lock()
-            if var st = states[oid] {
-                st.mode = mode
-                states[oid] = st
-            }
-            stateLock.unlock()
+        let oid = ObjectIdentifier(webView)
+        var wasActive = false
+        var epoch = 0
+        stateLock.lock()
+        if var st = states[oid], st.isActive {
+            st.epoch &+= 1
+            st.mode = mode
+            epoch = st.epoch
+            states[oid] = st
+            wasActive = true
+        }
+        stateLock.unlock()
 
+        if wasActive {
             let modeLit = Self.jsStringLiteral(mode.rawValue)
             webView.evaluateJavaScript(
-                "window.__jbTranslateCtl && window.__jbTranslateCtl.setMode(\(modeLit));",
+                "window.__jbTranslateCtl && window.__jbTranslateCtl.setMode(\(modeLit), \(epoch));",
                 in: nil,
                 in: .page
             ) { _ in
@@ -333,6 +338,24 @@ window.__jbTranslateCtl.activate(\(modeLit), \(langLit), \(epoch));
         }
     }
 
+    static func deduplicateRequests(
+        _ items: [(id: Int, text: String)]
+    ) -> (unique: [(id: Int, text: String)], fanout: [Int: [Int]]) {
+        var textToRepId: [String: Int] = [:]
+        var unique: [(id: Int, text: String)] = []
+        var fanout: [Int: [Int]] = [:]
+        for item in items {
+            if let repId = textToRepId[item.text] {
+                fanout[repId, default: []].append(item.id)
+            } else {
+                textToRepId[item.text] = item.id
+                unique.append(item)
+                fanout[item.id] = [item.id]
+            }
+        }
+        return (unique, fanout)
+    }
+
     // MARK: - WKScriptMessageHandler Dispatch
 
     func handleScriptMessage(
@@ -380,13 +403,22 @@ window.__jbTranslateCtl.activate(\(modeLit), \(langLit), \(epoch));
                 }
             }
 
+            let dedup = Self.deduplicateRequests(misses)
+            let uniqueItems = dedup.unique
+            let groupedIdsByRepId = dedup.fanout
+
+            JBLogVerbose(
+                "TRANSLATE",
+                "batch total=\(rawItems.count) cacheHit=\(cachedDeliveries.count) misses=\(misses.count) unique=\(uniqueItems.count)"
+            )
+
             if !cachedDeliveries.isEmpty {
                 deliverBatchResults(cachedDeliveries, epoch: epoch, to: webView, frameInfo: frameInfo)
             }
-            guard !misses.isEmpty else { return }
+            guard !uniqueItems.isEmpty else { return }
 
             translateBatch(
-                items: misses,
+                items: uniqueItems,
                 provider: provider,
                 targetLang: targetLang,
                 config: config,
@@ -400,12 +432,17 @@ window.__jbTranslateCtl.activate(\(modeLit), \(langLit), \(epoch));
 
                 var payload: [[String: Any]] = []
                 var succeededCount = 0
-                for item in misses {
-                    if let translated = results[item.id], !translated.isEmpty {
-                        payload.append(["id": item.id, "text": translated, "ok": true])
-                        succeededCount += 1
+                for rep in uniqueItems {
+                    let allIds = groupedIdsByRepId[rep.id] ?? [rep.id]
+                    if let translated = results[rep.id], !translated.isEmpty {
+                        for targetId in allIds {
+                            payload.append(["id": targetId, "text": translated, "ok": true])
+                        }
+                        succeededCount += allIds.count
                     } else {
-                        payload.append(["id": item.id, "text": "", "ok": false])
+                        for targetId in allIds {
+                            payload.append(["id": targetId, "text": "", "ok": false])
+                        }
                     }
                 }
 
@@ -498,7 +535,7 @@ window.__jbTranslateCtl.activate(\(modeLit), \(langLit), \(epoch));
         cacheLock.lock()
         if memoryCache[key] == nil {
             if cacheOrder.count >= maxCacheEntries {
-                let dropCount = 150
+                let dropCount = 300
                 for oldKey in cacheOrder.prefix(dropCount) {
                     memoryCache.removeValue(forKey: oldKey)
                 }
@@ -819,7 +856,7 @@ window.__jbTranslateCtl.activate(\(modeLit), \(langLit), \(epoch));
         }
 
         let sysPrompt = """
-You are a fast, accurate webpage translator. Translate every "t" string in the input JSON array into \(targetLang.llmLanguageName). Keep code identifiers, CLI flags, URLs, product names, and numbers intact. Return ONLY a valid JSON array of objects in the exact format [{"i":0,"t":"translated text"}, ...] with no markdown fences and no extra commentary.
+You are a fast, accurate webpage translator. Translate every "t" string in the input JSON array into \(targetLang.llmLanguageName). Keep code identifiers, CLI flags, URLs, product names, and numbers intact. Preserve placeholder tokens matching XJB<number>X (such as XJB0X, XJB1X) verbatim without translating, renumbering, removing, or inserting spaces inside them. Return ONLY a valid JSON array of objects in the exact format [{"i":0,"t":"translated text"}, ...] with no markdown fences and no extra commentary.
 """
         let reqObj: [String: Any] = [
             "model": model,
@@ -974,16 +1011,59 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
 (function() {
   if (window.__jbTranslateCtl) return;
 
-  var SKIP_TAGS = {
-    SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, PRE: 1, CODE: 1, KBD: 1, SAMP: 1, VAR: 1,
+  var REPLACE_SKIP_TAGS = {
+    SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, PRE: 1, CODE: 1, KBD: 1, SAMP: 1, VAR: 1,
+    SVG: 1, MATH: 1, CANVAS: 1, AUDIO: 1, VIDEO: 1, IFRAME: 1, IMG: 1, PICTURE: 1, SOURCE: 1,
+    OBJECT: 1, EMBED: 1, TEXTAREA: 1, INPUT: 1, SELECT: 1
+  };
+  var BILINGUAL_SKIP_TAGS = {
+    SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, PRE: 1, CODE: 1, KBD: 1, SAMP: 1, VAR: 1,
     SVG: 1, MATH: 1, CANVAS: 1, TEXTAREA: 1, INPUT: 1, SELECT: 1, OPTION: 1,
-    BUTTON: 1, AUDIO: 1, VIDEO: 1, IFRAME: 1, IMG: 1, TIME: 1
+    BUTTON: 1, AUDIO: 1, VIDEO: 1, IFRAME: 1, IMG: 1, PICTURE: 1, SOURCE: 1,
+    OBJECT: 1, EMBED: 1, TIME: 1
+  };
+  var HARD_MEDIA_TAGS = {
+    SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, SVG: 1, MATH: 1, CANVAS: 1,
+    AUDIO: 1, VIDEO: 1, IFRAME: 1, IMG: 1, PICTURE: 1, SOURCE: 1, OBJECT: 1, EMBED: 1
   };
   var BLOCK_TAGS = {
     P: 1, H1: 1, H2: 1, H3: 1, H4: 1, H5: 1, H6: 1,
     LI: 1, BLOCKQUOTE: 1, TD: 1, TH: 1, FIGCAPTION: 1, DT: 1, DD: 1, SUMMARY: 1
   };
-  var SKIP_CLOSEST = 'pre,code,nav,[role="navigation"],[role="menubar"],[role="toolbar"],button,[role="button"],[contenteditable="true"],[translate="no"],.notranslate,.__jb_trans_block,.monaco-editor,.cm-editor,.CodeMirror,.hljs,.blob-code';
+  var INLINE_FORBIDDEN_BLOCK_TAGS = {
+    P: 1, DIV: 1, LI: 1, UL: 1, OL: 1, SECTION: 1, ARTICLE: 1, TABLE: 1, TR: 1, TD: 1, TH: 1,
+    H1: 1, H2: 1, H3: 1, H4: 1, H5: 1, H6: 1, HEADER: 1, FOOTER: 1, NAV: 1, MAIN: 1, ASIDE: 1,
+    FORM: 1, BLOCKQUOTE: 1, PRE: 1
+  };
+  var PROTECT_CLOSEST =
+    'pre,code,kbd,samp,var,svg,math,' +
+    '[translate="no"],.notranslate,.__jb_trans_block,' +
+    '[contenteditable="true"],[contenteditable=""],[contenteditable="plaintext-only"],' +
+    '.monaco-editor,.cm-editor,.CodeMirror,.hljs,.prism-code,' +
+    '.katex,.MathJax,.mjx-container,' +
+    '.material-icons,.material-symbols-outlined,.material-symbols-rounded,.fa,.fas,.far,.fab,.octicon,.codicon,' +
+    '.blob-code,.blob-code-inner,.branch-name,.commit-ref,[data-testid="commit-sha"]';
+  var BILINGUAL_SKIP_CLOSEST =
+    PROTECT_CLOSEST + ',nav,[role="navigation"],[role="menubar"],[role="toolbar"],button,[role="button"]';
+  var COMPACT_PROTECT_SEL = '[translate="no"],.notranslate,.commit-ref,.branch-name,[data-testid="commit-sha"]';
+
+  var MAX_OBSERVE_PER_SCAN = 400;
+  var MAX_ATTRS_PER_SCAN = 120;
+  var MAX_ID_MAP_SIZE = 2000;
+  var MAX_PAGE_CACHE = 800;
+  var PAGE_CACHE_EVICT = 200;
+  var MAX_SHADOW_DEPTH = 2;
+
+  var RE_URL_PATH_EMAIL = /^(https?:\/\/|www\.|mailto:|\/[\w\-./]+|[\w.+-]+@[\w.-]+\.[a-z]{2,})$/i;
+  var RE_PURE_NUM_SYM = /^#?[0-9\s.,:%$€£¥+\-*/=()[\]{}|<>#@!~^&_\\]+$/;
+  var RE_SHORT_UNIT = /^\d+(\.\d+)?\s*(ms|s|m|h|d|k|M|B|KB|MB|GB|px|em|rem|%)$/i;
+  var RE_VERSION = /^v?\d+\.\d+(\.\d+)?([\-+][A-Za-z0-9._-]+)?$/i;
+  var RE_GIT_SHA = /^(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}$/i;
+  var RE_CLI_FLAG = /^--?[a-zA-Z0-9][\w-]*$/;
+  var RE_REPO_SLUG = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)*$/;
+  var RE_SNAKE_CASE = /^[a-z0-9]+(_[a-z0-9]+)+$/i;
+  var RE_CAMEL_CASE = /^[a-z]+[A-Z][A-Za-z0-9]*$/;
+  var RE_AT_HANDLE = /^@[A-Za-z0-9_.-]+$/;
 
   var active = false;
   var curMode = 'bilingual';
@@ -991,17 +1071,47 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
   var curEpoch = 0;
   var nextId = 1;
   var hasWeakRef = (typeof WeakRef === 'function');
+
   var idMap = new Map();
   var pendingQueue = [];
+  var inflightByText = new Map();
+  var repIdToText = new Map();
+  var pageTextCache = new Map();
+
+  var observedReplaceEls = new WeakSet();
+  var replaceElToId = new WeakMap();
+  var inlineClaimedEls = new WeakSet();
+  var claimedTextNodes = new WeakSet();
+  var processedTextNodes = new WeakSet();
+  var inflightTextNodes = new WeakSet();
+
+  var origTextMap = new WeakMap();
+  var lastWrittenTextMap = new WeakMap();
+  var modifiedTextSet = new WeakSet();
+  var modifiedTextRefs = [];
+
+  var origAttrMap = new WeakMap();
+  var lastWrittenAttrMap = new WeakMap();
+  var processedAttrMap = new WeakMap();
+  var inflightAttrMap = new WeakMap();
+  var modifiedAttrSet = new WeakSet();
+  var modifiedAttrRefs = [];
+
+  var inlineFallbackCount = 0;
+
   var flushTimer = null;
   var io = null;
   var mo = null;
   var rescanTimer = null;
+  var scanContinueTimer = null;
+  var scrollContinueTimer = null;
   var pendingRescan = false;
   var pendingPrune = false;
+  var hasMoreUnscanned = false;
+  var scrollListenerBound = false;
 
-  function wrapNodeRef(el) {
-    return hasWeakRef ? new WeakRef(el) : el;
+  function wrapNodeRef(node) {
+    return hasWeakRef ? new WeakRef(node) : node;
   }
 
   function unwrapNodeRef(entry) {
@@ -1012,22 +1122,14 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
   function releaseCandidateNode(el) {
     if (!el) return;
     try { if (io) io.unobserve(el); } catch (_) {}
-    try {
-      el.removeAttribute('data-jb-tid');
-      el.removeAttribute('data-jb-inflight');
-    } catch (_) {}
-  }
-
-  function getConnectedMappedEl(tid) {
-    var entry = idMap.get(tid);
-    if (!entry) return null;
-    var el = unwrapNodeRef(entry);
-    if (!el || !el.isConnected) {
-      idMap.delete(tid);
-      releaseCandidateNode(el);
-      return null;
+    if (curMode === 'bilingual') {
+      try {
+        el.removeAttribute('data-jb-tid');
+        el.removeAttribute('data-jb-inflight');
+      } catch (_) {}
+    } else {
+      replaceElToId.delete(el);
     }
-    return el;
   }
 
   function pruneDetachedIds(force) {
@@ -1068,31 +1170,765 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
       '  }' +
       '}' +
       '[data-jb-flex-wrap="1"] { flex-wrap: wrap !important; }' +
-      '[data-jb-flex-wrap="1"] > .__jb_trans_block { flex-basis: 100%; }' +
-      'html[data-jb-trans-mode="replace"] [data-jb-translated="1"] > :not(.__jb_trans_block) {' +
-      '  display: none !important;' +
-      '}' +
-      'html[data-jb-trans-mode="replace"] [data-jb-translated="1"] > .__jb_trans_block {' +
-      '  display: inline;' +
-      '  margin: 0;' +
-      '  padding: 0;' +
-      '  border: 0;' +
-      '  background: transparent;' +
-      '  border-radius: 0;' +
-      '  font-size: inherit;' +
-      '  font-weight: inherit;' +
-      '  line-height: inherit;' +
-      '  opacity: 1;' +
-      '}';
+      '[data-jb-flex-wrap="1"] > .__jb_trans_block { flex-basis: 100%; }';
     (document.head || document.documentElement).appendChild(st);
   }
+
+  function removeStyle() {
+    var st = document.getElementById('__jb_trans_style');
+    if (st && st.parentNode) st.parentNode.removeChild(st);
+  }
+
+  function getPageCache(trimmed) {
+    return pageTextCache.get(curLang + '|' + trimmed);
+  }
+
+  function setPageCache(trimmed, translated) {
+    var key = curLang + '|' + trimmed;
+    if (!pageTextCache.has(key) && pageTextCache.size >= MAX_PAGE_CACHE) {
+      var it = pageTextCache.keys();
+      for (var c = 0; c < PAGE_CACHE_EVICT; c++) {
+        var step = it.next();
+        if (step.done) break;
+        pageTextCache.delete(step.value);
+      }
+    }
+    pageTextCache.set(key, translated);
+  }
+
+  function isProtectedSelf(el) {
+    if (!el || el.nodeType !== 1) return false;
+    try {
+      return !!(el.matches && el.matches(PROTECT_CLOSEST));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isProtectedElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    try {
+      return !!(el.closest && el.closest(PROTECT_CLOSEST));
+    } catch (_) {
+      return isProtectedSelf(el);
+    }
+  }
+
+  function shouldTranslateText(txt, mode, isHeading) {
+    if (!txt) return false;
+    var m = mode || curMode;
+    var minLen = (m === 'replace') ? 2 : (isHeading ? 3 : 6);
+    if (txt.length < minLen || txt.length > 2600) return false;
+
+    if (RE_URL_PATH_EMAIL.test(txt)) return false;
+    if (RE_PURE_NUM_SYM.test(txt)) return false;
+    if (RE_SHORT_UNIT.test(txt)) return false;
+    if (RE_VERSION.test(txt)) return false;
+    if (RE_GIT_SHA.test(txt)) return false;
+    if (RE_CLI_FLAG.test(txt)) return false;
+    if (RE_REPO_SLUG.test(txt)) return false;
+    if (RE_SNAKE_CASE.test(txt)) return false;
+    if (RE_CAMEL_CASE.test(txt)) return false;
+    if (RE_AT_HANDLE.test(txt)) return false;
+
+    var cjk = (txt.match(/[\u4e00-\u9fff]/g) || []).length;
+    var kana = (txt.match(/[\u3040-\u30FF]/g) || []).length;
+    var hangul = (txt.match(/[\uAC00-\uD7AF]/g) || []).length;
+    var letters = (txt.match(/[A-Za-z\u00C0-\u024F\u0400-\u04FF\u3040-\u30FF\uAC00-\uD7AF]/g) || []).length;
+    var total = cjk + letters;
+    if (total < 2) return false;
+
+    if ((curLang === 'zh-CN' || curLang === 'zh-TW') && cjk > total * 0.55) return false;
+    if (curLang === 'en' && cjk === 0 && /^[\x00-\x7F\u2000-\u206F]+$/.test(txt)) return false;
+    if (curLang === 'ja' && kana > 0 && (cjk + kana) > total * 0.55) return false;
+    if (curLang === 'ko' && hangul > 0 && hangul > total * 0.55) return false;
+    return true;
+  }
+
+  function recordModifiedTextNode(tn, origVal, writtenVal) {
+    if (!origTextMap.has(tn)) {
+      origTextMap.set(tn, origVal);
+    }
+    lastWrittenTextMap.set(tn, writtenVal);
+    if (!modifiedTextSet.has(tn)) {
+      modifiedTextSet.add(tn);
+      modifiedTextRefs.push(wrapNodeRef(tn));
+    }
+  }
+
+  function recordModifiedAttr(el, attrName, origVal, writtenVal) {
+    var origBucket = origAttrMap.get(el);
+    if (!origBucket) {
+      origBucket = new Map();
+      origAttrMap.set(el, origBucket);
+    }
+    if (!origBucket.has(attrName)) {
+      origBucket.set(attrName, origVal);
+    }
+    var lastBucket = lastWrittenAttrMap.get(el);
+    if (!lastBucket) {
+      lastBucket = new Map();
+      lastWrittenAttrMap.set(el, lastBucket);
+    }
+    lastBucket.set(attrName, writtenVal);
+    if (!modifiedAttrSet.has(el)) {
+      modifiedAttrSet.add(el);
+      modifiedAttrRefs.push(wrapNodeRef(el));
+    }
+  }
+
+  function getAttrFlagSet(weakMap, el, create) {
+    var s = weakMap.get(el);
+    if (!s && create) {
+      s = new Set();
+      weakMap.set(el, s);
+    }
+    return s;
+  }
+
+  function isInteractiveControl(el) {
+    if (!el || el.nodeType !== 1) return false;
+    var tag = el.tagName;
+    if (tag === 'BUTTON' || tag === 'A' || tag === 'SUMMARY') return true;
+    var role = el.getAttribute && el.getAttribute('role');
+    return role === 'button';
+  }
+
+  function hasVisibleTextOutsideMedia(el) {
+    var stack = [el];
+    while (stack.length > 0) {
+      var node = stack.pop();
+      for (var c = node.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType === 3) {
+          if (c.nodeValue && c.nodeValue.trim().length > 0) return true;
+        } else if (c.nodeType === 1) {
+          if (!HARD_MEDIA_TAGS[c.tagName]) {
+            stack.push(c);
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  function getTranslatableAttrs(el) {
+    if (!el || el.nodeType !== 1) return null;
+    var tag = el.tagName;
+    var names = null;
+    if (tag === 'INPUT' || tag === 'TEXTAREA') {
+      names = ['placeholder', 'title', 'aria-label'];
+    } else if (isInteractiveControl(el)) {
+      names = ['title'];
+      if (!hasVisibleTextOutsideMedia(el)) {
+        names.push('aria-label');
+      }
+    } else {
+      return null;
+    }
+    var out = [];
+    var doneSet = processedAttrMap.get(el);
+    var flySet = inflightAttrMap.get(el);
+    for (var i = 0; i < names.length; i++) {
+      var attr = names[i];
+      if ((doneSet && doneSet.has(attr)) || (flySet && flySet.has(attr))) continue;
+      if (!el.hasAttribute || !el.hasAttribute(attr)) continue;
+      var raw = el.getAttribute(attr);
+      if (!raw) continue;
+      var trimmed = raw.trim();
+      if (shouldTranslateText(trimmed, 'replace', false)) {
+        out.push({ attr: attr, orig: raw, trimmed: trimmed });
+      }
+    }
+    return out.length > 0 ? out : null;
+  }
+
+  function hasTranslatableAttr(el) {
+    return getTranslatableAttrs(el) !== null;
+  }
+
+  function hasDirectTranslatableText(el) {
+    for (var c = el.firstChild; c; c = c.nextSibling) {
+      if (c.nodeType === 3 && c.nodeValue) {
+        var trimmed = c.nodeValue.trim();
+        if (trimmed.length >= 2 && shouldTranslateText(trimmed, 'replace', false)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function hasForbiddenBlockDescendant(el) {
+    var stack = [];
+    for (var i = 0; i < el.children.length; i++) {
+      stack.push(el.children[i]);
+    }
+    while (stack.length > 0) {
+      var ch = stack.pop();
+      if (INLINE_FORBIDDEN_BLOCK_TAGS[ch.tagName]) return true;
+      if (ch.children) {
+        for (var j = 0; j < ch.children.length; j++) {
+          stack.push(ch.children[j]);
+        }
+      }
+    }
+    return false;
+  }
+
+  function isCompactOrProtectedInlineChild(ch) {
+    if (!ch || ch.nodeType !== 1) return false;
+    var tag = ch.tagName;
+    if (tag === 'CODE' || tag === 'KBD' || tag === 'SAMP' || tag === 'VAR' || tag === 'A') {
+      return true;
+    }
+    if (tag && tag.indexOf('-') !== -1) return true;
+    try {
+      if (ch.matches && ch.matches(COMPACT_PROTECT_SEL)) return true;
+    } catch (_) {}
+    return false;
+  }
+
+  function buildInlineSentencePlan(el) {
+    if (!el || el.nodeType !== 1) return null;
+    if (el === document.body || el === document.documentElement) return null;
+    if (inlineClaimedEls.has(el)) return null;
+    if (REPLACE_SKIP_TAGS[el.tagName] || isProtectedElement(el)) return null;
+    if (!el.children || el.children.length < 1 || el.children.length > 4) return null;
+    if (hasForbiddenBlockDescendant(el)) return null;
+
+    var inlineCount = 0;
+    var hasCompactProtected = false;
+    var hasTranslatableDirectText = false;
+    var slots = [{ nodes: [], origJoined: '' }];
+    var directTextNodes = [];
+    var parts = [];
+
+    for (var c = el.firstChild; c; c = c.nextSibling) {
+      if (c.nodeType === 3) {
+        if (claimedTextNodes.has(c) || processedTextNodes.has(c) || inflightTextNodes.has(c)) {
+          return null;
+        }
+        var v = c.nodeValue || '';
+        slots[inlineCount].nodes.push(c);
+        slots[inlineCount].origJoined += v;
+        directTextNodes.push(c);
+        parts.push(v);
+        var trimmedV = v.trim();
+        if (trimmedV.length >= 2 && shouldTranslateText(trimmedV, 'replace', false)) {
+          hasTranslatableDirectText = true;
+        }
+      } else if (c.nodeType === 1) {
+        if (c.tagName === 'SCRIPT' || c.tagName === 'STYLE' || c.tagName === 'NOSCRIPT' || c.tagName === 'TEMPLATE') {
+          return null;
+        }
+        if (isCompactOrProtectedInlineChild(c)) {
+          hasCompactProtected = true;
+        }
+        parts.push('XJB' + inlineCount + 'X');
+        inlineCount++;
+        slots.push({ nodes: [], origJoined: '' });
+      }
+    }
+
+    if (inlineCount < 1 || inlineCount > 4) return null;
+    if (!hasCompactProtected || !hasTranslatableDirectText) return null;
+
+    var joined = parts.join('').replace(/\s+/g, ' ').trim();
+    if (!joined || joined.length < 3 || joined.length > 2600) return null;
+
+    return {
+      el: el,
+      placeholderCount: inlineCount,
+      slots: slots,
+      directTextNodes: directTextNodes,
+      text: joined
+    };
+  }
+
+  function applyInlineTranslation(task, translated) {
+    var el = unwrapNodeRef(task.elRef);
+    if (!el || !el.isConnected) return false;
+
+    var k = task.placeholderCount;
+    var re = /xjb(\d+)x/gi;
+    var matches = [];
+    var m;
+    while ((m = re.exec(translated)) !== null) {
+      matches.push({ idx: parseInt(m[1], 10), start: m.index, end: m.index + m[0].length });
+    }
+
+    var valid = (matches.length === k);
+    if (valid) {
+      for (var p = 0; p < k; p++) {
+        if (matches[p].idx !== p) {
+          valid = false;
+          break;
+        }
+      }
+    }
+
+    var rawSegs = [];
+    if (valid) {
+      rawSegs.push(translated.slice(0, matches[0].start));
+      for (var q = 1; q < k; q++) {
+        rawSegs.push(translated.slice(matches[q - 1].end, matches[q].start));
+      }
+      rawSegs.push(translated.slice(matches[k - 1].end));
+
+      for (var s = 0; s <= k; s++) {
+        if (/xjb\s*\d*\s*x/i.test(rawSegs[s])) {
+          valid = false;
+          break;
+        }
+        var trimmedSeg = rawSegs[s].trim();
+        var slot = task.slots[s];
+        if (trimmedSeg.length > 0) {
+          if (!slot || slot.nodes.length === 0) {
+            valid = false;
+            break;
+          }
+          var headNode = unwrapNodeRef(slot.nodes[0]);
+          if (!headNode || !headNode.isConnected) {
+            valid = false;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!valid) {
+      inlineFallbackCount++;
+      for (var d = 0; d < task.directTextRefs.length; d++) {
+        var dtn = unwrapNodeRef(task.directTextRefs[d]);
+        if (dtn) {
+          claimedTextNodes.delete(dtn);
+          if (dtn.isConnected) {
+            enqueueTextNode(dtn);
+          }
+        }
+      }
+      return false;
+    }
+
+    for (var j = 0; j <= k; j++) {
+      var sl = task.slots[j];
+      if (!sl || sl.nodes.length === 0) continue;
+      var rawSeg = rawSegs[j];
+      var trimmedOut = rawSeg.trim();
+      var firstTn = unwrapNodeRef(sl.nodes[0]);
+      if (!firstTn || !firstTn.isConnected) continue;
+
+      if (trimmedOut.length === 0) {
+        if (sl.origJoined.trim().length === 0) {
+          continue;
+        }
+        var blankVal = (j > 0 && j < k && rawSeg.length > 0) ? ' ' : '';
+        var origFirstBlank = firstTn.nodeValue || '';
+        firstTn.nodeValue = blankVal;
+        recordModifiedTextNode(firstTn, origFirstBlank, blankVal);
+      } else {
+        var lead = '';
+        if (j === 0) {
+          var ml = sl.origJoined.match(/^(\s*)/);
+          lead = ml ? ml[1] : '';
+        } else if (/^\s/.test(rawSeg) || /^\s/.test(sl.origJoined)) {
+          lead = ' ';
+        }
+        var trail = '';
+        if (j === k) {
+          if (sl.origJoined.trim().length > 0) {
+            var mt = sl.origJoined.match(/(\s*)$/);
+            trail = mt ? mt[1] : '';
+          } else if (/\s$/.test(rawSeg)) {
+            trail = ' ';
+          }
+        } else if (/\s$/.test(rawSeg) || /\s$/.test(sl.origJoined)) {
+          trail = ' ';
+        }
+        var finalSeg = lead + trimmedOut + trail;
+        var origFirst = firstTn.nodeValue || '';
+        firstTn.nodeValue = finalSeg;
+        recordModifiedTextNode(firstTn, origFirst, finalSeg);
+      }
+
+      for (var u = 1; u < sl.nodes.length; u++) {
+        var extraTn = unwrapNodeRef(sl.nodes[u]);
+        if (extraTn && extraTn.isConnected && extraTn.nodeValue !== '') {
+          var origExtra = extraTn.nodeValue || '';
+          extraTn.nodeValue = '';
+          recordModifiedTextNode(extraTn, origExtra, '');
+        }
+      }
+    }
+
+    for (var f = 0; f < task.directTextRefs.length; f++) {
+      var ftn = unwrapNodeRef(task.directTextRefs[f]);
+      if (ftn) {
+        processedTextNodes.add(ftn);
+      }
+    }
+    return true;
+  }
+
+  function isTaskConnected(task) {
+    if (task.kind === 'text') {
+      var tn = unwrapNodeRef(task.nodeRef);
+      return !!(tn && tn.isConnected);
+    }
+    var el = unwrapNodeRef(task.elRef);
+    return !!(el && el.isConnected);
+  }
+
+  function applyTaskTranslation(task, translated) {
+    if (task.kind === 'text') {
+      var tn = unwrapNodeRef(task.nodeRef);
+      if (!tn) return false;
+      inflightTextNodes.delete(tn);
+      if (!tn.isConnected) return false;
+      var curVal = tn.nodeValue || '';
+      var mLead = curVal.match(/^(\s*)/);
+      var mTrail = curVal.match(/(\s*)$/);
+      var finalVal = (mLead ? mLead[1] : '') + translated + (mTrail ? mTrail[1] : '');
+      tn.nodeValue = finalVal;
+      recordModifiedTextNode(tn, curVal, finalVal);
+      processedTextNodes.add(tn);
+      return true;
+    }
+
+    if (task.kind === 'inline') {
+      return applyInlineTranslation(task, translated);
+    }
+
+    if (task.kind === 'attr') {
+      var ael = unwrapNodeRef(task.elRef);
+      if (!ael) return false;
+      var flySet = inflightAttrMap.get(ael);
+      if (flySet) flySet.delete(task.attr);
+      if (!ael.isConnected) return false;
+      var curAttr = ael.getAttribute(task.attr);
+      if (curAttr === null) return false;
+      ael.setAttribute(task.attr, translated);
+      recordModifiedAttr(ael, task.attr, curAttr, translated);
+      getAttrFlagSet(processedAttrMap, ael, true).add(task.attr);
+      return true;
+    }
+
+    if (task.kind === 'bilingual') {
+      var bel = unwrapNodeRef(task.elRef);
+      if (task.tid) idMap.delete(task.tid);
+      if (!bel || !bel.isConnected) return false;
+      bel.removeAttribute('data-jb-inflight');
+      var existing = null;
+      for (var k = 0; k < bel.children.length; k++) {
+        if (bel.children[k].classList && bel.children[k].classList.contains('__jb_trans_block')) {
+          existing = bel.children[k];
+          break;
+        }
+      }
+      if (!existing) {
+        existing = document.createElement('span');
+        existing.className = '__jb_trans_block';
+        existing.setAttribute('translate', 'no');
+        var cs = window.getComputedStyle ? window.getComputedStyle(bel) : null;
+        if (cs && (cs.display === 'flex' || cs.display === 'inline-flex') && cs.flexDirection === 'row') {
+          bel.setAttribute('data-jb-flex-wrap', '1');
+        }
+        bel.appendChild(existing);
+      }
+      existing.textContent = translated;
+      bel.setAttribute('data-jb-translated', '1');
+      bel.removeAttribute('data-jb-tid');
+      return true;
+    }
+    return false;
+  }
+
+  function releaseFailedTask(task) {
+    if (task.kind === 'text') {
+      var tn = unwrapNodeRef(task.nodeRef);
+      if (tn) inflightTextNodes.delete(tn);
+      return;
+    }
+    if (task.kind === 'inline') {
+      var iel = unwrapNodeRef(task.elRef);
+      if (iel) inlineClaimedEls.delete(iel);
+      for (var i = 0; i < task.directTextRefs.length; i++) {
+        var dtn = unwrapNodeRef(task.directTextRefs[i]);
+        if (dtn) claimedTextNodes.delete(dtn);
+      }
+      return;
+    }
+    if (task.kind === 'attr') {
+      var ael = unwrapNodeRef(task.elRef);
+      if (ael) {
+        var flySet = inflightAttrMap.get(ael);
+        if (flySet) flySet.delete(task.attr);
+      }
+      return;
+    }
+    if (task.kind === 'bilingual') {
+      var bel = unwrapNodeRef(task.elRef);
+      if (task.tid) idMap.delete(task.tid);
+      if (bel) {
+        bel.removeAttribute('data-jb-inflight');
+        bel.removeAttribute('data-jb-tid');
+      }
+    }
+  }
+
+  function submitTranslationTask(trimmedText, task) {
+    if (!active || !trimmedText) return;
+    var cached = getPageCache(trimmedText);
+    if (cached !== undefined) {
+      applyTaskTranslation(task, cached);
+      return;
+    }
+
+    var existing = inflightByText.get(trimmedText);
+    if (existing) {
+      existing.tasks.push(task);
+      return;
+    }
+
+    var repId = nextId++;
+    inflightByText.set(trimmedText, { repId: repId, text: trimmedText, tasks: [task] });
+    repIdToText.set(repId, trimmedText);
+    pendingQueue.push({ id: repId, text: trimmedText });
+    if (!flushTimer) {
+      flushTimer = setTimeout(flushPending, 65);
+    }
+  }
+
+  function enqueueTextNode(tn) {
+    if (!active || !tn || tn.nodeType !== 3 || !tn.isConnected) return;
+    if (claimedTextNodes.has(tn) || processedTextNodes.has(tn) || inflightTextNodes.has(tn)) return;
+    var parent = tn.parentNode;
+    if (parent && parent.nodeType === 1) {
+      if (REPLACE_SKIP_TAGS[parent.tagName] || isProtectedElement(parent)) return;
+    }
+    var raw = tn.nodeValue || '';
+    var trimmed = raw.trim();
+    if (!shouldTranslateText(trimmed, 'replace', false)) return;
+
+    inflightTextNodes.add(tn);
+    submitTranslationTask(trimmed, {
+      kind: 'text',
+      nodeRef: wrapNodeRef(tn)
+    });
+  }
+
+  function enqueueInlineContainer(el) {
+    var plan = buildInlineSentencePlan(el);
+    if (!plan) return false;
+
+    inlineClaimedEls.add(el);
+    var wrappedSlots = [];
+    for (var i = 0; i < plan.slots.length; i++) {
+      var sl = plan.slots[i];
+      var nodeRefs = [];
+      for (var j = 0; j < sl.nodes.length; j++) {
+        nodeRefs.push(wrapNodeRef(sl.nodes[j]));
+      }
+      wrappedSlots.push({ nodes: nodeRefs, origJoined: sl.origJoined });
+    }
+    var directRefs = [];
+    for (var d = 0; d < plan.directTextNodes.length; d++) {
+      claimedTextNodes.add(plan.directTextNodes[d]);
+      directRefs.push(wrapNodeRef(plan.directTextNodes[d]));
+    }
+
+    submitTranslationTask(plan.text, {
+      kind: 'inline',
+      elRef: wrapNodeRef(el),
+      placeholderCount: plan.placeholderCount,
+      slots: wrappedSlots,
+      directTextRefs: directRefs
+    });
+    return true;
+  }
+
+  function enqueueAttrs(el) {
+    if (!active || !el || !el.isConnected || isProtectedElement(el)) return;
+    var items = getTranslatableAttrs(el);
+    if (!items) return;
+    var flySet = getAttrFlagSet(inflightAttrMap, el, true);
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      flySet.add(it.attr);
+      submitTranslationTask(it.trimmed, {
+        kind: 'attr',
+        elRef: wrapNodeRef(el),
+        attr: it.attr
+      });
+    }
+  }
+
+  function walkReplaceSubtree(rootNode, depth) {
+    if (!active || !rootNode || depth > MAX_SHADOW_DEPTH) return;
+    if (document.createTreeWalker) {
+      var walker = document.createTreeWalker(rootNode, 4, null);
+      var tn;
+      while ((tn = walker.nextNode())) {
+        if (claimedTextNodes.has(tn) || processedTextNodes.has(tn) || inflightTextNodes.has(tn)) {
+          continue;
+        }
+        var p = tn.parentNode;
+        if (p && p.nodeType === 1) {
+          if (REPLACE_SKIP_TAGS[p.tagName] || isProtectedElement(p)) continue;
+          if (p !== rootNode && !inlineClaimedEls.has(p) && buildInlineSentencePlan(p)) {
+            enqueueInlineContainer(p);
+            if (claimedTextNodes.has(tn)) continue;
+          }
+        }
+        enqueueTextNode(tn);
+      }
+    }
+
+    if (depth < MAX_SHADOW_DEPTH) {
+      var stack = [];
+      for (var c = rootNode.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType === 1) stack.push(c);
+      }
+      while (stack.length > 0) {
+        var cur = stack.pop();
+        if (HARD_MEDIA_TAGS[cur.tagName] || REPLACE_SKIP_TAGS[cur.tagName] || isProtectedSelf(cur)) continue;
+        if (cur.shadowRoot) {
+          walkReplaceSubtree(cur.shadowRoot, depth + 1);
+        }
+        if (cur.children) {
+          for (var j = cur.children.length - 1; j >= 0; j--) {
+            stack.push(cur.children[j]);
+          }
+        }
+      }
+    }
+  }
+
+  function processReplaceElement(el) {
+    if (!active || !el || !el.isConnected) return;
+    var obsId = replaceElToId.get(el);
+    if (obsId !== undefined) {
+      idMap.delete(obsId);
+      replaceElToId.delete(el);
+    }
+    if (isProtectedElement(el)) return;
+
+    enqueueAttrs(el);
+
+    if (REPLACE_SKIP_TAGS[el.tagName]) return;
+
+    if (el.shadowRoot) {
+      walkReplaceSubtree(el.shadowRoot, 1);
+    }
+
+    enqueueInlineContainer(el);
+    walkReplaceSubtree(el, 0);
+  }
+
+  function observeReplaceElement(el) {
+    if (!el || observedReplaceEls.has(el)) return false;
+    if (idMap.size >= MAX_ID_MAP_SIZE) {
+      pruneDetachedIds(true);
+      if (idMap.size >= MAX_ID_MAP_SIZE) return false;
+    }
+    observedReplaceEls.add(el);
+    var oid = nextId++;
+    replaceElToId.set(el, oid);
+    idMap.set(oid, wrapNodeRef(el));
+    if (io) io.observe(el);
+    return true;
+  }
+
+  function scheduleScanContinuation(hasMore) {
+    if (!hasMore) {
+      hasMoreUnscanned = false;
+      return;
+    }
+    if (idMap.size < MAX_ID_MAP_SIZE) {
+      hasMoreUnscanned = false;
+      if (!scanContinueTimer) {
+        scanContinueTimer = setTimeout(function() {
+          scanContinueTimer = null;
+          if (active) collectCandidates(document.body || document.documentElement);
+        }, 60);
+      }
+    } else {
+      hasMoreUnscanned = true;
+    }
+  }
+
+  function onScrollContinue() {
+    if (!active || !hasMoreUnscanned) return;
+    if (idMap.size >= Math.floor(MAX_ID_MAP_SIZE * 0.75)) return;
+    if (scrollContinueTimer) return;
+    scrollContinueTimer = setTimeout(function() {
+      scrollContinueTimer = null;
+      if (active && hasMoreUnscanned && idMap.size < Math.floor(MAX_ID_MAP_SIZE * 0.75)) {
+        collectCandidates(document.body || document.documentElement);
+      }
+    }, 400);
+  }
+
+  function collectReplaceCandidates(root) {
+    if (!root || !active || curMode !== 'replace') return;
+    pruneDetachedIds(false);
+    var observedCount = 0;
+    var attrScanned = 0;
+    var hitMapCap = false;
+    var stack = [root];
+
+    while (stack.length > 0 && observedCount < MAX_OBSERVE_PER_SCAN) {
+      var el = stack.pop();
+      if (!el || el.nodeType !== 1) continue;
+      var tag = el.tagName;
+      if (HARD_MEDIA_TAGS[tag]) continue;
+      if (isProtectedSelf(el)) continue;
+
+      var skipSubtree = !!REPLACE_SKIP_TAGS[tag];
+      if (!observedReplaceEls.has(el)) {
+        var shouldObserve = false;
+        if (attrScanned < MAX_ATTRS_PER_SCAN && hasTranslatableAttr(el)) {
+          shouldObserve = true;
+          attrScanned++;
+        }
+
+        if (!skipSubtree) {
+          if (el.shadowRoot) {
+            shouldObserve = true;
+          }
+          if (!shouldObserve && hasDirectTranslatableText(el)) {
+            shouldObserve = true;
+          }
+        }
+
+        if (shouldObserve) {
+          if (observeReplaceElement(el)) {
+            observedCount++;
+          } else if (idMap.size >= MAX_ID_MAP_SIZE) {
+            hitMapCap = true;
+            break;
+          }
+        }
+      }
+
+      if (!skipSubtree && el.children && el.children.length > 0) {
+        for (var i = el.children.length - 1; i >= 0; i--) {
+          stack.push(el.children[i]);
+        }
+      }
+    }
+
+    var hasMore = hitMapCap || (stack.length > 0 && observedCount >= MAX_OBSERVE_PER_SCAN);
+    scheduleScanContinuation(hasMore);
+  }
+
+  // --- Bilingual Mode Helpers ---
 
   function extractCleanText(el) {
     var parts = [];
     function walk(n) {
       if (n.nodeType === 3) {
-        var val = (n.__jbOrigVal !== undefined) ? n.__jbOrigVal : n.nodeValue;
-        if (val) parts.push(val);
+        if (n.nodeValue) parts.push(n.nodeValue);
         return;
       }
       if (n.nodeType !== 1) return;
@@ -1120,18 +1956,6 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
     return false;
   }
 
-  function shouldTranslateText(txt) {
-    if (!txt || txt.length < 3 || txt.length > 2600) return false;
-    if (/^(https?:\/\/|www\.|\/|[0-9\s.,:%$€£¥+\-*/=()[\]{}|<>#@!~`^&_\\]+)$/i.test(txt)) return false;
-    var tlBase = curLang.split('-')[0].toLowerCase();
-    var cjk = (txt.match(/[\u4e00-\u9fff]/g) || []).length;
-    var letters = (txt.match(/[A-Za-z\u00C0-\u024F\u0400-\u04FF\u3040-\u30FF\uAC00-\uD7AF]/g) || []).length;
-    if (cjk + letters < 2) return false;
-    if (curLang === 'zh-CN' && cjk > (cjk + letters) * 0.55) return false;
-    if (curLang === 'en' && cjk === 0 && /^[\x00-\x7F\u2000-\u206F]+$/.test(txt)) return false;
-    return true;
-  }
-
   function resolveLeafTarget(el) {
     var linkChild = null;
     var linkCount = 0;
@@ -1153,45 +1977,78 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
     return el;
   }
 
-  function collectCandidates(root) {
-    if (!root || !root.querySelectorAll) return;
+  function collectBilingualCandidates(root) {
+    if (!root || !root.querySelectorAll || !active || curMode !== 'bilingual') return;
     pruneDetachedIds(false);
     var sel = 'p,h1,h2,h3,h4,h5,h6,li,blockquote,td,th,figcaption,dt,dd,summary,[dir="auto"],.commtext,.comment-body,.markdown-body > div';
     var list = root.querySelectorAll(sel);
-    for (var i = 0; i < list.length; i++) {
+    var observedCount = 0;
+    var hitMapCap = false;
+    var i = 0;
+    for (; i < list.length && observedCount < MAX_OBSERVE_PER_SCAN; i++) {
       var raw = list[i];
-      if (SKIP_TAGS[raw.tagName]) continue;
-      if (raw.closest && raw.closest(SKIP_CLOSEST)) continue;
+      if (BILINGUAL_SKIP_TAGS[raw.tagName]) continue;
+      if (raw.closest && raw.closest(BILINGUAL_SKIP_CLOSEST)) continue;
       if (hasBlockCandidateDescendant(raw)) continue;
 
       var target = resolveLeafTarget(raw);
       if (!target || !target.isConnected) continue;
       if (target.hasAttribute('data-jb-tid') || target.hasAttribute('data-jb-translated')) continue;
-      if (target.closest && target.closest(SKIP_CLOSEST)) continue;
+      if (target.closest && target.closest(BILINGUAL_SKIP_CLOSEST)) continue;
 
       var txt = extractCleanText(target);
-      var minLen = (target.tagName && target.tagName.charAt(0) === 'H') ? 3 : 6;
-      if (txt.length < minLen || !shouldTranslateText(txt)) continue;
+      var isHeading = !!(target.tagName && target.tagName.charAt(0) === 'H');
+      if (!shouldTranslateText(txt, 'bilingual', isHeading)) continue;
+
+      if (idMap.size >= MAX_ID_MAP_SIZE) {
+        pruneDetachedIds(true);
+        if (idMap.size >= MAX_ID_MAP_SIZE) {
+          hitMapCap = true;
+          break;
+        }
+      }
 
       var tid = nextId++;
       target.setAttribute('data-jb-tid', String(tid));
       idMap.set(tid, wrapNodeRef(target));
       if (io) io.observe(target);
+      observedCount++;
     }
+
+    var hasMore = hitMapCap || (i < list.length && observedCount >= MAX_OBSERVE_PER_SCAN);
+    scheduleScanContinuation(hasMore);
   }
 
-  function syncTextNodesForMode(el, mode) {
-    for (var n = el.firstChild; n; n = n.nextSibling) {
-      if (n.nodeType !== 3) continue;
-      if (mode === 'replace') {
-        if (n.__jbOrigVal === undefined) n.__jbOrigVal = n.nodeValue;
-        n.nodeValue = '';
-      } else {
-        if (n.__jbOrigVal !== undefined) {
-          n.nodeValue = n.__jbOrigVal;
-          delete n.__jbOrigVal;
-        }
-      }
+  function enqueueBilingualElement(el) {
+    if (!active || !el || el.hasAttribute('data-jb-translated') || el.hasAttribute('data-jb-inflight')) return;
+    var tid = parseInt(el.getAttribute('data-jb-tid') || '0', 10);
+    if (!tid) return;
+    if (!el.isConnected) {
+      idMap.delete(tid);
+      releaseCandidateNode(el);
+      return;
+    }
+    var txt = extractCleanText(el);
+    var isHeading = !!(el.tagName && el.tagName.charAt(0) === 'H');
+    if (!shouldTranslateText(txt, 'bilingual', isHeading)) {
+      idMap.delete(tid);
+      releaseCandidateNode(el);
+      return;
+    }
+    el.setAttribute('data-jb-inflight', '1');
+    submitTranslationTask(txt, {
+      kind: 'bilingual',
+      elRef: wrapNodeRef(el),
+      tid: tid
+    });
+  }
+
+  function collectCandidates(root) {
+    if (!active || !root) return;
+    if (curMode === 'replace') {
+      collectReplaceCandidates(root);
+    } else {
+      collectBilingualCandidates(root);
     }
   }
 
@@ -1201,8 +2058,22 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
     var batch = [];
     while (pendingQueue.length > 0 && batch.length < 16) {
       var nextItem = pendingQueue.shift();
-      if (getConnectedMappedEl(nextItem.id)) {
+      var text = repIdToText.get(nextItem.id);
+      if (text === undefined) continue;
+      var entry = inflightByText.get(text);
+      if (!entry || entry.repId !== nextItem.id) continue;
+      var alive = [];
+      for (var i = 0; i < entry.tasks.length; i++) {
+        if (isTaskConnected(entry.tasks[i])) {
+          alive.push(entry.tasks[i]);
+        }
+      }
+      if (alive.length > 0) {
+        entry.tasks = alive;
         batch.push(nextItem);
+      } else {
+        inflightByText.delete(text);
+        repIdToText.delete(nextItem.id);
       }
     }
     if (batch.length > 0 && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.jbTranslate) {
@@ -1218,108 +2089,191 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
     }
   }
 
-  function enqueueElement(el) {
-    if (!active || !el || el.hasAttribute('data-jb-translated') || el.hasAttribute('data-jb-inflight')) return;
-    var tid = parseInt(el.getAttribute('data-jb-tid') || '0', 10);
-    if (!tid) return;
-    if (!el.isConnected) {
-      idMap.delete(tid);
-      releaseCandidateNode(el);
-      return;
+  function cleanupDomAndObservers(clearPageCache) {
+    pendingQueue = [];
+    pendingRescan = false;
+    pendingPrune = false;
+    hasMoreUnscanned = false;
+    if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+    if (rescanTimer) { clearTimeout(rescanTimer); rescanTimer = null; }
+    if (scanContinueTimer) { clearTimeout(scanContinueTimer); scanContinueTimer = null; }
+    if (scrollContinueTimer) { clearTimeout(scrollContinueTimer); scrollContinueTimer = null; }
+    if (scrollListenerBound && window.removeEventListener) {
+      window.removeEventListener('scroll', onScrollContinue);
+      scrollListenerBound = false;
     }
-    var txt = extractCleanText(el);
-    if (!shouldTranslateText(txt)) {
-      idMap.delete(tid);
-      releaseCandidateNode(el);
-      return;
+    if (io) { io.disconnect(); io = null; }
+    if (mo) { mo.disconnect(); mo = null; }
+
+    idMap.clear();
+    inflightByText.clear();
+    repIdToText.clear();
+    if (clearPageCache) {
+      pageTextCache.clear();
     }
-    el.setAttribute('data-jb-inflight', '1');
-    pendingQueue.push({ id: tid, text: txt });
-    if (!flushTimer) {
-      flushTimer = setTimeout(flushPending, 65);
+
+    // Lossless restore of modified TextNodes (do not overwrite external React re-renders)
+    for (var i = 0; i < modifiedTextRefs.length; i++) {
+      var tn = unwrapNodeRef(modifiedTextRefs[i]);
+      if (!tn || !tn.isConnected) continue;
+      var lastW = lastWrittenTextMap.get(tn);
+      var origV = origTextMap.get(tn);
+      if (origV !== undefined && tn.nodeValue === lastW) {
+        tn.nodeValue = origV;
+      }
+    }
+    modifiedTextRefs = [];
+    modifiedTextSet = new WeakSet();
+    origTextMap = new WeakMap();
+    lastWrittenTextMap = new WeakMap();
+
+    // Lossless restore of modified Attributes (do not overwrite external mutations)
+    for (var a = 0; a < modifiedAttrRefs.length; a++) {
+      var ael = unwrapNodeRef(modifiedAttrRefs[a]);
+      if (!ael || !ael.isConnected) continue;
+      var origBucket = origAttrMap.get(ael);
+      var lastBucket = lastWrittenAttrMap.get(ael);
+      if (origBucket && lastBucket) {
+        origBucket.forEach(function(origAttrVal, attrName) {
+          if (ael.getAttribute(attrName) === lastBucket.get(attrName)) {
+            ael.setAttribute(attrName, origAttrVal);
+          }
+        });
+      }
+    }
+    modifiedAttrRefs = [];
+    modifiedAttrSet = new WeakSet();
+    origAttrMap = new WeakMap();
+    lastWrittenAttrMap = new WeakMap();
+    processedAttrMap = new WeakMap();
+    inflightAttrMap = new WeakMap();
+
+    observedReplaceEls = new WeakSet();
+    replaceElToId = new WeakMap();
+    inlineClaimedEls = new WeakSet();
+    claimedTextNodes = new WeakSet();
+    processedTextNodes = new WeakSet();
+    inflightTextNodes = new WeakSet();
+
+    // Cleanup bilingual DOM artifacts & style tag
+    if (document.documentElement) {
+      document.documentElement.removeAttribute('data-jb-trans-mode');
+    }
+    var tagged = document.querySelectorAll('[data-jb-translated],[data-jb-tid],[data-jb-inflight],[data-jb-flex-wrap]');
+    for (var t = 0; t < tagged.length; t++) {
+      var el = tagged[t];
+      el.removeAttribute('data-jb-translated');
+      el.removeAttribute('data-jb-tid');
+      el.removeAttribute('data-jb-inflight');
+      el.removeAttribute('data-jb-flex-wrap');
+    }
+    var blocks = document.querySelectorAll('.__jb_trans_block');
+    for (var b = 0; b < blocks.length; b++) {
+      if (blocks[b].parentNode) blocks[b].parentNode.removeChild(blocks[b]);
+    }
+    removeStyle();
+  }
+
+  function startEngine(mode, lang, epoch) {
+    curMode = mode || 'bilingual';
+    curLang = lang || 'zh-CN';
+    curEpoch = epoch || 1;
+    active = true;
+
+    if (curMode === 'bilingual') {
+      ensureStyle();
+      if (document.documentElement) {
+        document.documentElement.setAttribute('data-jb-trans-mode', curMode);
+      }
+    }
+
+    if (!io) {
+      io = new IntersectionObserver(function(entries) {
+        if (!active) return;
+        for (var i = 0; i < entries.length; i++) {
+          if (entries[i].isIntersecting) {
+            var target = entries[i].target;
+            io.unobserve(target);
+            if (curMode === 'replace') {
+              processReplaceElement(target);
+            } else {
+              enqueueBilingualElement(target);
+            }
+          }
+        }
+      }, { rootMargin: '360px 0px' });
+    }
+
+    if (!scrollListenerBound && window.addEventListener) {
+      window.addEventListener('scroll', onScrollContinue, { passive: true });
+      scrollListenerBound = true;
+    }
+
+    collectCandidates(document.body || document.documentElement);
+
+    if (!mo && document.body) {
+      mo = new MutationObserver(function(muts) {
+        if (!active) return;
+        var addedAny = false;
+        var removedAny = false;
+        for (var i = 0; i < muts.length; i++) {
+          if (!addedAny) {
+            var added = muts[i].addedNodes;
+            for (var j = 0; j < added.length; j++) {
+              var nd = added[j];
+              if (nd.nodeType === 1 && !(nd.classList && nd.classList.contains('__jb_trans_block'))) {
+                addedAny = true;
+                break;
+              }
+            }
+          }
+          if (!removedAny && idMap.size > 0) {
+            var removed = muts[i].removedNodes;
+            for (var r = 0; r < removed.length; r++) {
+              var rm = removed[r];
+              if (rm.nodeType === 1 && !(rm.classList && rm.classList.contains('__jb_trans_block'))) {
+                removedAny = true;
+                break;
+              }
+            }
+          }
+          if (addedAny && removedAny) break;
+        }
+        if (addedAny) pendingRescan = true;
+        if (removedAny) pendingPrune = true;
+        if ((pendingRescan || pendingPrune) && !rescanTimer) {
+          rescanTimer = setTimeout(function() {
+            rescanTimer = null;
+            if (!active) return;
+            if (pendingPrune) {
+              pendingPrune = false;
+              pruneDetachedIds(true);
+            }
+            if (pendingRescan) {
+              pendingRescan = false;
+              collectCandidates(document.body);
+            }
+          }, 350);
+        }
+      });
+      mo.observe(document.body, { childList: true, subtree: true });
     }
   }
 
   window.__jbTranslateCtl = {
     activate: function(mode, lang, epoch) {
-      curMode = mode || 'bilingual';
-      curLang = lang || 'zh-CN';
-      curEpoch = epoch || 1;
-      active = true;
-      ensureStyle();
-      document.documentElement.setAttribute('data-jb-trans-mode', curMode);
-
-      if (!io) {
-        io = new IntersectionObserver(function(entries) {
-          if (!active) return;
-          for (var i = 0; i < entries.length; i++) {
-            if (entries[i].isIntersecting) {
-              io.unobserve(entries[i].target);
-              enqueueElement(entries[i].target);
-            }
-          }
-        }, { rootMargin: '360px 0px' });
-      }
-
-      collectCandidates(document.body || document.documentElement);
-
-      if (!mo && document.body) {
-        mo = new MutationObserver(function(muts) {
-          if (!active) return;
-          var addedAny = false;
-          var removedAny = false;
-          for (var i = 0; i < muts.length; i++) {
-            if (!addedAny) {
-              var added = muts[i].addedNodes;
-              for (var j = 0; j < added.length; j++) {
-                var nd = added[j];
-                if (nd.nodeType === 1 && !(nd.classList && nd.classList.contains('__jb_trans_block'))) {
-                  addedAny = true;
-                  break;
-                }
-              }
-            }
-            if (!removedAny && idMap.size > 0) {
-              var removed = muts[i].removedNodes;
-              for (var r = 0; r < removed.length; r++) {
-                var rm = removed[r];
-                if (rm.nodeType === 1 && !(rm.classList && rm.classList.contains('__jb_trans_block'))) {
-                  removedAny = true;
-                  break;
-                }
-              }
-            }
-            if (addedAny && removedAny) break;
-          }
-          if (addedAny) pendingRescan = true;
-          if (removedAny) pendingPrune = true;
-          if ((pendingRescan || pendingPrune) && !rescanTimer) {
-            rescanTimer = setTimeout(function() {
-              rescanTimer = null;
-              if (!active) return;
-              if (pendingPrune) {
-                pendingPrune = false;
-                pruneDetachedIds(true);
-              }
-              if (pendingRescan) {
-                pendingRescan = false;
-                collectCandidates(document.body);
-              }
-            }, 350);
-          }
-        });
-        mo.observe(document.body, { childList: true, subtree: true });
-      }
+      var nextLang = lang || 'zh-CN';
+      cleanupDomAndObservers(nextLang !== curLang);
+      inlineFallbackCount = 0;
+      startEngine(mode || 'bilingual', nextLang, epoch || (curEpoch + 1));
       return true;
     },
 
-    setMode: function(mode) {
-      curMode = mode || 'bilingual';
-      document.documentElement.setAttribute('data-jb-trans-mode', curMode);
-      var translated = document.querySelectorAll('[data-jb-translated="1"]');
-      for (var i = 0; i < translated.length; i++) {
-        syncTextNodesForMode(translated[i], curMode);
-      }
+    setMode: function(mode, epoch) {
+      var nextMode = mode || 'bilingual';
+      var nextEpoch = (typeof epoch === 'number' && epoch > 0) ? epoch : (curEpoch + 1);
+      cleanupDomAndObservers(false);
+      startEngine(nextMode, curLang, nextEpoch);
       return true;
     },
 
@@ -1327,69 +2281,57 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
       if (!active || epoch !== curEpoch || !Array.isArray(items)) return;
       for (var i = 0; i < items.length; i++) {
         var it = items[i];
-        var el = getConnectedMappedEl(it.id);
-        idMap.delete(it.id);
-        if (!el) continue;
-        el.removeAttribute('data-jb-inflight');
+        var text = repIdToText.get(it.id);
+        repIdToText.delete(it.id);
+        if (text === undefined) continue;
+        var entry = inflightByText.get(text);
+        if (!entry || entry.repId !== it.id) continue;
+        inflightByText.delete(text);
+
         if (!it.ok || !it.text) {
-          el.removeAttribute('data-jb-tid');
+          for (var f = 0; f < entry.tasks.length; f++) {
+            releaseFailedTask(entry.tasks[f]);
+          }
           continue;
         }
-        var existing = null;
-        for (var k = 0; k < el.children.length; k++) {
-          if (el.children[k].classList && el.children[k].classList.contains('__jb_trans_block')) {
-            existing = el.children[k];
-            break;
+
+        var anyApplied = false;
+        for (var t = 0; t < entry.tasks.length; t++) {
+          if (applyTaskTranslation(entry.tasks[t], it.text)) {
+            anyApplied = true;
           }
         }
-        if (!existing) {
-          existing = document.createElement('span');
-          existing.className = '__jb_trans_block';
-          existing.setAttribute('translate', 'no');
-          var cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
-          if (cs && (cs.display === 'flex' || cs.display === 'inline-flex') && cs.flexDirection === 'row') {
-            el.setAttribute('data-jb-flex-wrap', '1');
-          }
-          el.appendChild(existing);
+        if (anyApplied) {
+          setPageCache(text, it.text);
         }
-        existing.textContent = it.text;
-        el.setAttribute('data-jb-translated', '1');
-        el.removeAttribute('data-jb-tid');
-        syncTextNodesForMode(el, curMode);
       }
       pruneDetachedIds(false);
     },
 
+    prune: function() {
+      pruneDetachedIds(true);
+      return idMap.size;
+    },
+
     stats: function() {
-      return { active: active, mapSize: idMap.size, pending: pendingQueue.length };
+      return {
+        active: active,
+        mode: curMode,
+        mapSize: idMap.size,
+        pending: pendingQueue.length,
+        inflightTexts: inflightByText.size,
+        pageCacheSize: pageTextCache.size,
+        textModified: modifiedTextRefs.length,
+        attrModified: modifiedAttrRefs.length,
+        inlineFallbacks: inlineFallbackCount
+      };
     },
 
     restore: function() {
       active = false;
       curEpoch++;
-      pendingQueue = [];
-      pendingRescan = false;
-      pendingPrune = false;
-      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
-      if (rescanTimer) { clearTimeout(rescanTimer); rescanTimer = null; }
-      if (io) { io.disconnect(); io = null; }
-      if (mo) { mo.disconnect(); mo = null; }
-      idMap.clear();
-
-      document.documentElement.removeAttribute('data-jb-trans-mode');
-      var translated = document.querySelectorAll('[data-jb-translated],[data-jb-tid],[data-jb-inflight],[data-jb-flex-wrap]');
-      for (var i = 0; i < translated.length; i++) {
-        var el = translated[i];
-        syncTextNodesForMode(el, 'bilingual');
-        el.removeAttribute('data-jb-translated');
-        el.removeAttribute('data-jb-tid');
-        el.removeAttribute('data-jb-inflight');
-        el.removeAttribute('data-jb-flex-wrap');
-      }
-      var blocks = document.querySelectorAll('.__jb_trans_block');
-      for (var j = 0; j < blocks.length; j++) {
-        if (blocks[j].parentNode) blocks[j].parentNode.removeChild(blocks[j]);
-      }
+      inlineFallbackCount = 0;
+      cleanupDomAndObservers(true);
       return true;
     }
   };

@@ -830,7 +830,7 @@ private final class SafariTabZoomAnimator: NSObject, UIViewControllerAnimatedTra
 
 // MARK: - Horizontal Scrollable Space Capsule Pill (iOS 15.0+ UIKit)
 
-private final class SpaceCapsulePillView: UIControl, UIContextMenuInteractionDelegate {
+private final class SpaceCapsulePillView: UIControl {
     let space: SpaceProfile
     private var role: JBGlassPalette.SemanticRole
     private var isSelectedPill: Bool
@@ -861,7 +861,7 @@ private final class SpaceCapsulePillView: UIControl, UIContextMenuInteractionDel
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.text = space.isStandard ? "默认" : (space.isIncognito ? "无痕" : space.displayName)
         titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
 
         let stack = UIStackView(arrangedSubviews: [iconView, titleLabel])
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -939,7 +939,7 @@ private final class SpaceCapsulePillView: UIControl, UIContextMenuInteractionDel
         onSelect?(space)
     }
 
-    func contextMenuInteraction(
+    override func contextMenuInteraction(
         _ interaction: UIContextMenuInteraction,
         configurationForMenuAtLocation location: CGPoint
     ) -> UIContextMenuConfiguration? {
@@ -1583,9 +1583,9 @@ final class TabSwitcherSheet: UIViewController,
             tf.returnKeyType = .done
         }
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
-        alert.addAction(UIAlertAction(title: "新建并切入", style: .default) { [weak self] _ in
+        alert.addAction(UIAlertAction(title: "新建并切入", style: .default) { [weak self, weak alert] _ in
             guard let self = self else { return }
-            let raw = alert.textFields?.first?.text ?? ""
+            let raw = alert?.textFields?.first?.text ?? ""
             if let created = self.onCreateCustomSpace?(raw) {
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 self.refreshSpacesFromHost(targetSpaceId: created.id, notifyHostSwitch: true, animatedScroll: true)
@@ -1621,9 +1621,9 @@ final class TabSwitcherSheet: UIViewController,
             tf.returnKeyType = .done
         }
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
-        alert.addAction(UIAlertAction(title: "保存", style: .default) { [weak self] _ in
+        alert.addAction(UIAlertAction(title: "保存", style: .default) { [weak self, weak alert] _ in
             guard let self = self else { return }
-            let raw = alert.textFields?.first?.text ?? ""
+            let raw = alert?.textFields?.first?.text ?? ""
             let cleaned = SpaceProfile.normalizeName(raw, fallback: "")
             guard !cleaned.isEmpty else {
                 JBToastBanner.show(

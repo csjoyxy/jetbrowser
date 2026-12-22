@@ -1053,6 +1053,7 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
   var MAX_PAGE_CACHE = 800;
   var PAGE_CACHE_EVICT = 200;
   var MAX_SHADOW_DEPTH = 2;
+  var MAX_SELECT_OPTIONS_EAGER = 30;
 
   var RE_URL_PATH_EMAIL = /^(https?:\/\/|www\.|mailto:|\/[\w\-./]+|[\w.+-]+@[\w.-]+\.[a-z]{2,})$/i;
   var RE_PURE_NUM_SYM = /^#?[0-9\s.,:%$€£¥+\-*/=()[\]{}|<>#@!~^&_\\]+$/;
@@ -1317,6 +1318,8 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
     var names = null;
     if (tag === 'INPUT' || tag === 'TEXTAREA') {
       names = ['placeholder', 'title', 'aria-label'];
+    } else if (tag === 'SELECT') {
+      names = ['title', 'aria-label'];
     } else if (isInteractiveControl(el)) {
       names = ['title'];
       if (!hasVisibleTextOutsideMedia(el)) {
@@ -1747,19 +1750,126 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
     return true;
   }
 
+  function enqueueNamedAttr(el, attrName) {
+    if (!active || !el || !el.isConnected || !attrName || isProtectedElement(el)) return false;
+    var doneSet = processedAttrMap.get(el);
+    var flySet = inflightAttrMap.get(el);
+    if ((doneSet && doneSet.has(attrName)) || (flySet && flySet.has(attrName))) return false;
+    if (!el.hasAttribute || !el.hasAttribute(attrName)) return false;
+    var raw = el.getAttribute(attrName);
+    if (!raw) return false;
+    var trimmed = raw.trim();
+    if (!shouldTranslateText(trimmed, 'replace', false)) return false;
+    getAttrFlagSet(inflightAttrMap, el, true).add(attrName);
+    submitTranslationTask(trimmed, {
+      kind: 'attr',
+      elRef: wrapNodeRef(el),
+      attr: attrName
+    });
+    return true;
+  }
+
   function enqueueAttrs(el) {
     if (!active || !el || !el.isConnected || isProtectedElement(el)) return;
     var items = getTranslatableAttrs(el);
     if (!items) return;
-    var flySet = getAttrFlagSet(inflightAttrMap, el, true);
     for (var i = 0; i < items.length; i++) {
-      var it = items[i];
-      flySet.add(it.attr);
-      submitTranslationTask(it.trimmed, {
-        kind: 'attr',
-        elRef: wrapNodeRef(el),
-        attr: it.attr
-      });
+      enqueueNamedAttr(el, items[i].attr);
+    }
+  }
+
+  function getAllSelectOptions(selectEl) {
+    if (!selectEl) return [];
+    if (selectEl.options && typeof selectEl.options.length === 'number') {
+      return selectEl.options;
+    }
+    return selectEl.querySelectorAll ? selectEl.querySelectorAll('option') : [];
+  }
+
+  function getTargetSelectOptions(selectEl) {
+    var opts = getAllSelectOptions(selectEl);
+    var len = opts ? opts.length : 0;
+    if (len === 0) return [];
+    var out = [];
+    if (len <= MAX_SELECT_OPTIONS_EAGER) {
+      for (var i = 0; i < len; i++) {
+        if (opts[i]) out.push(opts[i]);
+      }
+      return out;
+    }
+    if (selectEl.multiple) {
+      for (var m = 0; m < len && out.length < 5; m++) {
+        if (opts[m] && opts[m].selected === true) {
+          out.push(opts[m]);
+        }
+      }
+      return out;
+    }
+    var idx = (typeof selectEl.selectedIndex === 'number' && selectEl.selectedIndex >= 0 && selectEl.selectedIndex < len)
+      ? selectEl.selectedIndex
+      : 0;
+    return opts[idx] ? [opts[idx]] : [];
+  }
+
+  function hasTranslatableSelectContent(selectEl) {
+    if (!selectEl || selectEl.tagName !== 'SELECT' || isProtectedElement(selectEl)) return false;
+    var allOpts = getAllSelectOptions(selectEl);
+    var total = allOpts ? allOpts.length : 0;
+    var targets = getTargetSelectOptions(selectEl);
+    for (var i = 0; i < targets.length; i++) {
+      var opt = targets[i];
+      if (!opt || !opt.hasAttribute || !opt.hasAttribute('value') || isProtectedElement(opt)) continue;
+      var lbl = opt.hasAttribute('label') ? (opt.getAttribute('label') || '').trim() : '';
+      if (lbl.length > 0) {
+        if (shouldTranslateText(lbl, 'replace', false)) return true;
+      } else if (hasDirectTranslatableText(opt)) {
+        return true;
+      }
+    }
+    if (total <= MAX_SELECT_OPTIONS_EAGER && selectEl.querySelectorAll) {
+      var groups = selectEl.querySelectorAll('optgroup');
+      for (var g = 0; g < groups.length; g++) {
+        var grp = groups[g];
+        if (!grp || isProtectedElement(grp) || !grp.hasAttribute || !grp.hasAttribute('label')) continue;
+        var glbl = (grp.getAttribute('label') || '').trim();
+        if (glbl.length > 0 && shouldTranslateText(glbl, 'replace', false)) return true;
+      }
+    }
+    return false;
+  }
+
+  function enqueueSelectOptions(selectEl) {
+    if (!active || !selectEl || !selectEl.isConnected || isProtectedElement(selectEl)) return;
+    var allOpts = getAllSelectOptions(selectEl);
+    var total = allOpts ? allOpts.length : 0;
+    var targets = getTargetSelectOptions(selectEl);
+    for (var i = 0; i < targets.length; i++) {
+      var opt = targets[i];
+      if (!opt || !opt.isConnected || isProtectedElement(opt)) continue;
+      if (!opt.hasAttribute || !opt.hasAttribute('value')) continue;
+      var lbl = opt.hasAttribute('label') ? (opt.getAttribute('label') || '').trim() : '';
+      if (lbl.length > 0) {
+        enqueueNamedAttr(opt, 'label');
+      } else {
+        for (var c = opt.firstChild; c; c = c.nextSibling) {
+          if (c.nodeType === 3) {
+            enqueueTextNode(c);
+          }
+        }
+      }
+    }
+    if (total <= MAX_SELECT_OPTIONS_EAGER && selectEl.querySelectorAll) {
+      var groups = selectEl.querySelectorAll('optgroup');
+      for (var g = 0; g < groups.length; g++) {
+        var grp = groups[g];
+        if (!grp || !grp.isConnected || isProtectedElement(grp)) continue;
+        if (grp.hasAttribute && grp.hasAttribute('label')) {
+          var glbl = (grp.getAttribute('label') || '').trim();
+          if (glbl.length > 0) {
+            enqueueNamedAttr(grp, 'label');
+          }
+        }
+      }
     }
   }
 
@@ -1774,7 +1884,7 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
         }
         var p = tn.parentNode;
         if (p && p.nodeType === 1) {
-          if (REPLACE_SKIP_TAGS[p.tagName] || isProtectedElement(p)) continue;
+          if (REPLACE_SKIP_TAGS[p.tagName] || p.tagName === 'OPTION' || (p.closest && p.closest('select')) || isProtectedElement(p)) continue;
           if (p !== rootNode && !inlineClaimedEls.has(p) && buildInlineSentencePlan(p)) {
             enqueueInlineContainer(p);
             if (claimedTextNodes.has(tn)) continue;
@@ -1814,6 +1924,11 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
     if (isProtectedElement(el)) return;
 
     enqueueAttrs(el);
+
+    if (el.tagName === 'SELECT') {
+      enqueueSelectOptions(el);
+      return;
+    }
 
     if (REPLACE_SKIP_TAGS[el.tagName]) return;
 
@@ -1890,6 +2005,10 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
         if (attrScanned < MAX_ATTRS_PER_SCAN && hasTranslatableAttr(el)) {
           shouldObserve = true;
           attrScanned++;
+        }
+
+        if (!shouldObserve && tag === 'SELECT' && hasTranslatableSelectContent(el)) {
+          shouldObserve = true;
         }
 
         if (!skipSubtree) {

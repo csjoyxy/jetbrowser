@@ -716,6 +716,7 @@ struct SitePolicyOverride: Codable, Equatable {
     var autoTranslate: Bool? = nil
     var pageZoomPercent: Int? = nil
     var autoLowPowerMode: Bool? = nil
+    var appMode: Bool? = nil
 
     var isDefault: Bool {
         uaMode == "inherit"
@@ -726,6 +727,7 @@ struct SitePolicyOverride: Codable, Equatable {
             && autoTranslate == nil
             && (pageZoomPercent == nil || pageZoomPercent == 100)
             && (autoLowPowerMode ?? false) == false
+            && appMode == nil
     }
 }
 
@@ -888,6 +890,8 @@ struct BrowserConfig: Codable {
     var translateOpenAIKey: String? = nil
     var translateOpenAIModel: String? = nil
     var logLevel: String? = JBLogLevel.standard.rawValue
+    var appModeFabEdge: String? = nil
+    var appModeFabYRatio: Double? = nil
 
     enum CodingKeys: String, CodingKey {
         case addressBarPosition
@@ -926,6 +930,8 @@ struct BrowserConfig: Codable {
         case translateOpenAIKey
         case translateOpenAIModel
         case logLevel
+        case appModeFabEdge
+        case appModeFabYRatio
     }
 
     init() {}
@@ -968,6 +974,59 @@ struct BrowserConfig: Codable {
         translateOpenAIKey = try? c.decodeIfPresent(String.self, forKey: .translateOpenAIKey)
         translateOpenAIModel = try? c.decodeIfPresent(String.self, forKey: .translateOpenAIModel)
         logLevel = (try? c.decodeIfPresent(String.self, forKey: .logLevel)) ?? JBLogLevel.standard.rawValue
+        appModeFabEdge = try? c.decodeIfPresent(String.self, forKey: .appModeFabEdge)
+        appModeFabYRatio = try? c.decodeIfPresent(Double.self, forKey: .appModeFabYRatio)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(addressBarPosition, forKey: .addressBarPosition)
+        try c.encodeIfPresent(autoMinimizeOnScroll, forKey: .autoMinimizeOnScroll)
+        try c.encode(searchEngine, forKey: .searchEngine)
+        try c.encode(customSearchTemplate, forKey: .customSearchTemplate)
+        try c.encode(defaultUAMode, forKey: .defaultUAMode)
+        try c.encode(webCompatEnabled, forKey: .webCompatEnabled)
+        try c.encode(unlockExperimentalWebKit, forKey: .unlockExperimentalWebKit)
+        try c.encode(lockdownGlobalPolicy, forKey: .lockdownGlobalPolicy)
+        try c.encodeIfPresent(lockdownDefaultAutoV014Applied, forKey: .lockdownDefaultAutoV014Applied)
+        try c.encodeIfPresent(customLockdownWhitelist, forKey: .customLockdownWhitelist)
+        try c.encode(domPurifierEnabled, forKey: .domPurifierEnabled)
+        try c.encode(blockPopupsWithoutGesture, forKey: .blockPopupsWithoutGesture)
+        try c.encodeIfPresent(popupPolicy, forKey: .popupPolicy)
+        try c.encode(userscriptsEnabled, forKey: .userscriptsEnabled)
+        try c.encode(idleDehydrateMinutes, forKey: .idleDehydrateMinutes)
+        try c.encode(jetsamBgGuardEnabled, forKey: .jetsamBgGuardEnabled)
+        try c.encode(targetJetsamBand, forKey: .targetJetsamBand)
+        try c.encode(maxWebContentMB, forKey: .maxWebContentMB)
+        try c.encodeIfPresent(maxWebContentDefaultV017Applied, forKey: .maxWebContentDefaultV017Applied)
+        try c.encode(appearanceMode, forKey: .appearanceMode)
+        try c.encode(activeSpaceId, forKey: .activeSpaceId)
+        try c.encode(selectedTabIdsBySpace, forKey: .selectedTabIdsBySpace)
+        try c.encode(tabs, forKey: .tabs)
+        try c.encodeIfPresent(spaces, forKey: .spaces)
+        try c.encodeIfPresent(spacesMigrationV019Applied, forKey: .spacesMigrationV019Applied)
+        try c.encodeIfPresent(pendingPurgeSpaceUUIDs, forKey: .pendingPurgeSpaceUUIDs)
+        try c.encode(siteOverrides, forKey: .siteOverrides)
+        try c.encode(trustedCertFingerprints, forKey: .trustedCertFingerprints)
+        try c.encodeIfPresent(translateProvider, forKey: .translateProvider)
+        try c.encodeIfPresent(translateDisplayMode, forKey: .translateDisplayMode)
+        try c.encodeIfPresent(translateTargetLang, forKey: .translateTargetLang)
+        try c.encodeIfPresent(autoTranslateForeignPages, forKey: .autoTranslateForeignPages)
+        try c.encodeIfPresent(translateOpenAIBaseURL, forKey: .translateOpenAIBaseURL)
+        try c.encodeIfPresent(translateOpenAIKey, forKey: .translateOpenAIKey)
+        try c.encodeIfPresent(translateOpenAIModel, forKey: .translateOpenAIModel)
+        try c.encodeIfPresent(logLevel, forKey: .logLevel)
+        try c.encodeIfPresent(appModeFabEdge, forKey: .appModeFabEdge)
+        try c.encodeIfPresent(appModeFabYRatio, forKey: .appModeFabYRatio)
+    }
+
+    var effectiveAppModeFabEdge: String {
+        appModeFabEdge == "left" ? "left" : "right"
+    }
+
+    var effectiveAppModeFabYRatio: Double {
+        guard let raw = appModeFabYRatio, raw.isFinite else { return 0.74 }
+        return min(1.0, max(0.0, raw))
     }
 
     var effectiveSpaces: [SpaceProfile] {
@@ -1064,6 +1123,61 @@ struct BrowserConfig: Codable {
 
     var activeSpaceProfile: SpaceProfile {
         resolvedSpace(for: activeSpaceId)
+    }
+
+    func spaceAppModeEnabled(for spaceId: String) -> Bool {
+        spaceProfile(for: spaceId)?.appModeEnabled == true
+    }
+
+    @discardableResult
+    mutating func setSpaceAppMode(spaceId: String, enabled: Bool) -> SpaceProfile? {
+        var list = effectiveSpaces
+        guard let idx = list.firstIndex(where: { $0.id == spaceId }) else {
+            return nil
+        }
+        list[idx].appModeEnabled = enabled ? true : nil
+        spaces = list
+        return list[idx]
+    }
+
+    static func shouldUseAppMode(
+        forURL urlString: String?,
+        spaceId: String,
+        isStartPage: Bool,
+        isStandbyCard: Bool,
+        isErrorOverlay: Bool,
+        tempChromeRevealed: Bool,
+        config: BrowserConfig
+    ) -> Bool {
+        if isStartPage || isStandbyCard || isErrorOverlay || tempChromeRevealed {
+            return false
+        }
+        let host = JBURLHelper.hostKey(urlString)
+        if !host.isEmpty, let siteOverride = config.siteOverrides[host]?.appMode {
+            return siteOverride
+        }
+        return config.spaceAppModeEnabled(for: spaceId)
+    }
+
+    static func computeClampedFabLayout(
+        containerWidth: Double,
+        safeTop: Double,
+        safeBottom: Double,
+        safeLeft: Double,
+        safeRight: Double,
+        buttonSize: Double,
+        edge: String,
+        yRatio: Double
+    ) -> (x: Double, y: Double, clampedRatio: Double) {
+        let minY = safeTop + 60.0
+        let maxY = max(minY, safeBottom - 16.0 - buttonSize)
+        let finiteRatio = yRatio.isFinite ? yRatio : 0.74
+        let clampedRatio = min(1.0, max(0.0, finiteRatio))
+        let y = minY + (maxY - minY) * clampedRatio
+        let leftX = safeLeft + 8.0
+        let rightX = max(leftX, containerWidth - safeRight - 8.0 - buttonSize)
+        let x = (edge == "left") ? leftX : rightX
+        return (x: x, y: y, clampedRatio: clampedRatio)
     }
 
     mutating func enqueuePendingPurgeUUID(_ rawUUID: String) {

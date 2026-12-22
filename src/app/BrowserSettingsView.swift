@@ -28,6 +28,7 @@ final class BrowserSettingsBridgeModel: ObservableObject {
     var onRenameCustomSpace: ((String, String, String?) -> SpaceProfile?)?
     var onDeleteCustomSpace: ((String) -> Bool)?
     var onPurgePersonaSpace: ((String) -> Void)?
+    var onSetSpaceAppMode: ((String, Bool) -> SpaceProfile?)?
     var onClearStandardCache: (() -> Void)?
 
     var isJetBrowserDefault: Bool {
@@ -1078,6 +1079,14 @@ private struct SpacesManagementSettingsView: View {
                                 Spacer()
                             }
 
+                            Toggle("应用模式（隐藏底栏）", isOn: Binding(
+                                get: { space.appModeEnabled == true },
+                                set: { val in
+                                    _ = model.onSetSpaceAppMode?(space.id, val)
+                                }
+                            ))
+                            .font(.system(size: 13.5))
+
                             HStack(spacing: 14) {
                                 Button {
                                     editorSheetMode = .edit(space)
@@ -1118,41 +1127,63 @@ private struct SpacesManagementSettingsView: View {
                 header: Text("内置空间（不可删除）"),
                 footer: Text("默认空间与无痕隐私为系统内置空间，始终保留且不支持删除。")
             ) {
-                HStack(spacing: 10) {
-                    Image(systemName: standardSpace.symbolName)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(.blue)
-                        .frame(width: 26, height: 26)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(standardSpace.displayName)
-                            .font(.system(size: 15, weight: .medium))
-                        Text("主持久化空间 · \(model.tabCountForSpace?(standardSpace.id) ?? 0) 个标签")
-                            .font(.system(size: 12))
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        Image(systemName: standardSpace.symbolName)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(.blue)
+                            .frame(width: 26, height: 26)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(standardSpace.displayName)
+                                .font(.system(size: 15, weight: .medium))
+                            Text("主持久化空间 · \(model.tabCountForSpace?(standardSpace.id) ?? 0) 个标签")
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Text("内置")
+                            .font(.system(size: 11.5, weight: .medium))
                             .foregroundColor(.secondary)
                     }
-                    Spacer()
-                    Text("内置")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(.secondary)
-                }
 
-                HStack(spacing: 10) {
-                    Image(systemName: incognitoSpace.symbolName)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(.purple)
-                        .frame(width: 26, height: 26)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(incognitoSpace.displayName)
-                            .font(.system(size: 15, weight: .medium))
-                        Text("纯内存无痕沙盒 · \(model.tabCountForSpace?(incognitoSpace.id) ?? 0) 个标签")
-                            .font(.system(size: 12))
+                    Toggle("应用模式（隐藏底栏）", isOn: Binding(
+                        get: { standardSpace.appModeEnabled == true },
+                        set: { val in
+                            _ = model.onSetSpaceAppMode?(standardSpace.id, val)
+                        }
+                    ))
+                    .font(.system(size: 13.5))
+                }
+                .padding(.vertical, 4)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        Image(systemName: incognitoSpace.symbolName)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(.purple)
+                            .frame(width: 26, height: 26)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(incognitoSpace.displayName)
+                                .font(.system(size: 15, weight: .medium))
+                            Text("纯内存无痕沙盒 · \(model.tabCountForSpace?(incognitoSpace.id) ?? 0) 个标签")
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Text("内置")
+                            .font(.system(size: 11.5, weight: .medium))
                             .foregroundColor(.secondary)
                     }
-                    Spacer()
-                    Text("内置")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(.secondary)
+
+                    Toggle("应用模式（隐藏底栏）", isOn: Binding(
+                        get: { incognitoSpace.appModeEnabled == true },
+                        set: { val in
+                            _ = model.onSetSpaceAppMode?(incognitoSpace.id, val)
+                        }
+                    ))
+                    .font(.system(size: 13.5))
                 }
+                .padding(.vertical, 4)
             }
         }
         .navigationTitle("多空间与分身管理")

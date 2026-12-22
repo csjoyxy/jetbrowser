@@ -51,6 +51,10 @@ extension BrowserViewController {
             if zoomPct != 100 {
                 result.append(JBGlassChipItem(symbol: "textformat.size", text: "\(zoomPct)%", tint: .systemBlue))
             }
+            let isTempRevealed = self.currentTab.map { self.appModeTemporarilyRevealedTabIds.contains($0.id) } ?? false
+            if self.isAppModeActive || isTempRevealed {
+                result.append(JBGlassChipItem(symbol: "app.fill", text: "应用模式", tint: .systemPurple))
+            }
             return result
         }
 
@@ -115,7 +119,80 @@ extension BrowserViewController {
                 return chipCount > 0 ? "\(chipCount) 项已启用" : "默认"
             }()
 
-            return [[
+            var sections: [[JBGlassRowItem]] = []
+            if self.isAppModeActive {
+                sections.append([
+                    JBGlassRowItem(
+                        symbol: "dock.rectangle",
+                        tint: .systemPurple,
+                        title: "临时显示地址栏",
+                        dismissesSheet: true
+                    ) { [weak self] in
+                        guard let self = self, let tid = self.currentTab?.id else { return }
+                        self.appModeTemporarilyRevealedTabIds.insert(tid)
+                        self.reconcileAppModePresentation(animated: true)
+                        JBToastBanner.show(
+                            in: self.view,
+                            message: "已临时显示地址栏（可在控制中心恢复）",
+                            symbol: "dock.rectangle",
+                            tint: .systemPurple
+                        )
+                    },
+                    JBGlassRowItem(
+                        symbol: "magnifyingglass",
+                        tint: .systemBlue,
+                        title: "输入网址 / 搜索",
+                        dismissesSheet: true
+                    ) { [weak self] in
+                        self?.presentAddressOmnibar()
+                    },
+                    JBGlassRowItem(
+                        symbol: "arrow.clockwise",
+                        tint: .systemTeal,
+                        title: "刷新页面",
+                        isEnabled: hasLivePage,
+                        dismissesSheet: true
+                    ) { [weak self] in
+                        guard let self = self, let wv = self.currentWebView else { return }
+                        self.errorOverlay.isHidden = true
+                        wv.reload()
+                        self.refreshAddressBarState()
+                    },
+                    JBGlassRowItem(
+                        symbol: "character.bubble",
+                        tint: .systemIndigo,
+                        title: "切换网页翻译",
+                        isEnabled: isHTTPPage,
+                        dismissesSheet: true
+                    ) { [weak self] in
+                        self?.togglePageTranslationOnCurrentTab()
+                    },
+                    JBGlassRowItem(
+                        symbol: "square.on.square",
+                        tint: .systemOrange,
+                        title: "标签页总览与分身",
+                        dismissesSheet: true
+                    ) { [weak self] in
+                        self?.presentTabSwitcher()
+                    }
+                ])
+            } else if let tid = self.currentTab?.id,
+                      self.appModeTemporarilyRevealedTabIds.contains(tid) {
+                sections.append([
+                    JBGlassRowItem(
+                        symbol: "arrow.up.left.and.arrow.down.right",
+                        tint: .systemPurple,
+                        title: "回到应用模式（隐藏底栏）",
+                        dismissesSheet: true
+                    ) { [weak self] in
+                        guard let self = self else { return }
+                        self.appModeTemporarilyRevealedTabIds.remove(tid)
+                        self.reconcileAppModePresentation(animated: true)
+                    }
+                ])
+            }
+
+            sections.append([
                 JBGlassRowItem(
                     symbol: "textformat.size",
                     tint: .systemBlue,
@@ -145,7 +222,8 @@ extension BrowserViewController {
                 ) { [weak self] in
                     self?.performLosslessMemoryTrim(deep: true, reason: "manual_cc", showToast: true)
                 }
-            ]]
+            ])
+            return sections
         }
 
         let quickTools: [JBGlassQuickToolItem] = [
@@ -210,8 +288,28 @@ extension BrowserViewController {
             let globalCompatOn = self.config.webCompatEnabled
             let compatEnabled = globalCompatOn && (self.config.siteOverrides[host]?.webCompatDisabled != true)
             let siteAutoLPM = (self.config.siteOverrides[host]?.autoLowPowerMode == true)
+            let spaceAppOn = self.config.spaceAppModeEnabled(for: self.config.activeSpaceId)
+            let siteAppOverride = self.config.siteOverrides[host]?.appMode
+            let effectiveSiteApp = siteAppOverride ?? spaceAppOn
+            let siteAppSubtitle: String = {
+                if let ov = siteAppOverride {
+                    if ov { return "已为此域名单独开启" }
+                    return spaceAppOn ? "已为此域名单独关闭（覆盖当前空间）" : "已为此域名单独关闭"
+                }
+                return spaceAppOn ? "跟随当前空间（已开启）" : ""
+            }()
 
             let displayAndPerfGroup: [JBGlassRowItem] = [
+                JBGlassRowItem(
+                    symbol: "arrow.up.left.and.arrow.down.right",
+                    tint: .systemPurple,
+                    title: "沉浸式应用模式（隐藏底栏）",
+                    subtitle: siteAppSubtitle,
+                    toggleState: effectiveSiteApp,
+                    dismissesSheet: false
+                ) { [weak self] in
+                    self?.setSiteAppMode(host: host, enabled: !effectiveSiteApp)
+                },
                 JBGlassRowItem(
                     symbol: "desktopcomputer",
                     tint: .systemIndigo,
@@ -490,6 +588,43 @@ extension BrowserViewController {
             message: msg,
             symbol: "globe",
             tint: enabled ? .systemTeal : .systemBlue
+        )
+    }
+
+    private func setSiteAppMode(host: String, enabled: Bool) {
+        guard !host.isEmpty else { return }
+        let spaceAppOn = config.spaceAppModeEnabled(for: config.activeSpaceId)
+        var ov = config.siteOverrides[host] ?? SitePolicyOverride()
+        if enabled == spaceAppOn {
+            ov.appMode = nil
+        } else {
+            ov.appMode = enabled
+        }
+        config.siteOverrides[host] = ov.isDefault ? nil : ov
+        config.save()
+        if let tid = currentTab?.id {
+            appModeTemporarilyRevealedTabIds.remove(tid)
+        }
+        refreshAddressBarState()
+        reconcileAppModePresentation(animated: true)
+        let storedStr = ov.appMode.map { $0 ? "true" : "false" } ?? "nil"
+        JBLogVerbose(
+            "APPMODE",
+            "Site override updated host=\(host) enabled=\(enabled) space=\(spaceAppOn) stored=\(storedStr)"
+        )
+        let msg: String
+        if enabled {
+            msg = "已为 \(host) 开启沉浸式应用模式"
+        } else {
+            msg = spaceAppOn
+                ? "已为 \(host) 关闭应用模式（覆盖当前空间）"
+                : "已为 \(host) 关闭应用模式"
+        }
+        JBToastBanner.show(
+            in: view,
+            message: msg,
+            symbol: "arrow.up.left.and.arrow.down.right",
+            tint: enabled ? .systemPurple : .systemBlue
         )
     }
 

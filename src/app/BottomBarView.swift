@@ -748,6 +748,7 @@ final class FindInPageBarView: UIView, UITextFieldDelegate {
     var onQueryChanged: ((String) -> Void)?
     var onNavigateMatch: ((Bool) -> Void)?
     var onClose: (() -> Void)?
+    var onVisibilityChanged: ((Bool) -> Void)?
 
     private let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
     private let textField = UITextField()
@@ -839,6 +840,7 @@ final class FindInPageBarView: UIView, UITextFieldDelegate {
 
     func activate() {
         isHidden = false
+        onVisibilityChanged?(true)
         textField.becomeFirstResponder()
     }
 
@@ -847,6 +849,7 @@ final class FindInPageBarView: UIView, UITextFieldDelegate {
         textField.text = ""
         countLabel.text = "0/0"
         isHidden = true
+        onVisibilityChanged?(false)
     }
 
     func updateCount(current: Int, total: Int) {
@@ -873,6 +876,7 @@ final class AddressOmnibarOverlay: UIView, UITextFieldDelegate, UITableViewDataS
     var onSubmitInput: ((String) -> Void)?
     var onSelectEngine: ((SearchEngine) -> Void)?
     var onCancel: (() -> Void)?
+    var onVisibilityChanged: ((Bool) -> Void)?
 
     private struct SuggestionItem {
         let title: String
@@ -1111,6 +1115,7 @@ final class AddressOmnibarOverlay: UIView, UITextFieldDelegate, UITableViewDataS
         rebuildEngineMenu()
         textField.text = initialURL
         isHidden = false
+        onVisibilityChanged?(true)
         alpha = 0
         reloadSuggestions(for: initialURL)
         UIView.animate(withDuration: 0.18) {
@@ -1128,8 +1133,12 @@ final class AddressOmnibarOverlay: UIView, UITextFieldDelegate, UITableViewDataS
         textField.resignFirstResponder()
         UIView.animate(withDuration: 0.16, animations: {
             self.alpha = 0
-        }, completion: { _ in
-            self.isHidden = true
+        }, completion: { [weak self] _ in
+            guard let self = self else { return }
+            if self.alpha < 0.05 {
+                self.isHidden = true
+                self.onVisibilityChanged?(false)
+            }
         })
     }
 
@@ -1215,5 +1224,270 @@ final class AddressOmnibarOverlay: UIView, UITextFieldDelegate, UITableViewDataS
         tableView.deselectRow(at: indexPath, animated: true)
         let item = suggestions[indexPath.row]
         onSubmitInput?(item.urlOrQuery)
+    }
+}
+
+// MARK: - Immersive App Mode Floating Action Button (v0.2.0)
+
+final class AppModeFloatingButton: UIView {
+    static let buttonSize: CGFloat = 42.0
+    let restingAlpha: CGFloat = 0.76
+
+    var onTapControlCenter: (() -> Void)?
+    var onLongPressTabSwitcher: (() -> Void)?
+    var onDidReposition: ((String, Double) -> Void)?
+
+    private(set) var isDragging: Bool = false
+
+    private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+    private let iconView = UIImageView()
+    private let badgeDot = UIView()
+
+    private var panStartOrigin: CGPoint = .zero
+    private var lastIsTranslated: Bool = false
+    private var hasActiveDownload: Bool = DownloadManager.shared.hasActiveDownloads
+    private var downloadStateCancellable: AnyCancellable?
+
+    override init(frame: CGRect) {
+        let initialFrame = CGRect(
+            x: frame.origin.x,
+            y: frame.origin.y,
+            width: Self.buttonSize,
+            height: Self.buttonSize
+        )
+        super.init(frame: initialFrame)
+        setupView()
+        bindDownloadState()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func setupView() {
+        backgroundColor = .clear
+        clipsToBounds = false
+        alpha = restingAlpha
+
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowRadius = 8
+        layer.shadowOffset = CGSize(width: 0, height: 3)
+
+        blurView.translatesAutoresizingMaskIntoConstraints = false
+        blurView.layer.cornerRadius = Self.buttonSize / 2.0
+        blurView.clipsToBounds = true
+        blurView.layer.borderWidth = 1.0 / UIScreen.main.scale
+        blurView.isUserInteractionEnabled = false
+        addSubview(blurView)
+
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.contentMode = .scaleAspectFit
+        iconView.tintColor = .label
+        iconView.isUserInteractionEnabled = false
+        iconView.image = UIImage(
+            systemName: "slider.horizontal.3",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        )
+        blurView.contentView.addSubview(iconView)
+
+        badgeDot.translatesAutoresizingMaskIntoConstraints = false
+        badgeDot.layer.cornerRadius = 3.0
+        badgeDot.clipsToBounds = true
+        badgeDot.isHidden = true
+        badgeDot.isUserInteractionEnabled = false
+        addSubview(badgeDot)
+
+        NSLayoutConstraint.activate([
+            blurView.topAnchor.constraint(equalTo: topAnchor),
+            blurView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            blurView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            blurView.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            iconView.centerXAnchor.constraint(equalTo: blurView.contentView.centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: blurView.contentView.centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 20),
+            iconView.heightAnchor.constraint(equalToConstant: 20),
+
+            badgeDot.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            badgeDot.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            badgeDot.widthAnchor.constraint(equalToConstant: 6),
+            badgeDot.heightAnchor.constraint(equalToConstant: 6)
+        ])
+
+        let tapGesture = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+        let longPressGesture = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+        longPressGesture.minimumPressDuration = 0.35
+        let panGesture = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+
+        tapGesture.require(toFail: panGesture)
+        tapGesture.require(toFail: longPressGesture)
+
+        addGestureRecognizer(tapGesture)
+        addGestureRecognizer(longPressGesture)
+        addGestureRecognizer(panGesture)
+
+        isAccessibilityElement = true
+        accessibilityLabel = "应用模式控制中心"
+        accessibilityHint = "轻点打开控制中心，长按切换标签页，拖动调整位置"
+        accessibilityTraits = .button
+
+        updateAppearanceForTraitCollection()
+        applyBadgeAppearance()
+    }
+
+    private func bindDownloadState() {
+        downloadStateCancellable = DownloadManager.shared.$hasActiveDownloads
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] active in
+                guard let self = self else { return }
+                self.hasActiveDownload = active
+                self.applyBadgeAppearance()
+            }
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        updateAppearanceForTraitCollection()
+    }
+
+    private func updateAppearanceForTraitCollection() {
+        let isDark = (traitCollection.userInterfaceStyle == .dark)
+        blurView.layer.borderColor = JBGlassPalette.specularBorderColor(isDark: isDark)
+        layer.shadowOpacity = isDark ? 0.36 : 0.16
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesBegan(touches, with: event)
+        alpha = 1.0
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesEnded(touches, with: event)
+        if !isDragging && !isHidden {
+            UIView.animate(withDuration: 0.18) {
+                self.alpha = self.restingAlpha
+            }
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesCancelled(touches, with: event)
+        if !isDragging && !isHidden {
+            UIView.animate(withDuration: 0.18) {
+                self.alpha = self.restingAlpha
+            }
+        }
+    }
+
+    @objc private func handleTap() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        onTapControlCenter?()
+    }
+
+    @objc private func handleLongPress(_ gr: UILongPressGestureRecognizer) {
+        guard gr.state == .began, !isDragging else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        onLongPressTabSwitcher?()
+    }
+
+    @objc private func handlePan(_ pan: UIPanGestureRecognizer) {
+        guard let container = superview else { return }
+        let bounds = container.bounds
+        let insets = container.safeAreaInsets
+        let size = Self.buttonSize
+        let minX = insets.left + 8.0
+        let maxX = max(minX, bounds.width - insets.right - 8.0 - size)
+        let minY = insets.top + 60.0
+        let maxY = max(minY, bounds.height - insets.bottom - 16.0 - size)
+
+        switch pan.state {
+        case .began:
+            isDragging = true
+            panStartOrigin = frame.origin
+            alpha = 1.0
+        case .changed:
+            let tr = pan.translation(in: container)
+            let nx = min(maxX, max(minX, panStartOrigin.x + tr.x))
+            let ny = min(maxY, max(minY, panStartOrigin.y + tr.y))
+            frame = CGRect(x: nx, y: ny, width: size, height: size)
+        case .ended, .cancelled, .failed:
+            isDragging = false
+            let edge = (frame.midX < bounds.width / 2.0) ? "left" : "right"
+            let span = maxY - minY
+            let rawRatio = span > 0.5 ? Double((frame.origin.y - minY) / span) : 0.74
+            let layout = BrowserConfig.computeClampedFabLayout(
+                containerWidth: Double(bounds.width),
+                safeTop: Double(insets.top),
+                safeBottom: Double(bounds.height - insets.bottom),
+                safeLeft: Double(insets.left),
+                safeRight: Double(insets.right),
+                buttonSize: Double(size),
+                edge: edge,
+                yRatio: rawRatio
+            )
+            let targetFrame = CGRect(x: layout.x, y: layout.y, width: Double(size), height: Double(size))
+            UIView.animate(
+                withDuration: 0.28,
+                delay: 0,
+                usingSpringWithDamping: 0.82,
+                initialSpringVelocity: 0.4,
+                options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]
+            ) {
+                self.frame = targetFrame
+                self.alpha = self.restingAlpha
+            }
+            onDidReposition?(edge, layout.clampedRatio)
+        default:
+            break
+        }
+    }
+
+    func updatePosition(in containerView: UIView, edge: String, yRatio: Double, animated: Bool) {
+        guard !isDragging else { return }
+        let bounds = containerView.bounds
+        guard bounds.width > 40, bounds.height > 40 else { return }
+        let insets = containerView.safeAreaInsets
+        let size = Self.buttonSize
+        let layout = BrowserConfig.computeClampedFabLayout(
+            containerWidth: Double(bounds.width),
+            safeTop: Double(insets.top),
+            safeBottom: Double(bounds.height - insets.bottom),
+            safeLeft: Double(insets.left),
+            safeRight: Double(insets.right),
+            buttonSize: Double(size),
+            edge: edge,
+            yRatio: yRatio
+        )
+        let targetFrame = CGRect(x: layout.x, y: layout.y, width: Double(size), height: Double(size))
+        if animated {
+            UIView.animate(
+                withDuration: 0.22,
+                delay: 0,
+                options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]
+            ) {
+                self.frame = targetFrame
+            }
+        } else {
+            self.frame = targetFrame
+        }
+    }
+
+    func updateBadge(isTranslated: Bool, hasActiveDownload: Bool) {
+        lastIsTranslated = isTranslated
+        self.hasActiveDownload = hasActiveDownload
+        applyBadgeAppearance()
+    }
+
+    private func applyBadgeAppearance() {
+        if hasActiveDownload {
+            badgeDot.backgroundColor = .systemBlue
+            badgeDot.isHidden = false
+        } else if lastIsTranslated {
+            badgeDot.backgroundColor = .systemTeal
+            badgeDot.isHidden = false
+        } else {
+            badgeDot.isHidden = true
+        }
     }
 }

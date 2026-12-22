@@ -924,6 +924,7 @@ extension BrowserViewController:
             cancelPendingPostLoadHeavyTrim()
             resetRotationZoomTracking()
             errorOverlay.isHidden = true
+            reconcileAppModePresentation(animated: false)
             refreshAddressBarState()
         }
     }
@@ -937,6 +938,7 @@ extension BrowserViewController:
         if webView === currentWebView {
             resetRotationZoomTracking()
             reconcileAutoLowPowerMode()
+            reconcileAppModePresentation(animated: true)
         }
     }
 
@@ -1137,6 +1139,7 @@ setTimeout(function() {
         }
         errorOverlay.configure(error: error, failedURL: failedURL)
         errorOverlay.isHidden = false
+        reconcileAppModePresentation(animated: false)
         refreshAddressBarState()
     }
 

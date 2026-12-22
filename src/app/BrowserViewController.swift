@@ -524,6 +524,20 @@ final class BrowserViewController: UIViewController,
     let omnibarOverlay = AddressOmnibarOverlay(frame: .zero)
     private let floatingZoomOverlay = FloatingPageZoomPillOverlay(frame: .zero)
 
+    private(set) var isAppModeActive: Bool = false
+    var appModeTemporarilyRevealedTabIds: Set<String> = []
+    private var lastAppModeReconciledHost: String = ""
+    private let appModeFloatingButton = AppModeFloatingButton()
+    private let appModeProgressView: UIProgressView = {
+        let p = UIProgressView(progressViewStyle: .bar)
+        p.translatesAutoresizingMaskIntoConstraints = false
+        p.trackTintColor = .clear
+        p.progressTintColor = .systemBlue
+        p.isHidden = true
+        p.isUserInteractionEnabled = false
+        return p
+    }()
+
     private var dynamicLayoutConstraints: [NSLayoutConstraint] = []
     private var queuedExternalURLs: [URL] = []
 
@@ -733,6 +747,20 @@ final class BrowserViewController: UIViewController,
 
         super.viewWillTransition(to: size, with: coordinator)
 
+        coordinator.animate(alongsideTransition: { [weak self] _ in
+            guard let self = self,
+                  self.isAppModeActive,
+                  !self.appModeFloatingButton.isDragging else {
+                return
+            }
+            self.appModeFloatingButton.updatePosition(
+                in: self.view,
+                edge: self.config.effectiveAppModeFabEdge,
+                yRatio: self.config.effectiveAppModeFabYRatio,
+                animated: false
+            )
+        }, completion: nil)
+
         guard orientationChanged else { return }
 
         // Mark offscreen live tabs in memory only (zero XPC / zero wake of locked WebViews)
@@ -889,6 +917,7 @@ final class BrowserViewController: UIViewController,
         }
 
         isKeyboardVisibleForWebZoom = true
+        updateAppModeFloatingButtonAppearance(animated: true)
         ensurePinchZoomTracking(for: wv)
 
         guard !keyboardZoomSessionActive else { return }
@@ -915,6 +944,7 @@ final class BrowserViewController: UIViewController,
 
     @objc private func handleKeyboardDidHideForWebZoom(_ note: Notification) {
         isKeyboardVisibleForWebZoom = false
+        updateAppModeFloatingButtonAppearance(animated: true)
         guard keyboardZoomSessionActive else { return }
 
         pendingKeyboardZoomResetWorkItem?.cancel()
@@ -975,6 +1005,30 @@ final class BrowserViewController: UIViewController,
 
     // MARK: - Non-Overlapping Viewport & Safari-Interactive Expand/Collapse Dock
 
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if isAppModeActive && !appModeFloatingButton.isDragging {
+            appModeFloatingButton.updatePosition(
+                in: view,
+                edge: config.effectiveAppModeFabEdge,
+                yRatio: config.effectiveAppModeFabYRatio,
+                animated: false
+            )
+        }
+    }
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        if isAppModeActive && !appModeFloatingButton.isDragging {
+            appModeFloatingButton.updatePosition(
+                in: view,
+                edge: config.effectiveAppModeFabEdge,
+                yRatio: config.effectiveAppModeFabYRatio,
+                animated: false
+            )
+        }
+    }
+
     private func setupViewHierarchy() {
         webContainerView.translatesAutoresizingMaskIntoConstraints = false
         webContainerView.clipsToBounds = true
@@ -1006,8 +1060,11 @@ final class BrowserViewController: UIViewController,
         view.addSubview(dehydratedStandbyView)
         view.addSubview(startPageView)
         view.addSubview(errorOverlay)
-        view.addSubview(findBar)
         view.addSubview(addressBar)
+        appModeFloatingButton.isHidden = true
+        view.addSubview(appModeProgressView)
+        view.addSubview(appModeFloatingButton)
+        view.addSubview(findBar)
         view.addSubview(floatingZoomOverlay)
         view.addSubview(omnibarOverlay)
 
@@ -1030,6 +1087,11 @@ final class BrowserViewController: UIViewController,
 
             addressBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             addressBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            appModeProgressView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            appModeProgressView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            appModeProgressView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            appModeProgressView.heightAnchor.constraint(equalToConstant: 2),
 
             findBar.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
             findBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
@@ -1129,22 +1191,38 @@ final class BrowserViewController: UIViewController,
         )
 
         var next: [NSLayoutConstraint] = []
-        if config.addressBarPosition == .bottom {
-            next.append(addressBar.bottomAnchor.constraint(equalTo: view.bottomAnchor))
+        if isAppModeActive {
+            addressBar.isHidden = true
+            if config.addressBarPosition == .bottom {
+                next.append(addressBar.bottomAnchor.constraint(equalTo: view.bottomAnchor))
+            } else {
+                next.append(addressBar.topAnchor.constraint(equalTo: view.topAnchor))
+            }
             next.append(webContainerView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor))
-            next.append(webContainerView.bottomAnchor.constraint(equalTo: addressBar.topAnchor))
+            next.append(webContainerView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor))
             next.append(startPageView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor))
-            next.append(startPageView.bottomAnchor.constraint(equalTo: addressBar.topAnchor))
+            next.append(startPageView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor))
             next.append(findBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8))
-            floatingZoomOverlay.updateBottomConstraint(to: addressBar.topAnchor, constant: -10)
-        } else {
-            next.append(addressBar.topAnchor.constraint(equalTo: view.topAnchor))
-            next.append(webContainerView.topAnchor.constraint(equalTo: addressBar.bottomAnchor))
-            next.append(webContainerView.bottomAnchor.constraint(equalTo: view.bottomAnchor))
-            next.append(startPageView.topAnchor.constraint(equalTo: addressBar.bottomAnchor))
-            next.append(startPageView.bottomAnchor.constraint(equalTo: view.bottomAnchor))
-            next.append(findBar.topAnchor.constraint(equalTo: addressBar.bottomAnchor, constant: 8))
             floatingZoomOverlay.updateBottomConstraint(to: view.safeAreaLayoutGuide.bottomAnchor, constant: -12)
+        } else {
+            addressBar.isHidden = false
+            if config.addressBarPosition == .bottom {
+                next.append(addressBar.bottomAnchor.constraint(equalTo: view.bottomAnchor))
+                next.append(webContainerView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor))
+                next.append(webContainerView.bottomAnchor.constraint(equalTo: addressBar.topAnchor))
+                next.append(startPageView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor))
+                next.append(startPageView.bottomAnchor.constraint(equalTo: addressBar.topAnchor))
+                next.append(findBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8))
+                floatingZoomOverlay.updateBottomConstraint(to: addressBar.topAnchor, constant: -10)
+            } else {
+                next.append(addressBar.topAnchor.constraint(equalTo: view.topAnchor))
+                next.append(webContainerView.topAnchor.constraint(equalTo: addressBar.bottomAnchor))
+                next.append(webContainerView.bottomAnchor.constraint(equalTo: view.bottomAnchor))
+                next.append(startPageView.topAnchor.constraint(equalTo: addressBar.bottomAnchor))
+                next.append(startPageView.bottomAnchor.constraint(equalTo: view.bottomAnchor))
+                next.append(findBar.topAnchor.constraint(equalTo: addressBar.bottomAnchor, constant: 8))
+                floatingZoomOverlay.updateBottomConstraint(to: view.safeAreaLayoutGuide.bottomAnchor, constant: -12)
+            }
         }
 
         dynamicLayoutConstraints = next
@@ -1160,7 +1238,114 @@ final class BrowserViewController: UIViewController,
         }
     }
 
+    func reconcileAppModePresentation(animated: Bool) {
+        let tab = currentTab
+        let isStart = (tab?.isStartPage ?? true) || !startPageView.isHidden
+        let isStandby = !dehydratedStandbyView.isHidden
+        let isError = !errorOverlay.isHidden
+        let tempRevealed = tab.map { appModeTemporarilyRevealedTabIds.contains($0.id) } ?? false
+        let liveURL: String? = isStart ? nil : (currentWebView?.url?.absoluteString ?? tab?.urlString)
+        let host = JBURLHelper.hostKey(liveURL)
+        lastAppModeReconciledHost = host
+
+        let nextAppMode = BrowserConfig.shouldUseAppMode(
+            forURL: liveURL,
+            spaceId: config.activeSpaceId,
+            isStartPage: isStart,
+            isStandbyCard: isStandby,
+            isErrorOverlay: isError,
+            tempChromeRevealed: tempRevealed,
+            config: config
+        )
+
+        webScrollPanObserver?.isEnabled = config.autoMinimizeBarOnScroll && !nextAppMode
+
+        if nextAppMode != isAppModeActive {
+            isAppModeActive = nextAppMode
+            JBLogVerbose(
+                "APPMODE",
+                "active=\(nextAppMode) space=\(config.activeSpaceId) host=\(host) start=\(isStart) standby=\(isStandby) err=\(isError) temp=\(tempRevealed)"
+            )
+            rebuildDynamicViewportConstraints(animated: animated)
+        }
+
+        updateAppModeFloatingButtonAppearance(animated: animated)
+        let wv = currentWebView
+        updateAppModeProgress(isLoading: wv?.isLoading ?? false, progress: wv?.estimatedProgress ?? 0)
+    }
+
+    func updateAppModeFloatingButtonAppearance(animated: Bool) {
+        let shouldShow = isAppModeActive
+            && findBar.isHidden
+            && omnibarOverlay.isHidden
+            && !isKeyboardVisibleForWebZoom
+        let isTranslated = PageTranslationEngine.shared.isTranslated(webView: currentWebView)
+        appModeFloatingButton.updateBadge(
+            isTranslated: isTranslated,
+            hasActiveDownload: DownloadManager.shared.hasActiveDownloads
+        )
+        appModeFloatingButton.updatePosition(
+            in: view,
+            edge: config.effectiveAppModeFabEdge,
+            yRatio: config.effectiveAppModeFabYRatio,
+            animated: false
+        )
+        if shouldShow {
+            let wasHidden = appModeFloatingButton.isHidden
+            appModeFloatingButton.isHidden = false
+            let targetAlpha: CGFloat = appModeFloatingButton.isDragging ? 1.0 : appModeFloatingButton.restingAlpha
+            if animated && wasHidden {
+                appModeFloatingButton.alpha = 0
+                UIView.animate(
+                    withDuration: 0.18,
+                    delay: 0,
+                    options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]
+                ) {
+                    self.appModeFloatingButton.alpha = targetAlpha
+                }
+            } else if !appModeFloatingButton.isDragging {
+                appModeFloatingButton.alpha = targetAlpha
+            }
+        } else {
+            guard !appModeFloatingButton.isHidden else { return }
+            if animated {
+                UIView.animate(
+                    withDuration: 0.14,
+                    delay: 0,
+                    options: [.curveEaseOut, .beginFromCurrentState],
+                    animations: {
+                        self.appModeFloatingButton.alpha = 0
+                    },
+                    completion: { [weak self] _ in
+                        guard let self = self else { return }
+                        if !self.isAppModeActive
+                            || !self.findBar.isHidden
+                            || !self.omnibarOverlay.isHidden
+                            || self.isKeyboardVisibleForWebZoom {
+                            self.appModeFloatingButton.isHidden = true
+                        }
+                    }
+                )
+            } else {
+                appModeFloatingButton.alpha = 0
+                appModeFloatingButton.isHidden = true
+            }
+        }
+    }
+
+    private func updateAppModeProgress(isLoading: Bool, progress: Double) {
+        if isAppModeActive && isLoading && progress < 0.99 {
+            let p = Float(max(0.06, progress))
+            appModeProgressView.isHidden = false
+            appModeProgressView.setProgress(p, animated: true)
+        } else {
+            appModeProgressView.isHidden = true
+            appModeProgressView.setProgress(0, animated: false)
+        }
+    }
+
     func setAddressBarMinimized(_ minimized: Bool, animated: Bool) {
+        guard !isAppModeActive else { return }
         let isStart = (currentTab?.isStartPage ?? true)
         let canMin = !isStart && (config.addressBarPosition == .bottom)
         let targetMin = canMin ? minimized : false
@@ -1414,6 +1599,9 @@ final class BrowserViewController: UIViewController,
         omnibarOverlay.onCancel = { [weak self] in
             self?.omnibarOverlay.dismissOmnibar()
         }
+        omnibarOverlay.onVisibilityChanged = { [weak self] _ in
+            self?.updateAppModeFloatingButtonAppearance(animated: true)
+        }
 
         // Find-in-page
         findBar.onQueryChanged = { [weak self] q in
@@ -1425,6 +1613,23 @@ final class BrowserViewController: UIViewController,
         findBar.onClose = { [weak self] in
             self?.clearFindInPage()
             self?.findBar.deactivate()
+        }
+        findBar.onVisibilityChanged = { [weak self] _ in
+            self?.updateAppModeFloatingButtonAppearance(animated: true)
+        }
+
+        // App Mode Floating Action Button
+        appModeFloatingButton.onTapControlCenter = { [weak self] in
+            self?.presentMoreControlSheet(startAtSiteSettings: false)
+        }
+        appModeFloatingButton.onLongPressTabSwitcher = { [weak self] in
+            self?.presentTabSwitcher()
+        }
+        appModeFloatingButton.onDidReposition = { [weak self] edge, yRatio in
+            guard let self = self else { return }
+            self.config.appModeFabEdge = edge
+            self.config.appModeFabYRatio = yRatio
+            self.config.save()
         }
     }
 
@@ -1750,6 +1955,7 @@ final class BrowserViewController: UIViewController,
         }
         let removed = config.tabs.remove(at: idx)
         downloadOnlyTabIds.remove(id)
+        appModeTemporarilyRevealedTabIds.remove(id)
         pendingRotationReconcileTabIds.remove(id)
         tabOffscreenSinceByTabId.removeValue(forKey: id)
         offscreenBFCacheTrimmedTabIds.remove(id)
@@ -2077,6 +2283,7 @@ final class BrowserViewController: UIViewController,
         let obsProgress = wv.observe(\.estimatedProgress, options: [.new]) { [weak self, weak wv] _, _ in
             guard let self = self, let wv = wv, wv === self.currentWebView else { return }
             self.addressBar.updateProgress(isLoading: wv.isLoading, progress: wv.estimatedProgress)
+            self.updateAppModeProgress(isLoading: wv.isLoading, progress: wv.estimatedProgress)
         }
         let obsLoading = wv.observe(\.isLoading, options: [.new]) { [weak self, weak wv] _, _ in
             guard let self = self, let wv = wv, wv === self.currentWebView else { return }
@@ -2280,6 +2487,7 @@ final class BrowserViewController: UIViewController,
         if tab.isStartPage && webViews[tab.id] == nil {
             dehydratedStandbyView.isHidden = true
             startPageView.isHidden = false
+            reconcileAppModePresentation(animated: false)
             isAddressBarManuallyLockedMinimized = false
             setAddressBarMinimized(false, animated: false)
             startPageView.updateSpace(config.activeSpaceProfile)
@@ -2316,6 +2524,7 @@ final class BrowserViewController: UIViewController,
                     self?.dehydratedStandbyView.applyAsyncSnapshot(decoded, forTabId: targetId)
                 }
             }
+            reconcileAppModePresentation(animated: false)
             if !isAddressBarManuallyLockedMinimized {
                 setAddressBarMinimized(false, animated: false)
             }
@@ -2342,6 +2551,7 @@ final class BrowserViewController: UIViewController,
             config.save()
         }
 
+        reconcileAppModePresentation(animated: false)
         if !isAddressBarManuallyLockedMinimized {
             setAddressBarMinimized(false, animated: false)
         }
@@ -2557,6 +2767,7 @@ final class BrowserViewController: UIViewController,
         injectConfiguredScriptsAndRules(into: wv.configuration.userContentController, forURL: url.absoluteString)
         performCookieSafeLoad(url, forTabId: tab.id, on: wv)
 
+        reconcileAppModePresentation(animated: true)
         if !isAddressBarManuallyLockedMinimized {
             setAddressBarMinimized(false, animated: true)
         }
@@ -2579,6 +2790,10 @@ final class BrowserViewController: UIViewController,
             config.tabs[idx].title = t
         }
         if tid == currentTab?.id {
+            let liveURL = webView.url?.absoluteString ?? config.tabs[idx].urlString
+            if JBURLHelper.hostKey(liveURL) != lastAppModeReconciledHost {
+                reconcileAppModePresentation(animated: true)
+            }
             refreshAddressBarState()
         }
     }
@@ -2596,6 +2811,11 @@ final class BrowserViewController: UIViewController,
                 progress: 0,
                 tabCount: max(1, spaceTabs.count),
                 hasActiveDownloads: DownloadManager.shared.hasActiveDownloads
+            )
+            updateAppModeProgress(isLoading: false, progress: 0)
+            appModeFloatingButton.updateBadge(
+                isTranslated: false,
+                hasActiveDownload: DownloadManager.shared.hasActiveDownloads
             )
             return
         }
@@ -2626,6 +2846,11 @@ final class BrowserViewController: UIViewController,
             isLockdownActive: isLockdownActive,
             hasCustomSitePolicy: hasCustomSitePolicy,
             hasActiveDownloads: DownloadManager.shared.hasActiveDownloads
+        )
+        updateAppModeProgress(isLoading: wv?.isLoading ?? false, progress: wv?.estimatedProgress ?? 0)
+        appModeFloatingButton.updateBadge(
+            isTranslated: isTranslated,
+            hasActiveDownload: DownloadManager.shared.hasActiveDownloads
         )
     }
 
@@ -2770,7 +2995,7 @@ final class BrowserViewController: UIViewController,
         floatingZoomOverlay.dismiss(animated: animated)
     }
 
-    private func presentAddressOmnibar() {
+    func presentAddressOmnibar() {
         dismissFloatingZoomPill(animated: false)
         let curURL = (currentTab?.isStartPage == true)
             ? ""
@@ -2778,7 +3003,7 @@ final class BrowserViewController: UIViewController,
         omnibarOverlay.presentOmnibar(initialURL: curURL, engine: config.searchEngine)
     }
 
-    private func presentTabSwitcher() {
+    func presentTabSwitcher() {
         dismissFloatingZoomPill(animated: false)
         captureCurrentTabScrollRatio()
         if let cur = currentTab,
@@ -3294,7 +3519,8 @@ final class BrowserViewController: UIViewController,
 
             // Field-by-field merge ONLY for settings edited in BrowserSettingsView.
             // Never overwrite live runtime state: tabs, spaces, spacesMigrationV019Applied,
-            // activeSpaceId, selectedTabIdsBySpace, pendingPurgeSpaceUUIDs, siteOverrides, trustedCertFingerprints.
+            // activeSpaceId, selectedTabIdsBySpace, pendingPurgeSpaceUUIDs, siteOverrides,
+            // trustedCertFingerprints, appModeFabEdge, appModeFabYRatio.
             self.config.addressBarPosition = updated.addressBarPosition
             self.config.autoMinimizeOnScroll = updated.autoMinimizeOnScroll
             self.config.searchEngine = updated.searchEngine
@@ -3324,7 +3550,7 @@ final class BrowserViewController: UIViewController,
             self.config.save()
 
             if autoMinChanged {
-                self.webScrollPanObserver?.isEnabled = self.config.autoMinimizeBarOnScroll
+                self.webScrollPanObserver?.isEnabled = self.config.autoMinimizeBarOnScroll && !self.isAppModeActive
             }
             if bgGuardDisabledNow {
                 self.releaseJetsamFloorAsync()
@@ -3432,6 +3658,21 @@ final class BrowserViewController: UIViewController,
             self?.purgeCustomSpaceData(spaceId: spaceId, deleteSpace: false)
             syncSpaceStateToModel()
         }
+        model.onSetSpaceAppMode = { [weak self] spaceId, enabled in
+            guard let self = self else { return nil }
+            guard let updated = self.config.setSpaceAppMode(spaceId: spaceId, enabled: enabled) else {
+                return nil
+            }
+            self.config.save()
+            for tab in self.config.tabs where tab.spaceId == spaceId {
+                self.appModeTemporarilyRevealedTabIds.remove(tab.id)
+            }
+            syncSpaceStateToModel()
+            if spaceId == self.config.activeSpaceId {
+                self.reconcileAppModePresentation(animated: false)
+            }
+            return updated
+        }
         model.onClearStandardCache = { [weak self] in
             guard let self = self else { return }
             let cacheTypes: Set<String> = [
@@ -3528,6 +3769,7 @@ final class BrowserViewController: UIViewController,
                 resetRotationZoomTracking()
             }
             downloadOnlyTabIds.remove(tid)
+            appModeTemporarilyRevealedTabIds.remove(tid)
             pendingRotationReconcileTabIds.remove(tid)
             tabOffscreenSinceByTabId.removeValue(forKey: tid)
             offscreenBFCacheTrimmedTabIds.remove(tid)

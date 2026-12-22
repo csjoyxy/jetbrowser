@@ -283,7 +283,10 @@ void JBBridgeSpawnDetachedBgGuard(NSInteger band,
     }
 }
 
-WKWebsiteDataStore *JBBridgeCreateIsolatedDataStore(NSString *uuidString, NSString *fallbackRootDir) {
+WKWebsiteDataStore *JBBridgeCreateIsolatedDataStore(NSString *uuidString,
+                                                    NSString *fallbackRootDir,
+                                                    NSInteger * _Nullable outTier) {
+    if (outTier) *outTier = 0;
     NSUUID *uuid = (uuidString.length > 0) ? [[NSUUID alloc] initWithUUIDString:uuidString] : nil;
     if (!uuid) return [WKWebsiteDataStore defaultDataStore];
 
@@ -291,7 +294,10 @@ WKWebsiteDataStore *JBBridgeCreateIsolatedDataStore(NSString *uuidString, NSStri
     SEL pubSel = NSSelectorFromString(@"dataStoreForIdentifier:");
     if ([WKWebsiteDataStore respondsToSelector:pubSel]) {
         WKWebsiteDataStore *ds = ((WKWebsiteDataStore *(*)(id, SEL, NSUUID *))objc_msgSend)([WKWebsiteDataStore class], pubSel, uuid);
-        if (ds) return ds;
+        if (ds) {
+            if (outTier) *outTier = 1;
+            return ds;
+        }
     }
 
     // Tier 2: iOS 16.4+ _WKWebsiteDataStoreConfiguration initWithIdentifier: + _initWithConfiguration:
@@ -304,7 +310,10 @@ WKWebsiteDataStore *JBBridgeCreateIsolatedDataStore(NSString *uuidString, NSStri
             id dsCfg = ((id (*)(id, SEL, NSUUID *))objc_msgSend)([cfgCls alloc], initIdSel, uuid);
             if (dsCfg) {
                 WKWebsiteDataStore *ds = ((WKWebsiteDataStore *(*)(id, SEL, id))objc_msgSend)([WKWebsiteDataStore alloc], initCfgSel, dsCfg);
-                if (ds) return ds;
+                if (ds) {
+                    if (outTier) *outTier = 2;
+                    return ds;
+                }
             }
         } @catch (__unused NSException *ex) {}
     }
@@ -349,7 +358,10 @@ WKWebsiteDataStore *JBBridgeCreateIsolatedDataStore(NSString *uuidString, NSStri
                     ((void (*)(id, SEL, NSURL *))objc_msgSend)(dsCfg, cookieSel, curl);
                 }
                 WKWebsiteDataStore *ds = ((WKWebsiteDataStore *(*)(id, SEL, id))objc_msgSend)([WKWebsiteDataStore alloc], initCfgSel, dsCfg);
-                if (ds) return ds;
+                if (ds) {
+                    if (outTier) *outTier = 3;
+                    return ds;
+                }
             }
         } @catch (__unused NSException *ex) {}
     }
@@ -357,38 +369,109 @@ WKWebsiteDataStore *JBBridgeCreateIsolatedDataStore(NSString *uuidString, NSStri
     return [WKWebsiteDataStore nonPersistentDataStore];
 }
 
+static void JBDispatchPurgeCompletion(void (^ _Nullable completion)(BOOL succeeded, NSString * _Nullable detail),
+                                      BOOL succeeded,
+                                      NSString * _Nullable detail) {
+    if (!completion) return;
+    if ([NSThread isMainThread]) {
+        completion(succeeded, detail);
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(succeeded, detail);
+        });
+    }
+}
+
 void JBBridgePurgeIsolatedDataStore(NSString *uuidString,
                                     NSString *fallbackRootDir,
-                                    WKWebsiteDataStore *liveStore) {
+                                    void (^ _Nullable completion)(BOOL succeeded, NSString * _Nullable detail)) {
     NSUUID *uuid = (uuidString.length > 0) ? [[NSUUID alloc] initWithUUIDString:uuidString] : nil;
-    if (!uuid) return;
-    NSSet *types = [WKWebsiteDataStore allWebsiteDataTypes];
-    NSDate *since = [NSDate dateWithTimeIntervalSince1970:0];
-
-    void (^removeDisk)(void) = ^{
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            SEL pubRm = NSSelectorFromString(@"removeDataStoreForIdentifier:completionHandler:");
-            SEL privRm = NSSelectorFromString(@"_removeDataStoreWithIdentifier:completionHandler:");
-            void (^noop)(NSError *) = ^(__unused NSError *err) {};
-            if ([WKWebsiteDataStore respondsToSelector:pubRm]) {
-                ((void (*)(id, SEL, NSUUID *, void (^)(NSError *)))objc_msgSend)([WKWebsiteDataStore class], pubRm, uuid, noop);
-            } else if ([WKWebsiteDataStore respondsToSelector:privRm]) {
-                ((void (*)(id, SEL, NSUUID *, void (^)(NSError *)))objc_msgSend)([WKWebsiteDataStore class], privRm, uuid, noop);
-            }
-            if (fallbackRootDir.length > 0) {
-                NSString *customDir = [fallbackRootDir stringByAppendingPathComponent:uuid.UUIDString.uppercaseString];
-                [[NSFileManager defaultManager] removeItemAtPath:customDir error:nil];
-            }
-        });
-    };
-
-    if (liveStore) {
-        [liveStore removeDataOfTypes:types modifiedSince:since completionHandler:^{
-            removeDisk();
-        }];
-    } else {
-        removeDisk();
+    if (!uuid) {
+        JBDispatchPurgeCompletion(completion, NO, @"invalid_uuid");
+        return;
     }
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        // Only touch App-owned Tier 3 fallback dir; never delete system WebKit directories directly
+        BOOL tier3Existed = NO;
+        BOOL tier3Removed = NO;
+        NSError *tier3Err = nil;
+        if (fallbackRootDir.length > 0) {
+            NSString *customDir = [fallbackRootDir stringByAppendingPathComponent:uuid.UUIDString.uppercaseString];
+            NSFileManager *fm = [NSFileManager defaultManager];
+            if ([fm fileExistsAtPath:customDir]) {
+                tier3Existed = YES;
+                tier3Removed = [fm removeItemAtPath:customDir error:&tier3Err];
+            }
+        }
+
+        NSString *tier3Note = @"";
+        if (tier3Existed) {
+            tier3Note = tier3Removed
+                ? @" tier3=removed"
+                : [NSString stringWithFormat:@" tier3_err=%@", tier3Err.localizedDescription ?: @"remove_failed"];
+        }
+
+        SEL pubRm = NSSelectorFromString(@"removeDataStoreForIdentifier:completionHandler:");
+        SEL privRm = NSSelectorFromString(@"_removeDataStoreWithIdentifier:completionHandler:");
+
+        if ([WKWebsiteDataStore respondsToSelector:pubRm]) {
+            @try {
+                void (^cb)(NSError *) = ^(NSError *err) {
+                    BOOL ok = (err == nil) && (!tier3Existed || tier3Removed);
+                    NSString *detail = (err == nil)
+                        ? [NSString stringWithFormat:@"tier=1 ok%@", tier3Note]
+                        : [NSString stringWithFormat:@"tier=1 err=%@:%ld(%@)%@",
+                           err.domain ?: @"unknown",
+                           (long)err.code,
+                           err.localizedDescription ?: @"-",
+                           tier3Note];
+                    JBDispatchPurgeCompletion(completion, ok, detail);
+                };
+                ((void (*)(id, SEL, NSUUID *, void (^)(NSError *)))objc_msgSend)([WKWebsiteDataStore class], pubRm, uuid, cb);
+            } @catch (NSException *ex) {
+                NSString *detail = [NSString stringWithFormat:@"tier=1 exception=%@%@", ex.reason ?: ex.name ?: @"unknown", tier3Note];
+                JBDispatchPurgeCompletion(completion, NO, detail);
+            }
+            return;
+        }
+
+        if ([WKWebsiteDataStore respondsToSelector:privRm]) {
+            @try {
+                void (^cb)(NSError *) = ^(NSError *err) {
+                    BOOL ok = (err == nil) && (!tier3Existed || tier3Removed);
+                    NSString *detail = (err == nil)
+                        ? [NSString stringWithFormat:@"tier=2 spi=_removeDataStoreWithIdentifier ok%@", tier3Note]
+                        : [NSString stringWithFormat:@"tier=2 spi=_removeDataStoreWithIdentifier err=%@:%ld(%@)%@",
+                           err.domain ?: @"unknown",
+                           (long)err.code,
+                           err.localizedDescription ?: @"-",
+                           tier3Note];
+                    JBDispatchPurgeCompletion(completion, ok, detail);
+                };
+                ((void (*)(id, SEL, NSUUID *, void (^)(NSError *)))objc_msgSend)([WKWebsiteDataStore class], privRm, uuid, cb);
+            } @catch (NSException *ex) {
+                NSString *detail = [NSString stringWithFormat:@"tier=2 spi=_removeDataStoreWithIdentifier exception=%@%@", ex.reason ?: ex.name ?: @"unknown", tier3Note];
+                JBDispatchPurgeCompletion(completion, NO, detail);
+            }
+            return;
+        }
+
+        if (tier3Existed) {
+            BOOL ok = tier3Removed;
+            NSString *detail = ok
+                ? @"tier=3 ok"
+                : [NSString stringWithFormat:@"tier=3 err=%@", tier3Err.localizedDescription ?: @"remove_failed"];
+            JBDispatchPurgeCompletion(completion, ok, detail);
+            return;
+        }
+
+        if (@available(iOS 16.4, *)) {
+            JBDispatchPurgeCompletion(completion, NO, @"tier=2 spi_unavailable");
+        } else {
+            JBDispatchPurgeCompletion(completion, YES, @"tier=3 ok");
+        }
+    });
 }
 
 static void JBInvokeVoidSelectorSafely(id target, NSString *selName) {

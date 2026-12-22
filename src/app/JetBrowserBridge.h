@@ -5,7 +5,7 @@
 #import <WebKit/WebKit.h>
 #import <Security/Security.h>
 
-#define JB_VERSION "0.1.8"
+#define JB_VERSION "0.1.9"
 #ifndef JB_COMMIT
 #define JB_COMMIT "dev"
 #endif
@@ -29,10 +29,12 @@ FOUNDATION_EXPORT void JBBridgeSpawnDetachedBgGuard(NSInteger band,
                                                     NSString *logPathOrDash,
                                                     NSArray<NSString *> *pidArgs);
 
-FOUNDATION_EXPORT WKWebsiteDataStore *JBBridgeCreateIsolatedDataStore(NSString *uuidString, NSString *fallbackRootDir);
+FOUNDATION_EXPORT WKWebsiteDataStore *JBBridgeCreateIsolatedDataStore(NSString *uuidString,
+                                                                      NSString *fallbackRootDir,
+                                                                      NSInteger * _Nullable outTier);
 FOUNDATION_EXPORT void JBBridgePurgeIsolatedDataStore(NSString *uuidString,
                                                       NSString *fallbackRootDir,
-                                                      WKWebsiteDataStore * _Nullable liveStore);
+                                                      void (^ _Nullable completion)(BOOL succeeded, NSString * _Nullable detail));
 
 FOUNDATION_EXPORT void JBBridgeTrimWebViewMemory(WKWebView * _Nullable webView,
                                                  BOOL clearBFCache,

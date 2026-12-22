@@ -1,54 +1,181 @@
 import Foundation
 import UIKit
 
-enum BrowserSpace: String, CaseIterable, Codable {
+enum SpaceKind: String, Codable, Equatable {
     case standard = "standard"
-    case persona1 = "persona1"
-    case persona2 = "persona2"
+    case custom = "custom"
     case incognito = "incognito"
+}
 
-    var displayName: String {
-        switch self {
-        case .standard: return "默认空间"
-        case .persona1: return "分身空间 1"
-        case .persona2: return "分身空间 2"
-        case .incognito: return "无痕隐私"
-        }
+struct SpaceProfile: Identifiable, Codable, Equatable {
+    static let standardID = "standard"
+    static let incognitoID = "incognito"
+    static let legacyPersona1ID = "persona1"
+    static let legacyPersona1UUID = "A101B202-C303-4D04-8E05-111111111111"
+    static let legacyPersona2ID = "persona2"
+    static let legacyPersona2UUID = "A101B202-C303-4D04-8E05-222222222222"
+    static let maxCustomSpaces = 12
+    static let maxNameLength = 16
+    static let defaultCustomSymbolName = "person.crop.circle.fill"
+    static let presetCustomSymbols: [String] = [
+        "person.crop.circle.fill",
+        "briefcase.fill",
+        "bubble.left.and.bubble.right.fill",
+        "cart.fill",
+        "gamecontroller.fill",
+        "book.fill",
+        "globe.asia.australia.fill",
+        "sparkles",
+        "star.circle.fill",
+        "terminal.fill"
+    ]
+
+    var id: String
+    var kind: SpaceKind
+    var name: String
+    var symbolName: String
+    var isolatedUUIDString: String?
+    var createdAt: TimeInterval
+    // Forward contract reserved for v0.2.0 App Mode (lossless decodeIfPresent; no UI rendered yet)
+    var appModeEnabled: Bool? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case kind
+        case name
+        case symbolName
+        case isolatedUUIDString
+        case createdAt
+        case appModeEnabled
     }
+
+    init(
+        id: String,
+        kind: SpaceKind,
+        name: String,
+        symbolName: String,
+        isolatedUUIDString: String? = nil,
+        createdAt: TimeInterval = Date().timeIntervalSince1970,
+        appModeEnabled: Bool? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.name = name
+        self.symbolName = symbolName
+        self.isolatedUUIDString = isolatedUUIDString
+        self.createdAt = createdAt
+        self.appModeEnabled = appModeEnabled
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
+        self.kind = (try? c.decodeIfPresent(SpaceKind.self, forKey: .kind)) ?? .custom
+        self.name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? ""
+        self.symbolName = (try? c.decodeIfPresent(String.self, forKey: .symbolName)) ?? Self.defaultCustomSymbolName
+        self.isolatedUUIDString = try? c.decodeIfPresent(String.self, forKey: .isolatedUUIDString)
+        self.createdAt = (try? c.decodeIfPresent(TimeInterval.self, forKey: .createdAt)) ?? 0
+        self.appModeEnabled = try? c.decodeIfPresent(Bool.self, forKey: .appModeEnabled)
+    }
+
+    var isStandard: Bool { kind == .standard }
+    var isIncognito: Bool { kind == .incognito }
+    var isCustom: Bool { kind == .custom }
+    var isDeletable: Bool { kind == .custom }
+    var displayName: String { name }
 
     var shortTitle: String {
-        switch self {
-        case .standard: return "默认"
-        case .persona1: return "分身 1"
-        case .persona2: return "分身 2"
-        case .incognito: return "无痕"
+        if isStandard { return "默认" }
+        if isIncognito { return "无痕" }
+        let clean = Self.normalizeName(name, fallback: "")
+        if id == Self.legacyPersona1ID && (clean.isEmpty || clean == "分身空间 1") {
+            return "分身 1"
         }
+        if id == Self.legacyPersona2ID && (clean.isEmpty || clean == "分身空间 2") {
+            return "分身 2"
+        }
+        let effective = clean.isEmpty ? "分身" : clean
+        if effective.count > 6 {
+            return String(effective.prefix(6))
+        }
+        return effective
     }
 
-    var symbolName: String {
-        switch self {
-        case .standard: return "safari.fill"
-        case .persona1: return "person.crop.circle.badge.checkmark"
-        case .persona2: return "person.2.circle.fill"
-        case .incognito: return "eye.slash.fill"
+    static func normalizeName(_ raw: String, fallback: String) -> String {
+        let collapsed = raw
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !collapsed.isEmpty else { return fallback }
+        if collapsed.count > maxNameLength {
+            return String(collapsed.prefix(maxNameLength))
         }
+        return collapsed
     }
 
-    var isolatedUUIDString: String? {
-        switch self {
-        case .standard:
+    static func normalizedValidUUIDString(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              let parsed = UUID(uuidString: trimmed) else {
             return nil
-        case .persona1:
-            return "A101B202-C303-4D04-8E05-111111111111"
-        case .persona2:
-            return "A101B202-C303-4D04-8E05-222222222222"
-        case .incognito:
-            return nil
         }
+        return parsed.uuidString.uppercased()
     }
 
-    var isIncognito: Bool {
-        self == .incognito
+    static func standardDefault() -> SpaceProfile {
+        SpaceProfile(
+            id: standardID,
+            kind: .standard,
+            name: "默认空间",
+            symbolName: "safari.fill",
+            isolatedUUIDString: nil,
+            createdAt: 0,
+            appModeEnabled: nil
+        )
+    }
+
+    static func legacyPersona1Default() -> SpaceProfile {
+        SpaceProfile(
+            id: legacyPersona1ID,
+            kind: .custom,
+            name: "分身空间 1",
+            symbolName: "person.crop.circle.badge.checkmark",
+            isolatedUUIDString: legacyPersona1UUID,
+            createdAt: 1,
+            appModeEnabled: nil
+        )
+    }
+
+    static func legacyPersona2Default() -> SpaceProfile {
+        SpaceProfile(
+            id: legacyPersona2ID,
+            kind: .custom,
+            name: "分身空间 2",
+            symbolName: "person.2.circle.fill",
+            isolatedUUIDString: legacyPersona2UUID,
+            createdAt: 2,
+            appModeEnabled: nil
+        )
+    }
+
+    static func incognitoDefault() -> SpaceProfile {
+        SpaceProfile(
+            id: incognitoID,
+            kind: .incognito,
+            name: "无痕隐私",
+            symbolName: "eye.slash.fill",
+            isolatedUUIDString: nil,
+            createdAt: 3,
+            appModeEnabled: nil
+        )
+    }
+
+    static func defaultSpaces() -> [SpaceProfile] {
+        [
+            standardDefault(),
+            legacyPersona1Default(),
+            legacyPersona2Default(),
+            incognitoDefault()
+        ]
     }
 }
 
@@ -596,22 +723,42 @@ struct SitePolicyOverride: Codable, Equatable {
             && !domPurifierDisabled
             && !webCompatDisabled
             && (allowPopups ?? false) == false
-            && (autoTranslate ?? false) == false
+            && autoTranslate == nil
             && (pageZoomPercent == nil || pageZoomPercent == 100)
             && (autoLowPowerMode ?? false) == false
     }
 }
 
 struct TabItem: Identifiable, Codable, Equatable {
+    static let maxCustomTitleLength: Int = 40
+
     var id: String
-    var space: BrowserSpace
+    var spaceId: String
     var title: String
+    var customTitle: String? = nil
     var urlString: String
     var isPinned: Bool
     var isBackgroundLocked: Bool?
     var isHibernated: Bool
     var scrollYRatio: Double
     var lastActiveAt: TimeInterval
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case spaceId = "space"
+        case title
+        case customTitle
+        case urlString
+        case isPinned
+        case isBackgroundLocked
+        case isHibernated
+        case scrollYRatio
+        case lastActiveAt
+    }
+
+    var isIncognitoSpace: Bool {
+        spaceId == SpaceProfile.incognitoID
+    }
 
     var keepAliveLocked: Bool {
         get { isBackgroundLocked == true }
@@ -620,8 +767,9 @@ struct TabItem: Identifiable, Codable, Equatable {
 
     init(
         id: String = UUID().uuidString,
-        space: BrowserSpace = .standard,
+        spaceId: String = SpaceProfile.standardID,
         title: String = "起始页",
+        customTitle: String? = nil,
         urlString: String = "",
         isPinned: Bool = false,
         isBackgroundLocked: Bool? = nil,
@@ -630,8 +778,9 @@ struct TabItem: Identifiable, Codable, Equatable {
         lastActiveAt: TimeInterval = Date().timeIntervalSince1970
     ) {
         self.id = id
-        self.space = space
+        self.spaceId = spaceId
         self.title = title
+        self.customTitle = Self.normalizeCustomTitle(customTitle)
         self.urlString = JBURLHelper.sanitizePersistedURL(urlString)
         self.isPinned = isPinned
         self.isBackgroundLocked = isBackgroundLocked
@@ -640,8 +789,61 @@ struct TabItem: Identifiable, Codable, Equatable {
         self.lastActiveAt = lastActiveAt
     }
 
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? UUID().uuidString
+        self.spaceId = (try? c.decodeIfPresent(String.self, forKey: .spaceId)) ?? SpaceProfile.standardID
+        self.title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? "起始页"
+        let rawCustom = try? c.decodeIfPresent(String.self, forKey: .customTitle)
+        self.customTitle = Self.normalizeCustomTitle(rawCustom)
+        let rawURL = try? c.decodeIfPresent(String.self, forKey: .urlString)
+        self.urlString = JBURLHelper.sanitizePersistedURL(rawURL)
+        self.isPinned = (try? c.decodeIfPresent(Bool.self, forKey: .isPinned)) ?? false
+        self.isBackgroundLocked = try? c.decodeIfPresent(Bool.self, forKey: .isBackgroundLocked)
+        self.isHibernated = (try? c.decodeIfPresent(Bool.self, forKey: .isHibernated)) ?? false
+        let rawScroll = (try? c.decodeIfPresent(Double.self, forKey: .scrollYRatio)) ?? 0.0
+        self.scrollYRatio = min(1.0, max(0.0, rawScroll))
+        self.lastActiveAt = (try? c.decodeIfPresent(TimeInterval.self, forKey: .lastActiveAt)) ?? Date().timeIntervalSince1970
+    }
+
     var isStartPage: Bool {
         urlString.isEmpty
+    }
+
+    static func normalizeCustomTitle(_ raw: String?) -> String? {
+        guard let raw = raw else { return nil }
+        let collapsed = raw
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !collapsed.isEmpty else { return nil }
+        if collapsed.count > maxCustomTitleLength {
+            return String(collapsed.prefix(maxCustomTitleLength))
+        }
+        return collapsed
+    }
+
+    var normalizedCustomTitle: String? {
+        Self.normalizeCustomTitle(customTitle)
+    }
+
+    var hasCustomTitle: Bool {
+        normalizedCustomTitle != nil
+    }
+
+    var fallbackPageTitle: String {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanTitle.isEmpty {
+            return cleanTitle
+        }
+        if isStartPage {
+            return "起始页"
+        }
+        let domain = JBURLHelper.displayDomain(urlString)
+        return domain.isEmpty ? "标签页" : domain
+    }
+
+    var displayTitle: String {
+        normalizedCustomTitle ?? fallbackPageTitle
     }
 }
 
@@ -668,9 +870,12 @@ struct BrowserConfig: Codable {
     var maxWebContentMB: Int = 550
     var maxWebContentDefaultV017Applied: Bool? = true
     var appearanceMode: String = "system"
-    var activeSpace: BrowserSpace = .standard
+    var activeSpaceId: String = SpaceProfile.standardID
     var selectedTabIdsBySpace: [String: String] = [:]
     var tabs: [TabItem] = []
+    var spaces: [SpaceProfile]? = nil
+    var spacesMigrationV019Applied: Bool? = nil
+    var pendingPurgeSpaceUUIDs: [String]? = nil
     var siteOverrides: [String: SitePolicyOverride] = [:]
     var trustedCertFingerprints: [String: String] = [:]
 
@@ -683,6 +888,199 @@ struct BrowserConfig: Codable {
     var translateOpenAIKey: String? = nil
     var translateOpenAIModel: String? = nil
     var logLevel: String? = JBLogLevel.standard.rawValue
+
+    enum CodingKeys: String, CodingKey {
+        case addressBarPosition
+        case autoMinimizeOnScroll
+        case searchEngine
+        case customSearchTemplate
+        case defaultUAMode
+        case webCompatEnabled
+        case unlockExperimentalWebKit
+        case lockdownGlobalPolicy
+        case lockdownDefaultAutoV014Applied
+        case customLockdownWhitelist
+        case domPurifierEnabled
+        case blockPopupsWithoutGesture
+        case popupPolicy
+        case userscriptsEnabled
+        case idleDehydrateMinutes
+        case jetsamBgGuardEnabled
+        case targetJetsamBand
+        case maxWebContentMB
+        case maxWebContentDefaultV017Applied
+        case appearanceMode
+        case activeSpaceId = "activeSpace"
+        case selectedTabIdsBySpace
+        case tabs
+        case spaces
+        case spacesMigrationV019Applied
+        case pendingPurgeSpaceUUIDs
+        case siteOverrides
+        case trustedCertFingerprints
+        case translateProvider
+        case translateDisplayMode
+        case translateTargetLang
+        case autoTranslateForeignPages
+        case translateOpenAIBaseURL
+        case translateOpenAIKey
+        case translateOpenAIModel
+        case logLevel
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        addressBarPosition = (try? c.decodeIfPresent(AddressBarPosition.self, forKey: .addressBarPosition)) ?? .bottom
+        autoMinimizeOnScroll = try? c.decodeIfPresent(Bool.self, forKey: .autoMinimizeOnScroll)
+        searchEngine = (try? c.decodeIfPresent(SearchEngine.self, forKey: .searchEngine)) ?? .google
+        customSearchTemplate = (try? c.decodeIfPresent(String.self, forKey: .customSearchTemplate)) ?? "https://www.google.com/search?q=%s"
+        defaultUAMode = (try? c.decodeIfPresent(UAMode.self, forKey: .defaultUAMode)) ?? .safari18Mobile
+        webCompatEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .webCompatEnabled)) ?? true
+        unlockExperimentalWebKit = (try? c.decodeIfPresent(Bool.self, forKey: .unlockExperimentalWebKit)) ?? true
+        lockdownGlobalPolicy = (try? c.decodeIfPresent(String.self, forKey: .lockdownGlobalPolicy)) ?? JBLockdownPolicy.auto
+        lockdownDefaultAutoV014Applied = try? c.decodeIfPresent(Bool.self, forKey: .lockdownDefaultAutoV014Applied)
+        customLockdownWhitelist = try? c.decodeIfPresent([String].self, forKey: .customLockdownWhitelist)
+        domPurifierEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .domPurifierEnabled)) ?? true
+        blockPopupsWithoutGesture = (try? c.decodeIfPresent(Bool.self, forKey: .blockPopupsWithoutGesture)) ?? true
+        popupPolicy = try? c.decodeIfPresent(PopupPolicy.self, forKey: .popupPolicy)
+        userscriptsEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .userscriptsEnabled)) ?? true
+        idleDehydrateMinutes = (try? c.decodeIfPresent(Int.self, forKey: .idleDehydrateMinutes)) ?? 20
+        jetsamBgGuardEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .jetsamBgGuardEnabled)) ?? true
+        targetJetsamBand = (try? c.decodeIfPresent(Int.self, forKey: .targetJetsamBand)) ?? 85
+        maxWebContentMB = (try? c.decodeIfPresent(Int.self, forKey: .maxWebContentMB)) ?? 550
+        maxWebContentDefaultV017Applied = try? c.decodeIfPresent(Bool.self, forKey: .maxWebContentDefaultV017Applied)
+        appearanceMode = (try? c.decodeIfPresent(String.self, forKey: .appearanceMode)) ?? "system"
+        activeSpaceId = (try? c.decodeIfPresent(String.self, forKey: .activeSpaceId)) ?? SpaceProfile.standardID
+        selectedTabIdsBySpace = (try? c.decodeIfPresent([String: String].self, forKey: .selectedTabIdsBySpace)) ?? [:]
+        tabs = (try? c.decodeIfPresent([TabItem].self, forKey: .tabs)) ?? []
+        spaces = try? c.decodeIfPresent([SpaceProfile].self, forKey: .spaces)
+        spacesMigrationV019Applied = try? c.decodeIfPresent(Bool.self, forKey: .spacesMigrationV019Applied)
+        pendingPurgeSpaceUUIDs = try? c.decodeIfPresent([String].self, forKey: .pendingPurgeSpaceUUIDs)
+        siteOverrides = (try? c.decodeIfPresent([String: SitePolicyOverride].self, forKey: .siteOverrides)) ?? [:]
+        trustedCertFingerprints = (try? c.decodeIfPresent([String: String].self, forKey: .trustedCertFingerprints)) ?? [:]
+        translateProvider = try? c.decodeIfPresent(TranslateProvider.self, forKey: .translateProvider)
+        translateDisplayMode = try? c.decodeIfPresent(TranslateDisplayMode.self, forKey: .translateDisplayMode)
+        translateTargetLang = try? c.decodeIfPresent(TranslateTargetLanguage.self, forKey: .translateTargetLang)
+        autoTranslateForeignPages = try? c.decodeIfPresent(Bool.self, forKey: .autoTranslateForeignPages)
+        translateOpenAIBaseURL = try? c.decodeIfPresent(String.self, forKey: .translateOpenAIBaseURL)
+        translateOpenAIKey = try? c.decodeIfPresent(String.self, forKey: .translateOpenAIKey)
+        translateOpenAIModel = try? c.decodeIfPresent(String.self, forKey: .translateOpenAIModel)
+        logLevel = (try? c.decodeIfPresent(String.self, forKey: .logLevel)) ?? JBLogLevel.standard.rawValue
+    }
+
+    var effectiveSpaces: [SpaceProfile] {
+        if let list = spaces, !list.isEmpty {
+            return list
+        }
+        return SpaceProfile.defaultSpaces()
+    }
+
+    var customSpaces: [SpaceProfile] {
+        effectiveSpaces.filter { $0.isCustom }
+    }
+
+    var canCreateCustomSpace: Bool {
+        customSpaces.count < SpaceProfile.maxCustomSpaces
+    }
+
+    mutating func createCustomSpace(name: String, symbolName: String? = nil) -> SpaceProfile? {
+        guard canCreateCustomSpace else { return nil }
+        var list = effectiveSpaces
+        let fallbackName = "分身 \(customSpaces.count + 1)"
+        let normalizedName = SpaceProfile.normalizeName(name, fallback: fallbackName)
+        let trimmedSymbol = symbolName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedSymbol = trimmedSymbol.isEmpty ? SpaceProfile.defaultCustomSymbolName : trimmedSymbol
+
+        let existingIds = Set(list.map { $0.id })
+        var candidateId = "space-\(UUID().uuidString.lowercased().prefix(8))"
+        while existingIds.contains(candidateId) {
+            candidateId = "space-\(UUID().uuidString.lowercased().prefix(8))"
+        }
+
+        var usedUUIDs = Set(list.compactMap { SpaceProfile.normalizedValidUUIDString($0.isolatedUUIDString) })
+        for rawPending in (pendingPurgeSpaceUUIDs ?? []) {
+            if let norm = SpaceProfile.normalizedValidUUIDString(rawPending) {
+                usedUUIDs.insert(norm)
+            }
+        }
+        usedUUIDs.insert(SpaceProfile.legacyPersona1UUID)
+        usedUUIDs.insert(SpaceProfile.legacyPersona2UUID)
+
+        var freshUUID = UUID().uuidString.uppercased()
+        while usedUUIDs.contains(freshUUID) {
+            freshUUID = UUID().uuidString.uppercased()
+        }
+
+        let profile = SpaceProfile(
+            id: candidateId,
+            kind: .custom,
+            name: normalizedName,
+            symbolName: resolvedSymbol,
+            isolatedUUIDString: freshUUID,
+            createdAt: Date().timeIntervalSince1970,
+            appModeEnabled: nil
+        )
+
+        if let incIdx = list.firstIndex(where: { $0.kind == .incognito || $0.id == SpaceProfile.incognitoID }) {
+            list.insert(profile, at: incIdx)
+        } else {
+            list.append(profile)
+            list.append(SpaceProfile.incognitoDefault())
+        }
+        spaces = list
+        return profile
+    }
+
+    mutating func renameCustomSpace(id: String, name: String, symbolName: String? = nil) -> SpaceProfile? {
+        var list = effectiveSpaces
+        guard let idx = list.firstIndex(where: { $0.id == id }),
+              list[idx].kind == .custom else {
+            return nil
+        }
+        let normalizedName = SpaceProfile.normalizeName(name, fallback: "")
+        guard !normalizedName.isEmpty else {
+            return nil
+        }
+        list[idx].name = normalizedName
+        if let rawSymbol = symbolName {
+            let trimmedSymbol = rawSymbol.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedSymbol.isEmpty {
+                list[idx].symbolName = trimmedSymbol
+            }
+        }
+        spaces = list
+        return list[idx]
+    }
+
+    func spaceProfile(for id: String) -> SpaceProfile? {
+        effectiveSpaces.first { $0.id == id }
+    }
+
+    func resolvedSpace(for id: String) -> SpaceProfile {
+        spaceProfile(for: id) ?? SpaceProfile.standardDefault()
+    }
+
+    var activeSpaceProfile: SpaceProfile {
+        resolvedSpace(for: activeSpaceId)
+    }
+
+    mutating func enqueuePendingPurgeUUID(_ rawUUID: String) {
+        guard let norm = SpaceProfile.normalizedValidUUIDString(rawUUID) else { return }
+        var list = pendingPurgeSpaceUUIDs ?? []
+        if !list.contains(norm) {
+            list.append(norm)
+        }
+        pendingPurgeSpaceUUIDs = list
+    }
+
+    mutating func removePendingPurgeUUID(_ rawUUID: String) {
+        guard var list = pendingPurgeSpaceUUIDs else { return }
+        let norm = SpaceProfile.normalizedValidUUIDString(rawUUID) ?? rawUUID.uppercased()
+        list.removeAll { $0.uppercased() == norm || $0 == rawUUID }
+        pendingPurgeSpaceUUIDs = list.isEmpty ? nil : list
+    }
 
     var effectiveLogLevel: JBLogLevel {
         get { JBLogLevel.normalize(logLevel) }
@@ -766,8 +1164,21 @@ struct BrowserConfig: Codable {
         let path = JBStoragePaths.configPath
         if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
            var decoded = try? JSONDecoder().decode(BrowserConfig.self, from: data) {
+            let needsSpacesMigration = (decoded.spacesMigrationV019Applied != true)
+            if needsSpacesMigration {
+                let backupPath = JBStoragePaths.preV019SpacesBackupPath
+                let fm = FileManager.default
+                if !fm.fileExists(atPath: backupPath) {
+                    let backupURL = URL(fileURLWithPath: backupPath)
+                    if (try? data.write(to: backupURL, options: .atomic)) != nil {
+                        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backupPath)
+                        JBLog("SPACE", "Backed up pre-v0.1.9 config bytes=\(data.count)")
+                    }
+                }
+            }
             let needsSave = (decoded.lockdownDefaultAutoV014Applied != true)
                 || (decoded.maxWebContentDefaultV017Applied != true)
+                || needsSpacesMigration
             decoded.sanitizeAfterLoad()
             JBLogger.shared.setLevel(decoded.effectiveLogLevel)
             if needsSave {
@@ -800,22 +1211,168 @@ struct BrowserConfig: Codable {
             maxWebContentDefaultV017Applied = true
         }
         maxWebContentMB = min(1200, max(200, maxWebContentMB))
-        if activeSpace == .incognito {
-            activeSpace = .standard
+
+        // Dynamic SpaceProfile migration & structural self-healing
+        let isFirstSpaceMigration = (spacesMigrationV019Applied != true) || (spaces?.isEmpty ?? true)
+        let sourceSpaces: [SpaceProfile]
+        if isFirstSpaceMigration && (spaces == nil || spaces?.isEmpty == true) {
+            sourceSpaces = SpaceProfile.defaultSpaces()
+        } else {
+            sourceSpaces = spaces ?? SpaceProfile.defaultSpaces()
         }
-        // Strip any incognito tabs and mark restored non-start background tabs as dehydrated
-        // so cold launch uses 0 MB until each tab is viewed!
-        tabs.removeAll { $0.space == .incognito }
-        if !tabs.contains(where: { $0.space == .standard }) {
-            let first = TabItem(space: .standard, title: "起始页", urlString: "")
+
+        var standardProfile = SpaceProfile.standardDefault()
+        if let existingStd = sourceSpaces.first(where: { $0.kind == .standard || $0.id == SpaceProfile.standardID }) {
+            standardProfile.name = SpaceProfile.normalizeName(existingStd.name, fallback: "默认空间")
+            let sym = existingStd.symbolName.trimmingCharacters(in: .whitespacesAndNewlines)
+            standardProfile.symbolName = sym.isEmpty ? "safari.fill" : sym
+            standardProfile.createdAt = existingStd.createdAt
+            standardProfile.appModeEnabled = existingStd.appModeEnabled
+        }
+
+        var incognitoProfile = SpaceProfile.incognitoDefault()
+        if let existingInc = sourceSpaces.first(where: { $0.kind == .incognito || $0.id == SpaceProfile.incognitoID }) {
+            incognitoProfile.name = SpaceProfile.normalizeName(existingInc.name, fallback: "无痕隐私")
+            let sym = existingInc.symbolName.trimmingCharacters(in: .whitespacesAndNewlines)
+            incognitoProfile.symbolName = sym.isEmpty ? "eye.slash.fill" : sym
+            incognitoProfile.createdAt = existingInc.createdAt
+            incognitoProfile.appModeEnabled = existingInc.appModeEnabled
+        }
+
+        var reservedUUIDs = Set<String>()
+        if sourceSpaces.contains(where: { $0.id == SpaceProfile.legacyPersona1ID }) {
+            reservedUUIDs.insert(SpaceProfile.legacyPersona1UUID)
+        }
+        if sourceSpaces.contains(where: { $0.id == SpaceProfile.legacyPersona2ID }) {
+            reservedUUIDs.insert(SpaceProfile.legacyPersona2UUID)
+        }
+
+        var seenCustomIds = Set<String>([SpaceProfile.standardID, SpaceProfile.incognitoID])
+        var usedUUIDs = Set<String>()
+        var healedCustoms: [SpaceProfile] = []
+
+        for raw in sourceSpaces {
+            if raw.kind == .standard || raw.kind == .incognito { continue }
+            if healedCustoms.count >= SpaceProfile.maxCustomSpaces { break }
+
+            let trimmedId = raw.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedId == SpaceProfile.standardID || trimmedId == SpaceProfile.incognitoID { continue }
+            let resolvedId: String
+            if trimmedId.isEmpty {
+                var candidate = "space-\(UUID().uuidString.lowercased().prefix(8))"
+                while seenCustomIds.contains(candidate) {
+                    candidate = "space-\(UUID().uuidString.lowercased().prefix(8))"
+                }
+                resolvedId = candidate
+            } else {
+                if seenCustomIds.contains(trimmedId) { continue }
+                resolvedId = trimmedId
+            }
+            seenCustomIds.insert(resolvedId)
+
+            let resolvedUUID: String
+            if resolvedId == SpaceProfile.legacyPersona1ID {
+                resolvedUUID = SpaceProfile.legacyPersona1UUID
+            } else if resolvedId == SpaceProfile.legacyPersona2ID {
+                resolvedUUID = SpaceProfile.legacyPersona2UUID
+            } else if let valid = SpaceProfile.normalizedValidUUIDString(raw.isolatedUUIDString),
+                      !usedUUIDs.contains(valid),
+                      !reservedUUIDs.contains(valid) {
+                resolvedUUID = valid
+            } else {
+                var freshUUID = UUID().uuidString.uppercased()
+                while usedUUIDs.contains(freshUUID) || reservedUUIDs.contains(freshUUID) {
+                    freshUUID = UUID().uuidString.uppercased()
+                }
+                resolvedUUID = freshUUID
+            }
+            usedUUIDs.insert(resolvedUUID)
+
+            let fallbackName: String
+            let fallbackSymbol: String
+            if resolvedId == SpaceProfile.legacyPersona1ID {
+                fallbackName = "分身空间 1"
+                fallbackSymbol = "person.crop.circle.badge.checkmark"
+            } else if resolvedId == SpaceProfile.legacyPersona2ID {
+                fallbackName = "分身空间 2"
+                fallbackSymbol = "person.2.circle.fill"
+            } else {
+                fallbackName = "分身 \(healedCustoms.count + 1)"
+                fallbackSymbol = SpaceProfile.defaultCustomSymbolName
+            }
+            let normalizedName = SpaceProfile.normalizeName(raw.name, fallback: fallbackName)
+            let trimmedSym = raw.symbolName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedSym = trimmedSym.isEmpty ? fallbackSymbol : trimmedSym
+
+            healedCustoms.append(SpaceProfile(
+                id: resolvedId,
+                kind: .custom,
+                name: normalizedName,
+                symbolName: normalizedSym,
+                isolatedUUIDString: resolvedUUID,
+                createdAt: raw.createdAt,
+                appModeEnabled: raw.appModeEnabled
+            ))
+        }
+
+        let healedSpaces = [standardProfile] + healedCustoms + [incognitoProfile]
+        spaces = healedSpaces
+        spacesMigrationV019Applied = true
+
+        // Sanitize pending purge tombstones: valid uppercase UUIDs only, never any active space UUID
+        let activeUUIDs = Set(healedSpaces.compactMap { SpaceProfile.normalizedValidUUIDString($0.isolatedUUIDString) })
+        if let rawPending = pendingPurgeSpaceUUIDs {
+            var seenPending = Set<String>()
+            var cleanedPending: [String] = []
+            for entry in rawPending {
+                guard let norm = SpaceProfile.normalizedValidUUIDString(entry),
+                      !activeUUIDs.contains(norm),
+                      seenPending.insert(norm).inserted else {
+                    continue
+                }
+                cleanedPending.append(norm)
+            }
+            pendingPurgeSpaceUUIDs = cleanedPending.isEmpty ? nil : cleanedPending
+        }
+
+        let validPersistentSpaceIds = Set(healedSpaces.filter { !$0.isIncognito }.map { $0.id })
+
+        // Strip any incognito tabs, safely re-home orphan tabs to standard, and mark restored background tabs dehydrated
+        tabs.removeAll { $0.spaceId == SpaceProfile.incognitoID }
+        for idx in tabs.indices {
+            if !validPersistentSpaceIds.contains(tabs[idx].spaceId) {
+                tabs[idx].spaceId = SpaceProfile.standardID
+            }
+        }
+        if !tabs.contains(where: { $0.spaceId == SpaceProfile.standardID }) {
+            let first = TabItem(spaceId: SpaceProfile.standardID, title: "起始页", urlString: "")
             tabs.append(first)
-            selectedTabIdsBySpace[BrowserSpace.standard.rawValue] = first.id
+            selectedTabIdsBySpace[SpaceProfile.standardID] = first.id
         }
-        let activeSel = selectedTabIdsBySpace[activeSpace.rawValue]
+
+        if activeSpaceId == SpaceProfile.incognitoID || !validPersistentSpaceIds.contains(activeSpaceId) {
+            activeSpaceId = SpaceProfile.standardID
+        }
+
+        var cleanedSelections: [String: String] = [:]
+        for (spaceKey, tabId) in selectedTabIdsBySpace {
+            guard validPersistentSpaceIds.contains(spaceKey),
+                  tabs.contains(where: { $0.id == tabId && $0.spaceId == spaceKey }) else {
+                continue
+            }
+            cleanedSelections[spaceKey] = tabId
+        }
+        selectedTabIdsBySpace = cleanedSelections
+
+        let activeSel = selectedTabIdsBySpace[activeSpaceId]
         for idx in tabs.indices {
             if !tabs[idx].isStartPage && tabs[idx].id != activeSel {
                 tabs[idx].isHibernated = true
             }
+        }
+
+        if isFirstSpaceMigration {
+            JBLog("SPACE", "Migrated spaces v0.1.9 count=\(healedSpaces.count) custom=\(healedCustoms.count) active=\(activeSpaceId)")
         }
     }
 
@@ -823,11 +1380,11 @@ struct BrowserConfig: Codable {
         var snapshot = self
         snapshot.logLevel = effectiveLogLevel.rawValue
         JBLogger.shared.setLevel(effectiveLogLevel)
-        snapshot.tabs.removeAll { $0.space == .incognito }
-        if snapshot.activeSpace == .incognito {
-            snapshot.activeSpace = .standard
+        snapshot.tabs.removeAll { $0.spaceId == SpaceProfile.incognitoID }
+        if snapshot.activeSpaceId == SpaceProfile.incognitoID {
+            snapshot.activeSpaceId = SpaceProfile.standardID
         }
-        snapshot.selectedTabIdsBySpace.removeValue(forKey: BrowserSpace.incognito.rawValue)
+        snapshot.selectedTabIdsBySpace.removeValue(forKey: SpaceProfile.incognitoID)
         if immediate {
             JBConfigDiskWriter.writeNowSync(snapshot)
         } else {

@@ -191,7 +191,15 @@ extension BrowserViewController {
             )
             let isDesktop = (curUA == .desktopMac)
             let restoreMode: UAMode = (self.config.defaultUAMode == .nativeIOS16) ? .safari18Mobile : self.config.defaultUAMode
-            let siteAutoTrans = (self.config.siteOverrides[host]?.autoTranslate == true)
+            let siteAutoOverride = self.config.siteOverrides[host]?.autoTranslate
+            let siteAutoTrans = PageTranslationEngine.shouldAutoTranslate(forURL: liveURLStr, config: self.config)
+            let siteAutoSubtitle: String = {
+                if let ov = siteAutoOverride {
+                    if ov { return "已为此域名单独开启" }
+                    return self.config.isAutoTranslateEnabled ? "已为此域名单独关闭（覆盖全局）" : "已为此域名单独关闭"
+                }
+                return self.config.isAutoTranslateEnabled ? "跟随全局设置（已开启）" : ""
+            }()
             let purifierOn = DOMPurifier.isPurifierActive(
                 forURL: liveURLStr,
                 globalEnabled: self.config.domPurifierEnabled,
@@ -230,6 +238,7 @@ extension BrowserViewController {
                     symbol: "globe",
                     tint: .systemTeal,
                     title: "此域名自动翻译外文",
+                    subtitle: siteAutoSubtitle,
                     toggleState: siteAutoTrans,
                     dismissesSheet: false
                 ) { [weak self] in
@@ -435,22 +444,50 @@ extension BrowserViewController {
     private func setSiteAutoTranslate(host: String, enabled: Bool) {
         guard !host.isEmpty else { return }
         var ov = config.siteOverrides[host] ?? SitePolicyOverride()
-        ov.autoTranslate = enabled ? true : nil
+        if enabled == config.isAutoTranslateEnabled {
+            ov.autoTranslate = nil
+        } else {
+            ov.autoTranslate = enabled
+        }
         config.siteOverrides[host] = ov.isDefault ? nil : ov
         config.save()
         refreshAddressBarState()
-        if enabled, let wv = currentWebView, !PageTranslationEngine.shared.isTranslated(webView: wv) {
-            PageTranslationEngine.shared.activateTranslation(
-                on: wv,
-                mode: config.effectiveTranslateDisplayMode,
-                config: config
-            ) { [weak self] _, _ in
-                self?.refreshAddressBarState()
+        if enabled {
+            if let wv = currentWebView, !PageTranslationEngine.shared.isTranslated(webView: wv) {
+                PageTranslationEngine.shared.activateTranslation(
+                    on: wv,
+                    mode: config.effectiveTranslateDisplayMode,
+                    config: config
+                ) { [weak self] _, _ in
+                    self?.refreshAddressBarState()
+                }
             }
+        } else if let wv = currentWebView {
+            if PageTranslationEngine.shared.isTranslated(webView: wv) {
+                PageTranslationEngine.shared.restoreOriginal(on: wv) { [weak self] in
+                    self?.refreshAddressBarState()
+                }
+            } else {
+                // Cancel any in-flight 0.28s auto-translate probe on the current page
+                PageTranslationEngine.shared.resetState(for: wv)
+            }
+        }
+        let storedStr = ov.autoTranslate.map { $0 ? "true" : "false" } ?? "nil"
+        JBLogVerbose(
+            "TRANSLATE",
+            "Site override updated host=\(host) enabled=\(enabled) global=\(config.isAutoTranslateEnabled) stored=\(storedStr)"
+        )
+        let msg: String
+        if enabled {
+            msg = "已开启 \(host) 自动外文翻译"
+        } else {
+            msg = config.isAutoTranslateEnabled
+                ? "已关闭 \(host) 自动翻译（覆盖全局）"
+                : "\(host) 已恢复手动触发翻译"
         }
         JBToastBanner.show(
             in: view,
-            message: enabled ? "已开启 \(host) 自动外文翻译" : "\(host) 已恢复手动触发翻译",
+            message: msg,
             symbol: "globe",
             tint: enabled ? .systemTeal : .systemBlue
         )
@@ -678,7 +715,7 @@ extension BrowserViewController {
         crashedReloadOnceSet.remove(tab.id)
         _ = destroyWebView(forTabId: tab.id, reapProcess: true, flushPool: false)
 
-        let store = dataStore(for: tab.space)
+        let store = dataStore(for: tab.spaceId)
         let cacheTypes: Set<String> = [
             WKWebsiteDataTypeDiskCache,
             WKWebsiteDataTypeMemoryCache,
@@ -852,7 +889,7 @@ extension BrowserViewController {
 
     func clearableSiteDataSummary(
         forURL liveURLStr: String,
-        in space: BrowserSpace,
+        in spaceId: String,
         excludingTabId activeTabId: String?
     ) -> SiteDataCleanupSummary? {
         let cleanURL = JBURLHelper.sanitizePersistedURL(liveURLStr)
@@ -864,7 +901,7 @@ extension BrowserViewController {
             return nil
         }
         var bgLiveCount = 0
-        for tab in config.tabs where tab.space == space && tab.id != activeTabId && !tab.isStartPage {
+        for tab in config.tabs where tab.spaceId == spaceId && tab.id != activeTabId && !tab.isStartPage {
             guard webViews[tab.id] != nil else { continue }
             let candidateURL = webViews[tab.id]?.url?.absoluteString ?? tab.urlString
             if scope.matchesTabURL(candidateURL) {
@@ -879,7 +916,7 @@ extension BrowserViewController {
         )
     }
 
-    func isClearingSiteData(forURL liveURLStr: String, in space: BrowserSpace) -> Bool {
+    func isClearingSiteData(forURL liveURLStr: String, in spaceId: String) -> Bool {
         let cleanURL = JBURLHelper.sanitizePersistedURL(liveURLStr)
         let scheme = URL(string: cleanURL)?.scheme?.lowercased() ?? ""
         let host = JBURLHelper.hostKey(cleanURL)
@@ -887,13 +924,13 @@ extension BrowserViewController {
               let scope = SiteDataCleanupScope.resolve(forHost: host) else {
             return false
         }
-        let opKey = "\(space.rawValue)|\(scope.scopeDomain)"
+        let opKey = "\(spaceId)|\(scope.scopeDomain)"
         return inFlightSiteDataClearKeys.contains(opKey)
     }
 
     func executeClearCurrentSiteAllData(
         forTabId tabId: String,
-        space: BrowserSpace,
+        spaceId: String,
         liveURLStr: String
     ) {
         let cleanURL = JBURLHelper.sanitizePersistedURL(liveURLStr)
@@ -911,7 +948,7 @@ extension BrowserViewController {
             return
         }
 
-        let opKey = "\(space.rawValue)|\(scope.scopeDomain)"
+        let opKey = "\(spaceId)|\(scope.scopeDomain)"
         guard inFlightSiteDataClearKeys.insert(opKey).inserted else {
             JBToastBanner.show(
                 in: view,
@@ -928,7 +965,7 @@ extension BrowserViewController {
 
         for idx in config.tabs.indices {
             let tab = config.tabs[idx]
-            guard tab.space == space else { continue }
+            guard tab.spaceId == spaceId else { continue }
 
             let isPrimary = (tab.id == tabId)
             if !isPrimary {
@@ -978,7 +1015,7 @@ extension BrowserViewController {
         }
 
         let affectedLiveTabCount = (hadLivePrimaryWebView ? 1 : 0) + affectedBgLiveCount
-        let store = dataStore(for: space)
+        let store = dataStore(for: spaceId)
         let allTypes = WKWebsiteDataStore.allWebsiteDataTypes()
 
         let finishCleanup: (Int, Int) -> Void = { [weak self] clearedRecords, clearedCookies in
@@ -990,10 +1027,10 @@ extension BrowserViewController {
             self.inFlightSiteDataClearKeys.remove(opKey)
             JBLog(
                 "SITE-DATA",
-                "Cleared all site data host=\(scope.host) scope=\(scope.scopeDomain) space=\(space.rawValue) records=\(clearedRecords) extraCookies=\(clearedCookies) affectedLiveTabs=\(affectedLiveTabCount)"
+                "Cleared all site data host=\(scope.host) scope=\(scope.scopeDomain) space=\(spaceId) records=\(clearedRecords) extraCookies=\(clearedCookies) affectedLiveTabs=\(affectedLiveTabCount)"
             )
 
-            if self.currentTab?.id == tabId && self.config.activeSpace == space {
+            if self.currentTab?.id == tabId && self.config.activeSpaceId == spaceId {
                 if hadLivePrimaryWebView {
                     if let curIdx = self.config.tabs.firstIndex(where: { $0.id == tabId }) {
                         self.config.tabs[curIdx].isHibernated = false
@@ -1060,7 +1097,7 @@ extension BrowserViewController {
         let liveURLStr = JBURLHelper.sanitizePersistedURL(rawURL)
         guard let summary = clearableSiteDataSummary(
             forURL: liveURLStr,
-            in: tab.space,
+            in: tab.spaceId,
             excludingTabId: tab.id
         ) else {
             JBToastBanner.show(
@@ -1072,7 +1109,7 @@ extension BrowserViewController {
             return
         }
 
-        if isClearingSiteData(forURL: liveURLStr, in: tab.space) {
+        if isClearingSiteData(forURL: liveURLStr, in: tab.spaceId) {
             JBToastBanner.show(
                 in: view,
                 message: "正在清除 \(summary.scopeDomain) 数据，请稍候…",
@@ -1084,14 +1121,15 @@ extension BrowserViewController {
 
         guard presentedViewController == nil else { return }
 
+        let spaceDisplayName = config.resolvedSpace(for: tab.spaceId).displayName
         var messageParts: [String] = []
         if summary.affectsRootSubdomains {
             messageParts.append(
-                "将清除「\(summary.scopeDomain)」（含 \(summary.host) 及同主域子站）在「\(tab.space.displayName)」的全部网站数据，包括 Cookies、登录状态、LocalStorage、IndexedDB、缓存与 Service Worker。"
+                "将清除「\(summary.scopeDomain)」（含 \(summary.host) 及同主域子站）在「\(spaceDisplayName)」的全部网站数据，包括 Cookies、登录状态、LocalStorage、IndexedDB、缓存与 Service Worker。"
             )
         } else {
             messageParts.append(
-                "将清除「\(summary.scopeDomain)」在「\(tab.space.displayName)」的全部网站数据，包括 Cookies、登录状态、LocalStorage、IndexedDB、缓存与 Service Worker。"
+                "将清除「\(summary.scopeDomain)」在「\(spaceDisplayName)」的全部网站数据，包括 Cookies、登录状态、LocalStorage、IndexedDB、缓存与 Service Worker。"
             )
         }
         if summary.affectedBackgroundLiveTabCount > 0 {
@@ -1108,7 +1146,7 @@ extension BrowserViewController {
         )
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         alert.addAction(UIAlertAction(title: "确认清除", style: .destructive) { [weak self] _ in
-            self?.executeClearCurrentSiteAllData(forTabId: tab.id, space: tab.space, liveURLStr: liveURLStr)
+            self?.executeClearCurrentSiteAllData(forTabId: tab.id, spaceId: tab.spaceId, liveURLStr: liveURLStr)
         })
         present(alert, animated: true)
     }
@@ -1145,7 +1183,7 @@ extension BrowserViewController: UIContextMenuInteractionDelegate {
             let wv = currentWebView
             let isTranslated = PageTranslationEngine.shared.isTranslated(webView: wv)
             let activeMode = PageTranslationEngine.shared.activeMode(for: wv, fallback: config.effectiveTranslateDisplayMode)
-            let siteAutoTrans = (!host.isEmpty && (config.siteOverrides[host]?.autoTranslate ?? false))
+            let siteAutoTrans = (!host.isEmpty && PageTranslationEngine.shouldAutoTranslate(forURL: liveURLStr, config: config))
             let actions: [UIAction] = [
                 UIAction(
                     title: "仅显示译文",
@@ -1258,21 +1296,36 @@ extension BrowserViewController: UIContextMenuInteractionDelegate {
             }
 
         case .tabs:
-            let actions: [UIAction] = [
+            var actions: [UIAction] = [
                 UIAction(
                     title: "新建标签页",
                     image: UIImage(systemName: "plus")
                 ) { [weak self] _ in
                     guard let self = self else { return }
-                    self.createNewTab(in: self.config.activeSpace, urlString: "", selectImmediately: true)
+                    self.createNewTab(in: self.config.activeSpaceId, urlString: "", selectImmediately: true)
                 },
                 UIAction(
                     title: "新建无痕标签页",
                     image: UIImage(systemName: "eye.slash")
                 ) { [weak self] _ in
-                    self?.switchSpace(to: .incognito)
-                    self?.createNewTab(in: .incognito, urlString: "", selectImmediately: true)
-                },
+                    self?.switchSpace(to: SpaceProfile.incognitoID)
+                    self?.createNewTab(in: SpaceProfile.incognitoID, urlString: "", selectImmediately: true)
+                }
+            ]
+            if let cur = currentTab, !cur.isStartPage {
+                actions.append(
+                    UIAction(
+                        title: "重命名当前标签",
+                        image: UIImage(systemName: "pencil")
+                    ) { [weak self] _ in
+                        DispatchQueue.main.async {
+                            guard let self = self, let active = self.currentTab, !active.isStartPage else { return }
+                            self.presentRenameTabAlert(forTabId: active.id)
+                        }
+                    }
+                )
+            }
+            actions.append(
                 UIAction(
                     title: "关闭当前标签页",
                     image: UIImage(systemName: "xmark"),
@@ -1281,7 +1334,7 @@ extension BrowserViewController: UIContextMenuInteractionDelegate {
                     guard let self = self, let cur = self.currentTab else { return }
                     self.closeTab(id: cur.id)
                 }
-            ]
+            )
             return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
                 UIMenu(title: "", children: actions)
             }

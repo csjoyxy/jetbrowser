@@ -17,12 +17,17 @@ final class BrowserSettingsBridgeModel: ObservableObject {
     @Published var isTestingTranslation: Bool = false
 
     var onApplyConfig: ((BrowserConfig) -> Void)?
+    var onSyncWhitelistSiteOverride: ((String, Bool) -> Void)?
     var onLockdownWhitelistChanged: (() -> Void)?
     var onDefaultBrowserChanged: (() -> Void)?
     var onDehydrateAllBackground: (() -> Int)?
     var onDehydrateAllIncludingActive: (() -> Int)?
     var onRunKernelMemoryTrim: ((@escaping (String) -> Void) -> Void)?
-    var onPurgePersonaSpace: ((BrowserSpace) -> Void)?
+    var tabCountForSpace: ((String) -> Int)?
+    var onCreateCustomSpace: ((String, String?) -> SpaceProfile?)?
+    var onRenameCustomSpace: ((String, String, String?) -> SpaceProfile?)?
+    var onDeleteCustomSpace: ((String) -> Bool)?
+    var onPurgePersonaSpace: ((String) -> Void)?
     var onClearStandardCache: (() -> Void)?
 
     var isJetBrowserDefault: Bool {
@@ -139,6 +144,7 @@ final class BrowserSettingsBridgeModel: ObservableObject {
             ov.lockdownMode = JBLockdownPolicy.inherit
             config.siteOverrides[domain] = ov.isDefault ? nil : ov
         }
+        onSyncWhitelistSiteOverride?(domain, true)
         commitChange()
         statusToast = "已将 \(domain) 加入锁定模式例外白名单（正在后台同步安全模式数据库…）"
 
@@ -173,6 +179,7 @@ final class BrowserSettingsBridgeModel: ObservableObject {
                 ov.lockdownMode = JBLockdownPolicy.inherit
                 config.siteOverrides[key] = ov.isDefault ? nil : ov
             }
+            onSyncWhitelistSiteOverride?(key, false)
         }
         commitChange()
         statusToast = "已将 \(target) 移出白名单（恢复默认锁定模式防护）"
@@ -229,7 +236,6 @@ final class BrowserSettingsBridgeModel: ObservableObject {
     func commitChange() {
         debouncedTextCommitWorkItem?.cancel()
         debouncedTextCommitWorkItem = nil
-        config.save()
         processExemptActive = (JBLockdownPolicy.normalizeGlobal(config.lockdownGlobalPolicy) == JBLockdownPolicy.exempt)
         whitelistedDomains = Self.mergedDomains(system: cachedSystemDomains, custom: config.effectiveCustomWhitelist)
         onApplyConfig?(config)
@@ -240,7 +246,6 @@ final class BrowserSettingsBridgeModel: ObservableObject {
         let work = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
             self.debouncedTextCommitWorkItem = nil
-            self.config.save()
             self.onApplyConfig?(self.config)
         }
         debouncedTextCommitWorkItem = work
@@ -251,7 +256,6 @@ final class BrowserSettingsBridgeModel: ObservableObject {
         guard let work = debouncedTextCommitWorkItem else { return }
         work.cancel()
         debouncedTextCommitWorkItem = nil
-        config.save()
         onApplyConfig?(config)
     }
 
@@ -384,6 +388,15 @@ struct BrowserSettingsSheetView: View {
                             tint: .blue,
                             title: "常规与外观",
                             detail: model.isJetBrowserDefault ? "默认浏览器" : model.config.searchEngine.displayName
+                        )
+                    }
+
+                    NavigationLink(destination: SpacesManagementSettingsView(model: model)) {
+                        SettingsCategoryRow(
+                            icon: "person.2.circle.fill",
+                            tint: .teal,
+                            title: "多空间与分身管理",
+                            detail: "\(model.config.customSpaces.count)/\(SpaceProfile.maxCustomSpaces)"
                         )
                     }
 
@@ -959,6 +972,380 @@ private struct MemoryAndPowerSettingsView: View {
     }
 }
 
+private enum SpaceEditorSheetMode: Identifiable {
+    case create
+    case edit(SpaceProfile)
+
+    var id: String {
+        switch self {
+        case .create: return "create"
+        case .edit(let space): return "edit-\(space.id)"
+        }
+    }
+}
+
+private enum SpaceConfirmAction: Identifiable {
+    case purge(SpaceProfile)
+    case delete(SpaceProfile)
+
+    var id: String {
+        switch self {
+        case .purge(let space): return "purge-\(space.id)"
+        case .delete(let space): return "delete-\(space.id)"
+        }
+    }
+}
+
+private struct SpacesManagementSettingsView: View {
+    @ObservedObject var model: BrowserSettingsBridgeModel
+    @State private var editorSheetMode: SpaceEditorSheetMode?
+    @State private var pendingConfirm: SpaceConfirmAction?
+
+    private var standardSpace: SpaceProfile {
+        model.config.effectiveSpaces.first(where: { $0.isStandard }) ?? SpaceProfile.standardDefault()
+    }
+
+    private var incognitoSpace: SpaceProfile {
+        model.config.effectiveSpaces.first(where: { $0.isIncognito }) ?? SpaceProfile.incognitoDefault()
+    }
+
+    var body: some View {
+        Form {
+            if !model.statusToast.isEmpty {
+                Section {
+                    Text(model.statusToast)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.blue)
+                }
+            }
+
+            Section(
+                header: Text("新建分身"),
+                footer: Text(
+                    model.config.canCreateCustomSpace
+                        ? "每个自定义分身拥有独立持久化容器（独立 Cookie / 登录态 / 缓存）；重命名或更换图标不会丢失登录态。"
+                        : "已达自定义分身上限 \(SpaceProfile.maxCustomSpaces) 个，请先删除不需要的分身后再新建。"
+                )
+            ) {
+                Button {
+                    editorSheetMode = .create
+                } label: {
+                    HStack {
+                        Label("新建自定义分身", systemImage: "plus.circle.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                        Spacer()
+                        Text("\(model.config.customSpaces.count)/\(SpaceProfile.maxCustomSpaces)")
+                            .font(.system(size: 13, design: .monospaced))
+                            .foregroundColor(model.config.canCreateCustomSpace ? .secondary : .orange)
+                    }
+                }
+                .disabled(!model.config.canCreateCustomSpace)
+            }
+
+            Section(header: Text("自定义分身（\(model.config.customSpaces.count)）")) {
+                if model.config.customSpaces.isEmpty {
+                    Text("暂无自定义分身，点击上方「新建自定义分身」即可创建独立登录空间。")
+                        .font(.system(size: 13))
+                        .foregroundColor(.secondary)
+                } else {
+                    ForEach(model.config.customSpaces) { space in
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 10) {
+                                Image(systemName: space.symbolName)
+                                    .font(.system(size: 17, weight: .semibold))
+                                    .foregroundColor(.teal)
+                                    .frame(width: 26, height: 26)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(space.displayName)
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundColor(.primary)
+                                            .lineLimit(1)
+                                        if model.config.activeSpaceId == space.id {
+                                            Text("当前")
+                                                .font(.system(size: 10.5, weight: .bold))
+                                                .foregroundColor(.teal)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.teal.opacity(0.14))
+                                                .cornerRadius(5)
+                                        }
+                                    }
+                                    Text("独立持久化容器 · \(model.tabCountForSpace?(space.id) ?? 0) 个标签")
+                                        .font(.system(size: 12))
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                            }
+
+                            HStack(spacing: 14) {
+                                Button {
+                                    editorSheetMode = .edit(space)
+                                } label: {
+                                    Label("重命名/改图标", systemImage: "pencil")
+                                        .font(.system(size: 12.5, weight: .medium))
+                                }
+                                .buttonStyle(.borderless)
+
+                                Button {
+                                    pendingConfirm = .purge(space)
+                                } label: {
+                                    Label("清空数据", systemImage: "arrow.counterclockwise")
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundColor(.orange)
+                                }
+                                .buttonStyle(.borderless)
+
+                                Spacer()
+
+                                Button {
+                                    pendingConfirm = .delete(space)
+                                } label: {
+                                    Label("删除分身", systemImage: "trash")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundColor(.red)
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                            .padding(.top, 2)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+            }
+
+            Section(
+                header: Text("内置空间（不可删除）"),
+                footer: Text("默认空间与无痕隐私为系统内置空间，始终保留且不支持删除。")
+            ) {
+                HStack(spacing: 10) {
+                    Image(systemName: standardSpace.symbolName)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.blue)
+                        .frame(width: 26, height: 26)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(standardSpace.displayName)
+                            .font(.system(size: 15, weight: .medium))
+                        Text("主持久化空间 · \(model.tabCountForSpace?(standardSpace.id) ?? 0) 个标签")
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Text("内置")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(.secondary)
+                }
+
+                HStack(spacing: 10) {
+                    Image(systemName: incognitoSpace.symbolName)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.purple)
+                        .frame(width: 26, height: 26)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(incognitoSpace.displayName)
+                            .font(.system(size: 15, weight: .medium))
+                        Text("纯内存无痕沙盒 · \(model.tabCountForSpace?(incognitoSpace.id) ?? 0) 个标签")
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Text("内置")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(.secondary)
+                }
+            }
+        }
+        .navigationTitle("多空间与分身管理")
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(item: $editorSheetMode) { mode in
+            SpaceProfileEditorSheet(
+                mode: mode,
+                nextDefaultIndex: model.config.customSpaces.count + 1,
+                onSave: { rawName, chosenSymbol in
+                    switch mode {
+                    case .create:
+                        if let created = model.onCreateCustomSpace?(rawName, chosenSymbol) {
+                            model.statusToast = "已新建分身「\(created.displayName)」"
+                        } else {
+                            model.statusToast = "新建分身失败（可能已达 \(SpaceProfile.maxCustomSpaces) 个上限）"
+                        }
+                    case .edit(let existing):
+                        if let updated = model.onRenameCustomSpace?(existing.id, rawName, chosenSymbol) {
+                            model.statusToast = "已更新分身「\(updated.displayName)」（登录态零丢失）"
+                        } else {
+                            model.statusToast = "分身名称不能为空"
+                        }
+                    }
+                    editorSheetMode = nil
+                },
+                onCancel: {
+                    editorSheetMode = nil
+                }
+            )
+        }
+        .alert(item: $pendingConfirm) { action in
+            switch action {
+            case .purge(let space):
+                return Alert(
+                    title: Text("清空「\(space.displayName)」数据？"),
+                    message: Text("将关闭该分身内全部标签，并清空其独立 Cookie 登录态与缓存数据；分身空间本身会保留。"),
+                    primaryButton: .destructive(Text("清空数据")) {
+                        model.onPurgePersonaSpace?(space.id)
+                        model.statusToast = "已清空「\(space.displayName)」登录态与缓存"
+                    },
+                    secondaryButton: .cancel(Text("取消"))
+                )
+            case .delete(let space):
+                return Alert(
+                    title: Text("彻底删除分身「\(space.displayName)」？"),
+                    message: Text("将彻底移除该分身的全部标签、独立 Cookie 登录态与缓存数据（底层存储将自动清理并支持重启自愈）。此操作不可撤销。"),
+                    primaryButton: .destructive(Text("删除分身")) {
+                        if model.onDeleteCustomSpace?(space.id) == true {
+                            model.statusToast = "已删除分身「\(space.displayName)」并触发底层隔离存储清理"
+                        } else {
+                            model.statusToast = "无法删除该空间"
+                        }
+                    },
+                    secondaryButton: .cancel(Text("取消"))
+                )
+            }
+        }
+    }
+}
+
+private struct SpaceProfileEditorSheet: View {
+    let mode: SpaceEditorSheetMode
+    let nextDefaultIndex: Int
+    let onSave: (String, String) -> Void
+    let onCancel: () -> Void
+
+    @State private var nameInput: String
+    @State private var selectedSymbol: String
+
+    init(
+        mode: SpaceEditorSheetMode,
+        nextDefaultIndex: Int,
+        onSave: @escaping (String, String) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.mode = mode
+        self.nextDefaultIndex = nextDefaultIndex
+        self.onSave = onSave
+        self.onCancel = onCancel
+        switch mode {
+        case .create:
+            _nameInput = State(initialValue: "")
+            _selectedSymbol = State(initialValue: SpaceProfile.defaultCustomSymbolName)
+        case .edit(let space):
+            _nameInput = State(initialValue: space.displayName)
+            _selectedSymbol = State(initialValue: space.symbolName)
+        }
+    }
+
+    private var isEditing: Bool {
+        if case .edit = mode { return true }
+        return false
+    }
+
+    private var collapsedInput: String {
+        nameInput
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var exceedsMaxLength: Bool {
+        collapsedInput.count > SpaceProfile.maxNameLength
+    }
+
+    private var normalizedPreview: String {
+        if collapsedInput.isEmpty {
+            return isEditing ? "" : "分身 \(nextDefaultIndex)"
+        }
+        return SpaceProfile.normalizeName(collapsedInput, fallback: "")
+    }
+
+    private var canSubmit: Bool {
+        isEditing ? !collapsedInput.isEmpty : true
+    }
+
+    private var availableSymbols: [String] {
+        var list = SpaceProfile.presetCustomSymbols
+        if !selectedSymbol.isEmpty && !list.contains(selectedSymbol) {
+            list.insert(selectedSymbol, at: 0)
+        }
+        return list
+    }
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section(
+                    header: Text("分身名称"),
+                    footer: Text(
+                        exceedsMaxLength
+                            ? "已超出 \(SpaceProfile.maxNameLength) 字上限，保存时将自动截断为「\(normalizedPreview)」。"
+                            : (isEditing
+                                ? "重命名仅修改显示名称与图标，底层隔离容器 UUID 绝对不变，100% 零掉登录。"
+                                : "留空保存将默认命名为「分身 \(nextDefaultIndex)」，最多 \(SpaceProfile.maxNameLength) 字。")
+                    )
+                ) {
+                    HStack {
+                        TextField("分身 \(nextDefaultIndex)", text: $nameInput)
+                            .disableAutocorrection(true)
+                        Text("\(collapsedInput.count)/\(SpaceProfile.maxNameLength)")
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(exceedsMaxLength ? .orange : .secondary)
+                    }
+                }
+
+                Section(header: Text("选择图标")) {
+                    LazyVGrid(
+                        columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 5),
+                        spacing: 12
+                    ) {
+                        ForEach(availableSymbols, id: \.self) { sym in
+                            let isPicked = (selectedSymbol == sym)
+                            Button {
+                                selectedSymbol = sym
+                            } label: {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        .fill(isPicked ? Color.teal.opacity(0.20) : Color(UIColor.secondarySystemFill))
+                                        .frame(height: 44)
+                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        .stroke(isPicked ? Color.teal : Color.clear, lineWidth: 1.6)
+                                        .frame(height: 44)
+                                    Image(systemName: sym)
+                                        .font(.system(size: 18, weight: .semibold))
+                                        .foregroundColor(isPicked ? .teal : .primary)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 6)
+                }
+            }
+            .navigationTitle(isEditing ? "编辑分身" : "新建自定义分身")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("取消") {
+                        onCancel()
+                    }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("保存") {
+                        onSave(nameInput, selectedSymbol)
+                    }
+                    .disabled(!canSubmit)
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+}
+
 private struct StorageAndDiagnosticsSettingsView: View {
     @ObservedObject var model: BrowserSettingsBridgeModel
 
@@ -1000,13 +1387,11 @@ private struct StorageAndDiagnosticsSettingsView: View {
             }
 
             Section(header: Text("多空间数据隔离与缓存清理")) {
-                Button("清空「分身空间 1」登录态与缓存", role: .destructive) {
-                    model.onPurgePersonaSpace?(.persona1)
-                    model.statusToast = "分身空间 1 数据已清空"
-                }
-                Button("清空「分身空间 2」登录态与缓存", role: .destructive) {
-                    model.onPurgePersonaSpace?(.persona2)
-                    model.statusToast = "分身空间 2 数据已清空"
+                ForEach(model.config.customSpaces) { space in
+                    Button("清空「\(space.displayName)」登录态与缓存", role: .destructive) {
+                        model.onPurgePersonaSpace?(space.id)
+                        model.statusToast = "\(space.displayName) 数据已清空"
+                    }
                 }
                 Button("清理默认空间网页缓存（保留 Cookie 登录态）") {
                     model.onClearStandardCache?()

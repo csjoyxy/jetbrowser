@@ -452,7 +452,7 @@ extension BrowserViewController:
                 let isIncog = (tab?.isIncognitoSpace == true)
                 let targetHost = JBURLHelper.hostKey(url.absoluteString)
                 let targetScope = targetHost.isEmpty ? "" : universalLinkScopeDomain(forHost: targetHost)
-                let rawSourceURLStr = navigationAction.sourceFrame.request.url?.absoluteString ?? webView.url?.absoluteString
+                let rawSourceURLStr = JBBridgeNavigationActionSourceURLString(navigationAction) ?? webView.url?.absoluteString
                 let sourceHost = JBURLHelper.hostKey(rawSourceURLStr)
                 let sourceScope = sourceHost.isEmpty ? "" : universalLinkScopeDomain(forHost: sourceHost)
                 let now = ProcessInfo.processInfo.systemUptime

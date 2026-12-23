@@ -2559,6 +2559,31 @@ NSInteger JBBridgeNavigationActionShouldOpenAppLinks(WKNavigationAction *action)
     return -1;
 }
 
+NSString * _Nullable JBBridgeNavigationActionSourceURLString(WKNavigationAction * _Nullable action) {
+    if (!action) {
+        return nil;
+    }
+    @try {
+        id sourceFrameObj = [action sourceFrame];
+        if (![sourceFrameObj isKindOfClass:[WKFrameInfo class]]) {
+            return nil;
+        }
+        id reqObj = [(WKFrameInfo *)sourceFrameObj request];
+        if (![reqObj isKindOfClass:[NSURLRequest class]]) {
+            return nil;
+        }
+        NSURL * _Nullable url = [(NSURLRequest *)reqObj URL];
+        if (![url isKindOfClass:[NSURL class]]) {
+            return nil;
+        }
+        NSString * _Nullable abs = url.absoluteString;
+        return ([abs isKindOfClass:[NSString class]] && abs.length > 0) ? abs : nil;
+    } @catch (NSException *ex) {
+        (void)ex;
+        return nil;
+    }
+}
+
 static BOOL JBExtractThirdPartyAppLinkCandidate(
     id appLink,
     NSString *selfBundleId,

@@ -173,14 +173,14 @@ enum UniversalLinkPolicyEngine {
         }
 
         if ctx.isProgrammaticLoad {
-            return .allowWithoutAppLink(reason: "programmatic")
+            return .passThroughOriginalAllow
         }
 
         switch ctx.navKind {
         case .linkActivated, .redirectAfterUserClick, .windowOpenPopup:
             break
         case .reload, .backForward, .formSubmit, .programmatic, .other:
-            return .allowWithoutAppLink(reason: "non_link_nav")
+            return .passThroughOriginalAllow
         }
 
         let sourceScope = ctx.sourceScopeDomain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -188,7 +188,7 @@ enum UniversalLinkPolicyEngine {
         let stayScope = ctx.tabWebStayScopeDomain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         if !sourceScope.isEmpty && !targetScope.isEmpty && sourceScope == targetScope {
-            return .allowWithoutAppLink(reason: "same_scope_domain")
+            return .passThroughOriginalAllow
         }
 
         if !stayScope.isEmpty && !targetScope.isEmpty && stayScope == targetScope {

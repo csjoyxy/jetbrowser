@@ -97,6 +97,8 @@ FOUNDATION_EXPORT BOOL JBSetLowPowerModeEnabledWithDetail(BOOL enabled, NSString
 FOUNDATION_EXPORT WKNavigationActionPolicy JBBridgePolicyAllowWithoutAppLink(void);
 // Returns 1 (YES), 0 (NO), or -1 (unavailable) for WKNavigationAction._shouldOpenAppLinks diagnostic check.
 FOUNDATION_EXPORT NSInteger JBBridgeNavigationActionShouldOpenAppLinks(WKNavigationAction * _Nullable action);
+// Nil-safe extraction of WKNavigationAction.sourceFrame.request.URL.absoluteString to avoid Swift nonnull-bridging traps on iOS 15-16 WebKit.
+FOUNDATION_EXPORT NSString * _Nullable JBBridgeNavigationActionSourceURLString(WKNavigationAction * _Nullable action);
 FOUNDATION_EXPORT void JBBridgeProbeUniversalLinkApp(
     NSURL *url,
     NSInteger timeoutMs,

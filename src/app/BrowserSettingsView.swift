@@ -28,6 +28,7 @@ final class BrowserSettingsBridgeModel: ObservableObject {
     var onRenameCustomSpace: ((String, String, String?) -> SpaceProfile?)?
     var onDeleteCustomSpace: ((String) -> Bool)?
     var onPurgePersonaSpace: ((String) -> Void)?
+    var onSetSpaceAppMode: ((String, Bool) -> SpaceProfile?)?
     var onClearStandardCache: (() -> Void)?
 
     var isJetBrowserDefault: Bool {
@@ -563,6 +564,21 @@ private struct GeneralAndAppearanceSettingsView: View {
                 }
                 .onChange(of: model.config.appearanceMode) { _ in model.commitChange() }
             }
+
+            Section(
+                header: Text("应用模式"),
+                footer: Text("开启后应用模式悬浮按钮显示为竖向双联微胶囊（上键直达标签页、下键打开控制中心）；关闭则收起为极简单球（单击标签页、长按控制中心）。")
+            ) {
+                Toggle(isOn: $model.config.isAppModeTabShortcutEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("悬浮按钮显示独立标签快捷键")
+                        Text("无需长按，单击即可快速切换标签页")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .onChange(of: model.config.isAppModeTabShortcutEnabled) { _ in model.commitChange() }
+            }
         }
         .navigationTitle("常规与外观")
         .navigationBarTitleDisplayMode(.inline)
@@ -1078,6 +1094,14 @@ private struct SpacesManagementSettingsView: View {
                                 Spacer()
                             }
 
+                            Toggle("应用模式（隐藏底栏）", isOn: Binding(
+                                get: { space.appModeEnabled == true },
+                                set: { val in
+                                    _ = model.onSetSpaceAppMode?(space.id, val)
+                                }
+                            ))
+                            .font(.system(size: 13.5))
+
                             HStack(spacing: 14) {
                                 Button {
                                     editorSheetMode = .edit(space)
@@ -1118,41 +1142,63 @@ private struct SpacesManagementSettingsView: View {
                 header: Text("内置空间（不可删除）"),
                 footer: Text("默认空间与无痕隐私为系统内置空间，始终保留且不支持删除。")
             ) {
-                HStack(spacing: 10) {
-                    Image(systemName: standardSpace.symbolName)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(.blue)
-                        .frame(width: 26, height: 26)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(standardSpace.displayName)
-                            .font(.system(size: 15, weight: .medium))
-                        Text("主持久化空间 · \(model.tabCountForSpace?(standardSpace.id) ?? 0) 个标签")
-                            .font(.system(size: 12))
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        Image(systemName: standardSpace.symbolName)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(.blue)
+                            .frame(width: 26, height: 26)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(standardSpace.displayName)
+                                .font(.system(size: 15, weight: .medium))
+                            Text("主持久化空间 · \(model.tabCountForSpace?(standardSpace.id) ?? 0) 个标签")
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Text("内置")
+                            .font(.system(size: 11.5, weight: .medium))
                             .foregroundColor(.secondary)
                     }
-                    Spacer()
-                    Text("内置")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(.secondary)
-                }
 
-                HStack(spacing: 10) {
-                    Image(systemName: incognitoSpace.symbolName)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(.purple)
-                        .frame(width: 26, height: 26)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(incognitoSpace.displayName)
-                            .font(.system(size: 15, weight: .medium))
-                        Text("纯内存无痕沙盒 · \(model.tabCountForSpace?(incognitoSpace.id) ?? 0) 个标签")
-                            .font(.system(size: 12))
+                    Toggle("应用模式（隐藏底栏）", isOn: Binding(
+                        get: { standardSpace.appModeEnabled == true },
+                        set: { val in
+                            _ = model.onSetSpaceAppMode?(standardSpace.id, val)
+                        }
+                    ))
+                    .font(.system(size: 13.5))
+                }
+                .padding(.vertical, 4)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        Image(systemName: incognitoSpace.symbolName)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(.purple)
+                            .frame(width: 26, height: 26)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(incognitoSpace.displayName)
+                                .font(.system(size: 15, weight: .medium))
+                            Text("纯内存无痕沙盒 · \(model.tabCountForSpace?(incognitoSpace.id) ?? 0) 个标签")
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Text("内置")
+                            .font(.system(size: 11.5, weight: .medium))
                             .foregroundColor(.secondary)
                     }
-                    Spacer()
-                    Text("内置")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(.secondary)
+
+                    Toggle("应用模式（隐藏底栏）", isOn: Binding(
+                        get: { incognitoSpace.appModeEnabled == true },
+                        set: { val in
+                            _ = model.onSetSpaceAppMode?(incognitoSpace.id, val)
+                        }
+                    ))
+                    .font(.system(size: 13.5))
                 }
+                .padding(.vertical, 4)
             }
         }
         .navigationTitle("多空间与分身管理")
@@ -1493,6 +1539,7 @@ struct BookmarkHubSheetView: View {
     @State private var items: [BookmarkNode] = []
     @State private var syncSettings: GitHubSyncSettings = BookmarkSyncEngine.shared.syncSettings
     @State private var isSyncing: Bool = BookmarkSyncEngine.shared.isSyncing
+    @State private var keychainNotice: String = ""
     @State private var isImportingSafari: Bool = false
     @State private var bannerMessage: String = ""
 
@@ -1681,6 +1728,12 @@ struct BookmarkHubSheetView: View {
                             .multilineTextAlignment(.trailing)
                     }
 
+                    if !keychainNotice.isEmpty {
+                        Text(keychainNotice)
+                            .font(.system(size: 12))
+                            .foregroundColor(.orange)
+                    }
+
                     Button(action: triggerManualSync) {
                         HStack {
                             Image(systemName: "arrow.triangle.2.circlepath")
@@ -1729,9 +1782,23 @@ struct BookmarkHubSheetView: View {
     }
 
     private func refreshList() {
+        BookmarkSyncEngine.shared.retryPendingTokenOperationsIfNeeded()
         items = BookmarkSyncEngine.shared.children(of: currentFolderId)
         syncSettings = BookmarkSyncEngine.shared.syncSettings
         isSyncing = BookmarkSyncEngine.shared.isSyncing
+        updateKeychainNotice()
+    }
+
+    private func updateKeychainNotice() {
+        let engine = BookmarkSyncEngine.shared
+        if engine.tokenMigrationPending {
+            let codeText = engine.lastKeychainErrorStatus.map { " (OSStatus \($0))" } ?? ""
+            keychainNotice = "Keychain 迁移暂未完成\(codeText)，原配置已保留，将在下次同步或重进页面时自动重试。"
+        } else if let status = engine.lastKeychainErrorStatus {
+            keychainNotice = "Keychain 访问异常 (OSStatus \(status))，原配置已保留，可稍后重试同步或重新保存 Token。"
+        } else {
+            keychainNotice = ""
+        }
     }
 
     private func enterFolder(_ folder: BookmarkNode) {
@@ -1749,6 +1816,7 @@ struct BookmarkHubSheetView: View {
 
     private func persistSyncSettings() {
         BookmarkSyncEngine.shared.updateSyncSettings(syncSettings)
+        updateKeychainNotice()
     }
 
     private func triggerManualSync() {

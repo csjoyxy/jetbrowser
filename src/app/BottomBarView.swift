@@ -748,6 +748,7 @@ final class FindInPageBarView: UIView, UITextFieldDelegate {
     var onQueryChanged: ((String) -> Void)?
     var onNavigateMatch: ((Bool) -> Void)?
     var onClose: (() -> Void)?
+    var onVisibilityChanged: ((Bool) -> Void)?
 
     private let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
     private let textField = UITextField()
@@ -839,6 +840,7 @@ final class FindInPageBarView: UIView, UITextFieldDelegate {
 
     func activate() {
         isHidden = false
+        onVisibilityChanged?(true)
         textField.becomeFirstResponder()
     }
 
@@ -847,6 +849,7 @@ final class FindInPageBarView: UIView, UITextFieldDelegate {
         textField.text = ""
         countLabel.text = "0/0"
         isHidden = true
+        onVisibilityChanged?(false)
     }
 
     func updateCount(current: Int, total: Int) {
@@ -873,6 +876,7 @@ final class AddressOmnibarOverlay: UIView, UITextFieldDelegate, UITableViewDataS
     var onSubmitInput: ((String) -> Void)?
     var onSelectEngine: ((SearchEngine) -> Void)?
     var onCancel: (() -> Void)?
+    var onVisibilityChanged: ((Bool) -> Void)?
 
     private struct SuggestionItem {
         let title: String
@@ -1111,6 +1115,7 @@ final class AddressOmnibarOverlay: UIView, UITextFieldDelegate, UITableViewDataS
         rebuildEngineMenu()
         textField.text = initialURL
         isHidden = false
+        onVisibilityChanged?(true)
         alpha = 0
         reloadSuggestions(for: initialURL)
         UIView.animate(withDuration: 0.18) {
@@ -1128,8 +1133,12 @@ final class AddressOmnibarOverlay: UIView, UITextFieldDelegate, UITableViewDataS
         textField.resignFirstResponder()
         UIView.animate(withDuration: 0.16, animations: {
             self.alpha = 0
-        }, completion: { _ in
-            self.isHidden = true
+        }, completion: { [weak self] _ in
+            guard let self = self else { return }
+            if self.alpha < 0.05 {
+                self.isHidden = true
+                self.onVisibilityChanged?(false)
+            }
         })
     }
 
@@ -1215,5 +1224,466 @@ final class AddressOmnibarOverlay: UIView, UITextFieldDelegate, UITableViewDataS
         tableView.deselectRow(at: indexPath, animated: true)
         let item = suggestions[indexPath.row]
         onSubmitInput?(item.urlOrQuery)
+    }
+}
+
+// MARK: - Immersive App Mode Floating Action Button (v0.2.0)
+
+final class AppModeFloatingButton: UIView {
+    static let buttonWidth: CGFloat = 42.0
+    static let buttonSize: CGFloat = 42.0
+    static let compactHeight: CGFloat = 42.0
+    static let dualHeight: CGFloat = 80.0
+    let restingAlpha: CGFloat = 0.76
+
+    var onTapTabSwitcher: (() -> Void)?
+    var onTapControlCenter: (() -> Void)?
+    var onLongPressControlCenter: (() -> Void)?
+    var onDidReposition: ((String, Double) -> Void)?
+
+    private(set) var showsTabShortcut: Bool = true
+    private(set) var isDragging: Bool = false
+
+    var currentSize: CGSize {
+        CGSize(width: Self.buttonWidth, height: showsTabShortcut ? Self.dualHeight : Self.compactHeight)
+    }
+
+    private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+    private let tabSegmentView = UIView()
+    private let upperHighlightView = UIView()
+    private let tabIconView = UIImageView()
+    private let dividerView = UIView()
+    private let controlSegmentView = UIView()
+    private let lowerHighlightView = UIView()
+    private let controlIconView = UIImageView()
+    private let badgeDot = UIView()
+
+    private var dualModeConstraints: [NSLayoutConstraint] = []
+    private var compactModeConstraints: [NSLayoutConstraint] = []
+    private var longPressGesture: UILongPressGestureRecognizer!
+
+    private var panStartOrigin: CGPoint = .zero
+    private var currentTabCount: Int = 1
+    private var isIncognitoStyle: Bool = false
+    private var lastIsTranslated: Bool = false
+    private var hasActiveDownload: Bool = DownloadManager.shared.hasActiveDownloads
+    private var downloadStateCancellable: AnyCancellable?
+
+    override init(frame: CGRect) {
+        let initialSize = CGSize(width: Self.buttonWidth, height: Self.dualHeight)
+        let initialFrame = CGRect(
+            x: frame.origin.x,
+            y: frame.origin.y,
+            width: initialSize.width,
+            height: initialSize.height
+        )
+        super.init(frame: initialFrame)
+        setupView()
+        bindDownloadState()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func setupView() {
+        backgroundColor = .clear
+        clipsToBounds = false
+        alpha = restingAlpha
+
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowRadius = 8
+        layer.shadowOffset = CGSize(width: 0, height: 3)
+
+        let hairline = 1.0 / UIScreen.main.scale
+
+        blurView.translatesAutoresizingMaskIntoConstraints = false
+        blurView.layer.cornerRadius = Self.buttonWidth / 2.0
+        blurView.clipsToBounds = true
+        blurView.layer.borderWidth = hairline
+        blurView.isUserInteractionEnabled = false
+        addSubview(blurView)
+
+        // Upper segment (or sole segment in compact mode): Tab Switcher icon
+        tabSegmentView.translatesAutoresizingMaskIntoConstraints = false
+        tabSegmentView.isUserInteractionEnabled = false
+        blurView.contentView.addSubview(tabSegmentView)
+
+        upperHighlightView.translatesAutoresizingMaskIntoConstraints = false
+        upperHighlightView.backgroundColor = UIColor.label.withAlphaComponent(0.10)
+        upperHighlightView.alpha = 0
+        upperHighlightView.isUserInteractionEnabled = false
+        tabSegmentView.addSubview(upperHighlightView)
+
+        tabIconView.translatesAutoresizingMaskIntoConstraints = false
+        tabIconView.contentMode = .scaleAspectFit
+        tabIconView.tintColor = .label
+        tabIconView.isUserInteractionEnabled = false
+        tabIconView.image = UIImage(
+            systemName: "square.grid.2x2",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        )
+        tabSegmentView.addSubview(tabIconView)
+
+        // Lower segment (dual mode only): Control Center
+        controlSegmentView.translatesAutoresizingMaskIntoConstraints = false
+        controlSegmentView.isUserInteractionEnabled = false
+        blurView.contentView.addSubview(controlSegmentView)
+
+        lowerHighlightView.translatesAutoresizingMaskIntoConstraints = false
+        lowerHighlightView.backgroundColor = UIColor.label.withAlphaComponent(0.10)
+        lowerHighlightView.alpha = 0
+        lowerHighlightView.isUserInteractionEnabled = false
+        controlSegmentView.addSubview(lowerHighlightView)
+
+        controlIconView.translatesAutoresizingMaskIntoConstraints = false
+        controlIconView.contentMode = .scaleAspectFit
+        controlIconView.tintColor = .label
+        controlIconView.isUserInteractionEnabled = false
+        controlIconView.image = UIImage(
+            systemName: "slider.horizontal.3",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        )
+        controlSegmentView.addSubview(controlIconView)
+
+        // Hairline divider between upper and lower segments (dual mode only)
+        dividerView.translatesAutoresizingMaskIntoConstraints = false
+        dividerView.isUserInteractionEnabled = false
+        blurView.contentView.addSubview(dividerView)
+
+        // Status indicator dot (download > translation > hidden)
+        badgeDot.translatesAutoresizingMaskIntoConstraints = false
+        badgeDot.layer.cornerRadius = 3.0
+        badgeDot.clipsToBounds = true
+        badgeDot.isHidden = true
+        badgeDot.isUserInteractionEnabled = false
+        addSubview(badgeDot)
+
+        NSLayoutConstraint.activate([
+            blurView.topAnchor.constraint(equalTo: topAnchor),
+            blurView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            blurView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            blurView.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            upperHighlightView.topAnchor.constraint(equalTo: tabSegmentView.topAnchor),
+            upperHighlightView.leadingAnchor.constraint(equalTo: tabSegmentView.leadingAnchor),
+            upperHighlightView.trailingAnchor.constraint(equalTo: tabSegmentView.trailingAnchor),
+            upperHighlightView.bottomAnchor.constraint(equalTo: tabSegmentView.bottomAnchor),
+
+            tabIconView.centerXAnchor.constraint(equalTo: tabSegmentView.centerXAnchor),
+            tabIconView.centerYAnchor.constraint(equalTo: tabSegmentView.centerYAnchor),
+            tabIconView.widthAnchor.constraint(equalToConstant: 20),
+            tabIconView.heightAnchor.constraint(equalToConstant: 20),
+
+            lowerHighlightView.topAnchor.constraint(equalTo: controlSegmentView.topAnchor),
+            lowerHighlightView.leadingAnchor.constraint(equalTo: controlSegmentView.leadingAnchor),
+            lowerHighlightView.trailingAnchor.constraint(equalTo: controlSegmentView.trailingAnchor),
+            lowerHighlightView.bottomAnchor.constraint(equalTo: controlSegmentView.bottomAnchor),
+
+            controlIconView.centerXAnchor.constraint(equalTo: controlSegmentView.centerXAnchor),
+            controlIconView.centerYAnchor.constraint(equalTo: controlSegmentView.centerYAnchor),
+            controlIconView.widthAnchor.constraint(equalToConstant: 20),
+            controlIconView.heightAnchor.constraint(equalToConstant: 20),
+
+            badgeDot.widthAnchor.constraint(equalToConstant: 6),
+            badgeDot.heightAnchor.constraint(equalToConstant: 6)
+        ])
+
+        dualModeConstraints = [
+            tabSegmentView.topAnchor.constraint(equalTo: blurView.contentView.topAnchor),
+            tabSegmentView.leadingAnchor.constraint(equalTo: blurView.contentView.leadingAnchor),
+            tabSegmentView.trailingAnchor.constraint(equalTo: blurView.contentView.trailingAnchor),
+            tabSegmentView.heightAnchor.constraint(equalToConstant: 40),
+
+            dividerView.topAnchor.constraint(equalTo: tabSegmentView.bottomAnchor),
+            dividerView.leadingAnchor.constraint(equalTo: blurView.contentView.leadingAnchor, constant: 8),
+            dividerView.trailingAnchor.constraint(equalTo: blurView.contentView.trailingAnchor, constant: -8),
+            dividerView.heightAnchor.constraint(equalToConstant: hairline),
+
+            controlSegmentView.topAnchor.constraint(equalTo: tabSegmentView.bottomAnchor),
+            controlSegmentView.leadingAnchor.constraint(equalTo: blurView.contentView.leadingAnchor),
+            controlSegmentView.trailingAnchor.constraint(equalTo: blurView.contentView.trailingAnchor),
+            controlSegmentView.bottomAnchor.constraint(equalTo: blurView.contentView.bottomAnchor),
+
+            badgeDot.topAnchor.constraint(equalTo: controlSegmentView.topAnchor, constant: 6),
+            badgeDot.trailingAnchor.constraint(equalTo: controlSegmentView.trailingAnchor, constant: -6)
+        ]
+
+        compactModeConstraints = [
+            tabSegmentView.topAnchor.constraint(equalTo: blurView.contentView.topAnchor),
+            tabSegmentView.leadingAnchor.constraint(equalTo: blurView.contentView.leadingAnchor),
+            tabSegmentView.trailingAnchor.constraint(equalTo: blurView.contentView.trailingAnchor),
+            tabSegmentView.bottomAnchor.constraint(equalTo: blurView.contentView.bottomAnchor),
+
+            badgeDot.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            badgeDot.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4)
+        ]
+
+        let tapGesture = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        let lpGesture = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+        lpGesture.minimumPressDuration = 0.35
+        self.longPressGesture = lpGesture
+        let panGesture = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+
+        tapGesture.require(toFail: panGesture)
+        tapGesture.require(toFail: lpGesture)
+
+        addGestureRecognizer(tapGesture)
+        addGestureRecognizer(lpGesture)
+        addGestureRecognizer(panGesture)
+
+        isAccessibilityElement = true
+        accessibilityTraits = .button
+
+        applyLayoutMode()
+        updateTabCount(1, isIncognito: false)
+        updateAppearanceForTraitCollection()
+        applyBadgeAppearance()
+    }
+
+    private func applyLayoutMode() {
+        NSLayoutConstraint.deactivate(dualModeConstraints)
+        NSLayoutConstraint.deactivate(compactModeConstraints)
+        if showsTabShortcut {
+            NSLayoutConstraint.activate(dualModeConstraints)
+        } else {
+            NSLayoutConstraint.activate(compactModeConstraints)
+        }
+        dividerView.isHidden = !showsTabShortcut
+        controlSegmentView.isHidden = !showsTabShortcut
+        longPressGesture.isEnabled = !showsTabShortcut
+        clearSegmentHighlights(animated: false)
+        updateAccessibility()
+    }
+
+    private func updateAccessibility() {
+        if showsTabShortcut {
+            accessibilityLabel = "应用模式快捷按钮，当前 \(currentTabCount) 个标签"
+            accessibilityHint = "轻点上半区切换标签页，轻点下半区打开控制中心，拖动调整位置"
+        } else {
+            accessibilityLabel = "应用模式标签页按钮，当前 \(currentTabCount) 个标签"
+            accessibilityHint = "轻点切换标签页，长按打开控制中心，拖动调整位置"
+        }
+    }
+
+    func setShowsTabShortcut(_ enabled: Bool) {
+        guard showsTabShortcut != enabled else { return }
+        showsTabShortcut = enabled
+        frame.size = currentSize
+        applyLayoutMode()
+        layoutIfNeeded()
+    }
+
+    func updateTabCount(_ count: Int, isIncognito: Bool = false) {
+        let safeCount = max(1, count)
+        currentTabCount = safeCount
+        isIncognitoStyle = isIncognito
+        tabIconView.tintColor = isIncognito ? .systemPurple : .label
+        updateAccessibility()
+    }
+
+    private func bindDownloadState() {
+        downloadStateCancellable = DownloadManager.shared.$hasActiveDownloads
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] active in
+                guard let self = self else { return }
+                self.hasActiveDownload = active
+                self.applyBadgeAppearance()
+            }
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        updateAppearanceForTraitCollection()
+    }
+
+    private func updateAppearanceForTraitCollection() {
+        let isDark = (traitCollection.userInterfaceStyle == .dark)
+        blurView.layer.borderColor = JBGlassPalette.specularBorderColor(isDark: isDark)
+        layer.shadowOpacity = isDark ? 0.36 : 0.16
+        dividerView.backgroundColor = isDark
+            ? UIColor.white.withAlphaComponent(0.18)
+            : UIColor.black.withAlphaComponent(0.12)
+        tabIconView.tintColor = isIncognitoStyle ? .systemPurple : .label
+    }
+
+    private func clearSegmentHighlights(animated: Bool) {
+        let reset = {
+            self.upperHighlightView.alpha = 0
+            self.lowerHighlightView.alpha = 0
+        }
+        if animated {
+            UIView.animate(withDuration: 0.16, animations: reset)
+        } else {
+            reset()
+        }
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesBegan(touches, with: event)
+        alpha = 1.0
+        if !showsTabShortcut {
+            upperHighlightView.alpha = 1.0
+            lowerHighlightView.alpha = 0
+        } else if let touch = touches.first {
+            let y = touch.location(in: self).y
+            if y < bounds.height * 0.5 {
+                upperHighlightView.alpha = 1.0
+                lowerHighlightView.alpha = 0
+            } else {
+                upperHighlightView.alpha = 0
+                lowerHighlightView.alpha = 1.0
+            }
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesEnded(touches, with: event)
+        clearSegmentHighlights(animated: true)
+        if !isDragging && !isHidden {
+            UIView.animate(withDuration: 0.18) {
+                self.alpha = self.restingAlpha
+            }
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesCancelled(touches, with: event)
+        clearSegmentHighlights(animated: true)
+        if !isDragging && !isHidden {
+            UIView.animate(withDuration: 0.18) {
+                self.alpha = self.restingAlpha
+            }
+        }
+    }
+
+    @objc private func handleTap(_ gr: UITapGestureRecognizer) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if !showsTabShortcut {
+            onTapTabSwitcher?()
+            return
+        }
+        let y = gr.location(in: self).y
+        if y < bounds.height * 0.5 {
+            onTapTabSwitcher?()
+        } else {
+            onTapControlCenter?()
+        }
+    }
+
+    @objc private func handleLongPress(_ gr: UILongPressGestureRecognizer) {
+        guard !showsTabShortcut, gr.state == .began, !isDragging else { return }
+        clearSegmentHighlights(animated: true)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        onLongPressControlCenter?()
+    }
+
+    @objc private func handlePan(_ pan: UIPanGestureRecognizer) {
+        guard let container = superview else { return }
+        let bounds = container.bounds
+        let insets = container.safeAreaInsets
+        let curSize = currentSize
+        let w = curSize.width
+        let h = curSize.height
+        let minX = insets.left + 8.0
+        let maxX = max(minX, bounds.width - insets.right - 8.0 - w)
+        let minY = insets.top + 60.0
+        let maxY = max(minY, bounds.height - insets.bottom - 16.0 - h)
+
+        switch pan.state {
+        case .began:
+            isDragging = true
+            panStartOrigin = frame.origin
+            alpha = 1.0
+            clearSegmentHighlights(animated: false)
+        case .changed:
+            let tr = pan.translation(in: container)
+            let nx = min(maxX, max(minX, panStartOrigin.x + tr.x))
+            let ny = min(maxY, max(minY, panStartOrigin.y + tr.y))
+            frame = CGRect(x: nx, y: ny, width: w, height: h)
+        case .ended, .cancelled, .failed:
+            isDragging = false
+            clearSegmentHighlights(animated: false)
+            let edge = (frame.midX < bounds.width / 2.0) ? "left" : "right"
+            let span = maxY - minY
+            let rawRatio = span > 0.5 ? Double((frame.origin.y - minY) / span) : 0.74
+            let layout = BrowserConfig.computeClampedFabLayout(
+                containerWidth: Double(bounds.width),
+                safeTop: Double(insets.top),
+                safeBottom: Double(bounds.height - insets.bottom),
+                safeLeft: Double(insets.left),
+                safeRight: Double(insets.right),
+                buttonWidth: Double(w),
+                buttonHeight: Double(h),
+                edge: edge,
+                yRatio: rawRatio
+            )
+            let targetFrame = CGRect(x: layout.x, y: layout.y, width: Double(w), height: Double(h))
+            UIView.animate(
+                withDuration: 0.28,
+                delay: 0,
+                usingSpringWithDamping: 0.82,
+                initialSpringVelocity: 0.4,
+                options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]
+            ) {
+                self.frame = targetFrame
+                self.alpha = self.restingAlpha
+            }
+            onDidReposition?(edge, layout.clampedRatio)
+        default:
+            break
+        }
+    }
+
+    func updatePosition(in containerView: UIView, edge: String, yRatio: Double, animated: Bool) {
+        guard !isDragging else { return }
+        let bounds = containerView.bounds
+        guard bounds.width > 40, bounds.height > 40 else { return }
+        let insets = containerView.safeAreaInsets
+        let curSize = currentSize
+        let w = curSize.width
+        let h = curSize.height
+        let layout = BrowserConfig.computeClampedFabLayout(
+            containerWidth: Double(bounds.width),
+            safeTop: Double(insets.top),
+            safeBottom: Double(bounds.height - insets.bottom),
+            safeLeft: Double(insets.left),
+            safeRight: Double(insets.right),
+            buttonWidth: Double(w),
+            buttonHeight: Double(h),
+            edge: edge,
+            yRatio: yRatio
+        )
+        let targetFrame = CGRect(x: layout.x, y: layout.y, width: Double(w), height: Double(h))
+        if animated {
+            UIView.animate(
+                withDuration: 0.22,
+                delay: 0,
+                options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]
+            ) {
+                self.frame = targetFrame
+            }
+        } else {
+            self.frame = targetFrame
+        }
+    }
+
+    func updateBadge(isTranslated: Bool, hasActiveDownload: Bool) {
+        lastIsTranslated = isTranslated
+        self.hasActiveDownload = hasActiveDownload
+        applyBadgeAppearance()
+    }
+
+    private func applyBadgeAppearance() {
+        if hasActiveDownload {
+            badgeDot.backgroundColor = .systemBlue
+            badgeDot.isHidden = false
+        } else if lastIsTranslated {
+            badgeDot.backgroundColor = .systemTeal
+            badgeDot.isHidden = false
+        } else {
+            badgeDot.isHidden = true
+        }
     }
 }

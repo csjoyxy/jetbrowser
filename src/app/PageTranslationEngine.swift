@@ -221,15 +221,17 @@ window.__jbTranslateCtl.activate(\(modeLit), \(langLit), \(epoch));
         onActivated: @escaping () -> Void
     ) {
         guard let initialConfig = configProvider() else { return }
+        let isIncog = !webView.configuration.websiteDataStore.isPersistent
         let initialURL = webView.url?.absoluteString
         let host = JBURLHelper.hostKey(initialURL)
+        let logHost = isIncog ? "<incognito>" : host
         let siteOverride = host.isEmpty ? nil : initialConfig.siteOverrides[host]?.autoTranslate
         guard Self.shouldAutoTranslate(forURL: initialURL, config: initialConfig) else {
             if !host.isEmpty && (initialConfig.isAutoTranslateEnabled || siteOverride != nil) {
                 let ovStr = siteOverride.map { $0 ? "true" : "false" } ?? "nil"
                 JBLogVerbose(
                     "TRANSLATE",
-                    "Auto-probe skip host=\(host) global=\(initialConfig.isAutoTranslateEnabled) siteOverride=\(ovStr)"
+                    "Auto-probe skip host=\(logHost) global=\(initialConfig.isAutoTranslateEnabled) siteOverride=\(ovStr)"
                 )
             }
             return
@@ -291,9 +293,10 @@ window.__jbTranslateCtl.activate(\(modeLit), \(langLit), \(epoch));
                   liveHost == host,
                   Self.shouldAutoTranslate(forURL: liveURL, config: latestConfig),
                   !self.isTranslated(webView: webView) else {
+                let logLiveHost = isIncog ? "<incognito>" : liveHost
                 JBLogVerbose(
                     "TRANSLATE",
-                    "Auto-probe aborted stage=pre_eval host=\(host) liveHost=\(liveHost)"
+                    "Auto-probe aborted stage=pre_eval host=\(logHost) liveHost=\(logLiveHost)"
                 )
                 return
             }
@@ -305,6 +308,7 @@ window.__jbTranslateCtl.activate(\(modeLit), \(langLit), \(epoch));
                       let postConfig = configProvider() else { return }
                 let postURL = webView.url?.absoluteString
                 let postHost = JBURLHelper.hostKey(postURL)
+                let logPostHost = isIncog ? "<incognito>" : postHost
                 self.stateLock.lock()
                 let curEpochPost = self.states[oid]?.epoch ?? -1
                 self.stateLock.unlock()
@@ -314,7 +318,7 @@ window.__jbTranslateCtl.activate(\(modeLit), \(langLit), \(epoch));
                       !self.isTranslated(webView: webView) else {
                     JBLogVerbose(
                         "TRANSLATE",
-                        "Auto-probe aborted stage=post_eval host=\(host) postHost=\(postHost)"
+                        "Auto-probe aborted stage=post_eval host=\(logHost) postHost=\(logPostHost)"
                     )
                     return
                 }
@@ -322,7 +326,7 @@ window.__jbTranslateCtl.activate(\(modeLit), \(langLit), \(epoch));
                 let ovStr = postOv.map { $0 ? "true" : "false" } ?? "nil"
                 JBLogVerbose(
                     "TRANSLATE",
-                    "Auto-probe activate host=\(postHost) global=\(postConfig.isAutoTranslateEnabled) siteOverride=\(ovStr)"
+                    "Auto-probe activate host=\(logPostHost) global=\(postConfig.isAutoTranslateEnabled) siteOverride=\(ovStr)"
                 )
                 self.activateTranslation(
                     on: webView,

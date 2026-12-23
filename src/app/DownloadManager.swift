@@ -12,6 +12,7 @@ struct ActiveDownloadItem: Identifiable {
     var progress: Double?
     var bytesPerSecond: Double = 0
     let download: WKDownload
+    let isIncognito: Bool
 }
 
 final class DownloadManager: NSObject, ObservableObject {
@@ -57,7 +58,8 @@ final class DownloadManager: NSObject, ObservableObject {
         filename: String,
         sourceDomain: String,
         destinationURL: URL,
-        expectedBytes: Int64
+        expectedBytes: Int64,
+        isIncognito: Bool = false
     ) {
         assertMain { [self] in
             let key = ObjectIdentifier(download)
@@ -78,7 +80,8 @@ final class DownloadManager: NSObject, ObservableObject {
                 expectedBytes: normalizedExpected,
                 progress: initialProgress,
                 bytesPerSecond: 0,
-                download: download
+                download: download,
+                isIncognito: isIncognito
             )
 
             let wkProgress = download.progress
@@ -142,7 +145,7 @@ final class DownloadManager: NSObject, ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) {
                 releaseCancelledPath()
             }
-            JBLog("DOWNLOAD", "Cancelled \(item.filename)")
+            JBLog("DOWNLOAD", "Cancelled \(item.isIncognito ? "<incognito>" : item.filename)")
         }
     }
 

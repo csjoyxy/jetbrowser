@@ -145,19 +145,23 @@ extension BrowserViewController:
 
         if message.name == WebCompatEngine.diagnosticMessageHandlerName {
             guard let dict = message.body as? [String: Any] else { return }
-            let host = JBURLHelper.hostKey(message.webView?.url?.absoluteString)
+            let rawHost = JBURLHelper.hostKey(message.webView?.url?.absoluteString)
+            let isIncog = isIncognitoWebView(message.webView)
+            let host = isIncog ? "<incognito>" : rawHost
             let frame = (dict["frame"] as? String) ?? "top"
             let kind = (dict["kind"] as? String) ?? "error"
-            let src = (dict["src"] as? String) ?? ""
+            let rawSrc = (dict["src"] as? String) ?? ""
+            let src = isIncog ? "<incognito>" : rawSrc
             let line = (dict["line"] as? NSNumber)?.intValue ?? 0
             let col = (dict["col"] as? NSNumber)?.intValue ?? 0
-            let msg = (dict["msg"] as? String) ?? ""
+            let rawMsg = (dict["msg"] as? String) ?? ""
+            let msg = isIncog ? "<redacted>" : rawMsg
             let rawStack = (dict["stack"] as? String) ?? ""
             let cleanStack = rawStack
                 .replacingOccurrences(of: "\r", with: " ")
                 .replacingOccurrences(of: "\n", with: " | ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let stackSuffix = cleanStack.isEmpty ? "" : " stack=\(String(cleanStack.prefix(180)))"
+            let stackSuffix = (isIncog || cleanStack.isEmpty) ? "" : " stack=\(String(cleanStack.prefix(180)))"
             let frameSuffix = (frame != "top") ? " frame=sub" : ""
             let now = Date().timeIntervalSince1970
 
@@ -208,27 +212,27 @@ extension BrowserViewController:
             )
 
             if message.webView === currentWebView,
-               !host.isEmpty,
-               !diagHintShownHosts.contains(host),
+               !rawHost.isEmpty,
+               !diagHintShownHosts.contains(rawHost),
                (kind == "error" || kind == "rejection") {
                 let currentURLStr = currentWebView?.url?.absoluteString ?? currentTab?.urlString ?? ""
-                let lowerMsg = msg.lowercased()
+                let lowerMsg = rawMsg.lowercased()
                 if shouldEnforceLockdown(forURL: currentURLStr)
                     && (lowerMsg.contains("indexeddb") || lowerMsg.contains("webassembly")) {
-                    diagHintShownHosts.insert(host)
+                    diagHintShownHosts.insert(rawHost)
                     JBToastBanner.show(
                         in: view,
                         message: "当前站点受 Lockdown 限制，可在地址栏左侧「网站设置」放行白名单",
                         symbol: "exclamationmark.triangle.fill",
                         tint: .systemOrange
                     )
-                } else if !config.webCompatEnabled || (config.siteOverrides[host]?.webCompatDisabled == true) {
+                } else if !config.webCompatEnabled || (config.siteOverrides[rawHost]?.webCompatDisabled == true) {
                     let modernAPIs = ["withResolvers", "checkVisibility", "groupBy", "toSorted", "toReversed", "findLast"]
                     let hitModernAPI = modernAPIs.contains { api in
-                        msg.contains(api) || lowerMsg.contains(api.lowercased())
+                        rawMsg.contains(api) || lowerMsg.contains(api.lowercased())
                     }
                     if hitModernAPI {
-                        diagHintShownHosts.insert(host)
+                        diagHintShownHosts.insert(rawHost)
                         JBToastBanner.show(
                             in: view,
                             message: "页面依赖现代 JS 接口，建议开启「WebCompat 兼容层」避免白屏",
@@ -641,7 +645,9 @@ extension BrowserViewController:
                         }
 
                         guard self.currentWebView === webView,
+                              self.view.window != nil,
                               self.presentedViewController == nil,
+                              self.transitionCoordinator == nil,
                               !PrivacyLockManager.shared.isIncognitoLockOverlayVisible else {
                             self.pendingAppLinkPromptCancelByTabId.removeValue(forKey: promptKey)
                             JBLogVerbose("APPLINK", "probe_hit_ui_busy detail=\(detail) spi=\(spiHint) ms=\(probeMs) host=\(logHost)")
@@ -661,7 +667,15 @@ extension BrowserViewController:
                         self.view.endEditing(true)
 
                         let openInAppAction: () -> Void = { [weak self, weak webView] in
-                            guard !cancelled, let self = self, let webView = webView else { return }
+                            guard !cancelled else { return }
+                            guard let self = self, let webView = webView else {
+                                self?.pendingAppLinkPromptCancelByTabId.removeValue(forKey: promptKey)
+                                if let self = self, self.presentedAppLinkSheet === activeSheet {
+                                    self.presentedAppLinkSheet = nil
+                                }
+                                guardDecision.invoke(.cancel)
+                                return
+                            }
                             self.pendingAppLinkPromptCancelByTabId.removeValue(forKey: promptKey)
                             if self.presentedAppLinkSheet === activeSheet {
                                 self.presentedAppLinkSheet = nil
@@ -685,7 +699,15 @@ extension BrowserViewController:
                         }
 
                         let stayInWebAction: () -> Void = { [weak self, weak webView] in
-                            guard !cancelled, let self = self, let webView = webView else { return }
+                            guard !cancelled else { return }
+                            guard let self = self, let webView = webView else {
+                                self?.pendingAppLinkPromptCancelByTabId.removeValue(forKey: promptKey)
+                                if let self = self, self.presentedAppLinkSheet === activeSheet {
+                                    self.presentedAppLinkSheet = nil
+                                }
+                                guardDecision.invoke(.cancel)
+                                return
+                            }
                             self.pendingAppLinkPromptCancelByTabId.removeValue(forKey: promptKey)
                             if self.presentedAppLinkSheet === activeSheet {
                                 self.presentedAppLinkSheet = nil
@@ -831,9 +853,10 @@ extension BrowserViewController:
             let siteCompatDisabled = (!targetHost.isEmpty && (config.siteOverrides[targetHost]?.webCompatDisabled == true))
             let effectiveCompat = config.webCompatEnabled && !siteCompatDisabled
             let compatOverrideSuffix = siteCompatDisabled ? " siteCompatDisabled=true" : ""
+            let isIncog = isIncognitoWebView(webView)
             JBLogVerbose(
                 "NAV",
-                "url=\(JBLogger.maskURL(url)) ua=\(uaMode.rawValue) lockdown=\(enforceLockdown) compat=\(effectiveCompat)\(compatOverrideSuffix) exp=\(config.unlockExperimentalWebKit)\(targetSuffix)"
+                "url=\(logSafeURL(url, isIncognito: isIncog)) ua=\(uaMode.rawValue) lockdown=\(enforceLockdown) compat=\(effectiveCompat)\(compatOverrideSuffix) exp=\(config.unlockExperimentalWebKit)\(targetSuffix)"
             )
         }
     }
@@ -1136,7 +1159,8 @@ extension BrowserViewController:
                         filename: destURL.lastPathComponent,
                         sourceDomain: sourceDomain,
                         destinationURL: destURL,
-                        expectedBytes: expectedLength
+                        expectedBytes: expectedLength,
+                        isIncognito: isIncog
                     )
                     destGuard.invoke(destURL)
                     JBToastBanner.show(
@@ -1158,7 +1182,8 @@ extension BrowserViewController:
         let isIncog = (originTab(for: download)?.isIncognitoSpace == true)
         cleanupDownloadOnlyWebViewIfNeeded(for: download)
         guard let item = DownloadManager.shared.completeDownload(download) else { return }
-        JBLog("DOWNLOAD", "Completed \(isIncog ? "<incognito>" : item.filename)")
+        let effectiveIncog = isIncog || item.isIncognito
+        JBLog("DOWNLOAD", "Completed \(effectiveIncog ? "<incognito>" : item.filename)")
         if presentedViewController is UIHostingController<HistoryAndDownloadsSheetView> {
             return
         }
@@ -1288,13 +1313,15 @@ extension BrowserViewController:
         let res = DownloadManager.shared.failDownload(download)
         guard let item = res.item else { return }
         try? FileManager.default.removeItem(at: item.destinationURL)
-        let logName = isIncog ? "<incognito>" : item.filename
+        let effectiveIncog = isIncog || item.isIncognito
+        let logName = effectiveIncog ? "<incognito>" : item.filename
         let nsErr = error as NSError
         if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
             JBLog("DOWNLOAD", "Cancelled \(logName)")
             return
         }
-        JBLog("DOWNLOAD", "Failed \(logName): \(error.localizedDescription)")
+        let safeErr = effectiveIncog ? "<redacted>" : error.localizedDescription
+        JBLog("DOWNLOAD", "Failed \(logName): \(safeErr)")
         let toastHost: UIView = (presentedViewController != nil && !(presentedViewController is UIAlertController))
             ? presentedViewController!.view
             : view
@@ -1519,7 +1546,8 @@ setTimeout(function() {
                         let ifr = (dict["ifr"] as? NSNumber)?.intValue ?? 0
                         let bh = (dict["bh"] as? NSNumber)?.intValue ?? -1
                         if visTxt == 0 || ch <= 0 || bh <= 0 {
-                            JBLogVerbose("DOM-PROBE", "host=\(liveHost) rs=\(rs) ch=\(ch) visTxt=\(visTxt) cvs=\(cvs) ifr=\(ifr) bh=\(bh)")
+                            let isIncog = self.isIncognitoWebView(webView)
+                            JBLogVerbose("DOM-PROBE", "host=\(self.logSafeHostLiteral(liveHost, isIncognito: isIncog, emptyFallback: "")) rs=\(rs) ch=\(ch) visTxt=\(visTxt) cvs=\(cvs) ifr=\(ifr) bh=\(bh)")
                         }
                     }
                 }
@@ -1553,7 +1581,10 @@ setTimeout(function() {
         let isIgnoredNoise = (nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled)
             || (nsErr.domain == "WebKitErrorDomain" && nsErr.code == 102)
         if !isIgnoredNoise {
-            JBLogVerbose("NAV-FAIL", "stage=provisional url=\(JBLogger.maskURL(webView.url)) code=\(nsErr.code) domain=\(nsErr.domain) err=\(error.localizedDescription)")
+            let isIncog = isIncognitoWebView(webView)
+            let safeURL = logSafeURL(webView.url, isIncognito: isIncog)
+            let safeErr = isIncog ? "<redacted>" : error.localizedDescription
+            JBLogVerbose("NAV-FAIL", "stage=provisional url=\(safeURL) code=\(nsErr.code) domain=\(nsErr.domain) err=\(safeErr)")
         }
         handleWebLoadError(webView: webView, error: nsErr, isProvisional: true)
     }
@@ -1563,7 +1594,10 @@ setTimeout(function() {
         let isIgnoredNoise = (nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled)
             || (nsErr.domain == "WebKitErrorDomain" && nsErr.code == 102)
         if !isIgnoredNoise {
-            JBLogVerbose("NAV-FAIL", "stage=commit url=\(JBLogger.maskURL(webView.url)) code=\(nsErr.code) domain=\(nsErr.domain) err=\(error.localizedDescription)")
+            let isIncog = isIncognitoWebView(webView)
+            let safeURL = logSafeURL(webView.url, isIncognito: isIncog)
+            let safeErr = isIncog ? "<redacted>" : error.localizedDescription
+            JBLogVerbose("NAV-FAIL", "stage=commit url=\(safeURL) code=\(nsErr.code) domain=\(nsErr.domain) err=\(safeErr)")
         }
         handleWebLoadError(webView: webView, error: nsErr, isProvisional: false)
     }
@@ -1591,7 +1625,8 @@ setTimeout(function() {
             fgTransientRetryEpochByTabId[tid] = bgEpochCounter
             let expectedGen = tabLoadGeneration[tid]
             let hostLabel = JBURLHelper.hostKey(failedURL)
-            JBLog("NAV", "Foreground transient error code=\(error.code) -> silent retry in 0.8s host=\(hostLabel.isEmpty ? "-" : hostLabel)")
+            let isIncog = isIncognitoTab(id: tid) || isIncognitoWebView(webView)
+            JBLog("NAV", "Foreground transient error code=\(error.code) -> silent retry in 0.8s host=\(logSafeHostLiteral(hostLabel, isIncognito: isIncog))")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self, weak webView] in
                 guard let self = self,
                       let webView = webView,
@@ -1630,7 +1665,8 @@ setTimeout(function() {
         let isActiveTab = (tid == currentTab?.id)
         let tabURL = config.tabs.first(where: { $0.id == tid })?.urlString
         let host = JBURLHelper.hostKey(webView.url?.absoluteString ?? tabURL)
-        let logHost = host.isEmpty ? "-" : host
+        let isIncog = isIncognitoTab(id: tid) || isIncognitoWebView(webView)
+        let logHost = logSafeHostLiteral(host, isIncognito: isIncog)
 
         if !isActiveTab {
             _ = dehydrateTab(id: tid, reason: "xnu_webcontent_terminated")

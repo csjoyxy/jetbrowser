@@ -1,6 +1,33 @@
 import Foundation
 import UIKit
 
+struct JBFailableDecodable<T: Decodable>: Decodable {
+    let value: T?
+
+    init(from decoder: Decoder) throws {
+        let container = try? decoder.singleValueContainer()
+        self.value = try? container?.decode(T.self)
+    }
+}
+
+enum JBPersistenceGuard {
+    @discardableResult
+    static func backupCorruptFileIfNeeded(at path: String, data: Data, tag: String) -> String? {
+        guard !data.isEmpty else { return nil }
+        let backupPath = path + ".corrupt"
+        let backupURL = URL(fileURLWithPath: backupPath)
+        do {
+            try data.write(to: backupURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backupPath)
+            JBLog(tag, "Corrupt store backed up bytes=\(data.count) file=\(backupURL.lastPathComponent)")
+            return backupPath
+        } catch {
+            JBLog(tag, "Failed to back up corrupt store bytes=\(data.count) file=\(backupURL.lastPathComponent)")
+            return nil
+        }
+    }
+}
+
 enum SpaceKind: String, Codable, Equatable {
     case standard = "standard"
     case custom = "custom"
@@ -812,6 +839,57 @@ struct SitePolicyOverride: Codable, Equatable {
     var appMode: Bool? = nil
     var universalLinkPolicy: String? = nil
 
+    enum CodingKeys: String, CodingKey {
+        case uaMode
+        case lockdownMode
+        case domPurifierDisabled
+        case webCompatDisabled
+        case allowPopups
+        case autoTranslate
+        case pageZoomPercent
+        case autoLowPowerMode
+        case appMode
+        case universalLinkPolicy
+    }
+
+    init(
+        uaMode: String = "inherit",
+        lockdownMode: String = JBLockdownPolicy.inherit,
+        domPurifierDisabled: Bool = false,
+        webCompatDisabled: Bool = false,
+        allowPopups: Bool? = nil,
+        autoTranslate: Bool? = nil,
+        pageZoomPercent: Int? = nil,
+        autoLowPowerMode: Bool? = nil,
+        appMode: Bool? = nil,
+        universalLinkPolicy: String? = nil
+    ) {
+        self.uaMode = uaMode
+        self.lockdownMode = lockdownMode
+        self.domPurifierDisabled = domPurifierDisabled
+        self.webCompatDisabled = webCompatDisabled
+        self.allowPopups = allowPopups
+        self.autoTranslate = autoTranslate
+        self.pageZoomPercent = pageZoomPercent
+        self.autoLowPowerMode = autoLowPowerMode
+        self.appMode = appMode
+        self.universalLinkPolicy = universalLinkPolicy
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        uaMode = (try? c.decodeIfPresent(String.self, forKey: .uaMode)) ?? "inherit"
+        lockdownMode = (try? c.decodeIfPresent(String.self, forKey: .lockdownMode)) ?? JBLockdownPolicy.inherit
+        domPurifierDisabled = (try? c.decodeIfPresent(Bool.self, forKey: .domPurifierDisabled)) ?? false
+        webCompatDisabled = (try? c.decodeIfPresent(Bool.self, forKey: .webCompatDisabled)) ?? false
+        allowPopups = try? c.decodeIfPresent(Bool.self, forKey: .allowPopups)
+        autoTranslate = try? c.decodeIfPresent(Bool.self, forKey: .autoTranslate)
+        pageZoomPercent = try? c.decodeIfPresent(Int.self, forKey: .pageZoomPercent)
+        autoLowPowerMode = try? c.decodeIfPresent(Bool.self, forKey: .autoLowPowerMode)
+        appMode = try? c.decodeIfPresent(Bool.self, forKey: .appMode)
+        universalLinkPolicy = try? c.decodeIfPresent(String.self, forKey: .universalLinkPolicy)
+    }
+
     var isDefault: Bool {
         uaMode == "inherit"
             && lockdownMode == JBLockdownPolicy.inherit
@@ -1083,7 +1161,11 @@ struct BrowserConfig: Codable {
         spaces = try? c.decodeIfPresent([SpaceProfile].self, forKey: .spaces)
         spacesMigrationV019Applied = try? c.decodeIfPresent(Bool.self, forKey: .spacesMigrationV019Applied)
         pendingPurgeSpaceUUIDs = try? c.decodeIfPresent([String].self, forKey: .pendingPurgeSpaceUUIDs)
-        siteOverrides = (try? c.decodeIfPresent([String: SitePolicyOverride].self, forKey: .siteOverrides)) ?? [:]
+        if let rawOverrides = try? c.decodeIfPresent([String: JBFailableDecodable<SitePolicyOverride>].self, forKey: .siteOverrides) {
+            siteOverrides = rawOverrides.compactMapValues { $0.value }
+        } else {
+            siteOverrides = [:]
+        }
         trustedCertFingerprints = (try? c.decodeIfPresent([String: String].self, forKey: .trustedCertFingerprints)) ?? [:]
         translateProvider = try? c.decodeIfPresent(TranslateProvider.self, forKey: .translateProvider)
         translateDisplayMode = try? c.decodeIfPresent(TranslateDisplayMode.self, forKey: .translateDisplayMode)
@@ -1470,7 +1552,10 @@ struct BrowserConfig: Codable {
 
     static func load() -> BrowserConfig {
         let path = JBStoragePaths.configPath
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+        let fileExists = FileManager.default.fileExists(atPath: path)
+        let rawData = fileExists ? (try? Data(contentsOf: URL(fileURLWithPath: path))) : nil
+        if let data = rawData,
+           !data.isEmpty,
            var decoded = try? JSONDecoder().decode(BrowserConfig.self, from: data) {
             let needsSpacesMigration = (decoded.spacesMigrationV019Applied != true)
             if needsSpacesMigration {
@@ -1494,10 +1579,15 @@ struct BrowserConfig: Codable {
             }
             return decoded
         }
+        if fileExists {
+            JBPersistenceGuard.backupCorruptFileIfNeeded(at: path, data: rawData ?? Data(), tag: "CONFIG")
+        }
         var fresh = BrowserConfig()
         fresh.sanitizeAfterLoad()
         JBLogger.shared.setLevel(fresh.effectiveLogLevel)
-        fresh.save(immediate: true)
+        if !fileExists {
+            fresh.save(immediate: true)
+        }
         return fresh
     }
 
@@ -1775,6 +1865,13 @@ struct HistoryEntry: Identifiable, Codable, Equatable {
     var urlString: String
     var visitedAt: TimeInterval
 
+    enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case urlString
+        case visitedAt
+    }
+
     init(
         id: String = UUID().uuidString,
         title: String,
@@ -1785,6 +1882,17 @@ struct HistoryEntry: Identifiable, Codable, Equatable {
         self.title = title.isEmpty ? urlString : title
         self.urlString = urlString
         self.visitedAt = visitedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        guard let rawURL = try? c.decodeIfPresent(String.self, forKey: .urlString), !rawURL.isEmpty else {
+            throw DecodingError.dataCorruptedError(forKey: .urlString, in: c, debugDescription: "Missing urlString")
+        }
+        self.urlString = rawURL
+        self.id = (try? c.decodeIfPresent(String.self, forKey: .id)).flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
+        self.title = (try? c.decodeIfPresent(String.self, forKey: .title)).flatMap { $0.isEmpty ? nil : $0 } ?? rawURL
+        self.visitedAt = (try? c.decodeIfPresent(TimeInterval.self, forKey: .visitedAt)) ?? 0
     }
 }
 
@@ -1805,12 +1913,18 @@ final class HistoryStore {
 
     private func load() {
         let path = JBStoragePaths.historyPath
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-              let list = try? JSONDecoder().decode([HistoryEntry].self, from: data) else {
+        guard FileManager.default.fileExists(atPath: path),
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              !data.isEmpty else {
             entries = []
             return
         }
-        entries = list
+        if let wrapped = try? JSONDecoder().decode([JBFailableDecodable<HistoryEntry>].self, from: data) {
+            entries = wrapped.compactMap { $0.value }
+            return
+        }
+        JBPersistenceGuard.backupCorruptFileIfNeeded(at: path, data: data, tag: "HISTORY")
+        entries = []
     }
 
     private func writeSnapshotToDisk(_ snapshot: [HistoryEntry]) {

@@ -74,20 +74,24 @@ struct UserscriptItem: Identifiable, Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(String.self, forKey: .id)
-        name = try c.decode(String.self, forKey: .name)
-        version = try c.decode(String.self, forKey: .version)
-        summary = try c.decode(String.self, forKey: .summary)
-        matches = try c.decode([String].self, forKey: .matches)
-        includes = try c.decode([String].self, forKey: .includes)
-        excludes = try c.decode([String].self, forKey: .excludes)
-        runAt = try c.decode(UserscriptRunAt.self, forKey: .runAt)
-        sourceURL = try c.decode(String.self, forKey: .sourceURL)
-        code = try c.decode(String.self, forKey: .code)
-        isEnabled = try c.decode(Bool.self, forKey: .isEnabled)
-        isBuiltIn = try c.decode(Bool.self, forKey: .isBuiltIn)
-        updatedAt = try c.decode(TimeInterval.self, forKey: .updatedAt)
-        allFrames = try c.decodeIfPresent(Bool.self, forKey: .allFrames) ?? false
+        guard let rawCode = try? c.decodeIfPresent(String.self, forKey: .code),
+              !rawCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw DecodingError.dataCorruptedError(forKey: .code, in: c, debugDescription: "Missing script code")
+        }
+        id = (try? c.decodeIfPresent(String.self, forKey: .id)).flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
+        name = (try? c.decodeIfPresent(String.self, forKey: .name)).flatMap { $0.isEmpty ? nil : $0 } ?? "未命名脚本"
+        version = (try? c.decodeIfPresent(String.self, forKey: .version)).flatMap { $0.isEmpty ? nil : $0 } ?? "1.0.0"
+        summary = (try? c.decodeIfPresent(String.self, forKey: .summary)) ?? ""
+        matches = (try? c.decodeIfPresent([String].self, forKey: .matches)).flatMap { $0.isEmpty ? nil : $0 } ?? ["*://*/*"]
+        includes = (try? c.decodeIfPresent([String].self, forKey: .includes)) ?? []
+        excludes = (try? c.decodeIfPresent([String].self, forKey: .excludes)) ?? []
+        runAt = (try? c.decodeIfPresent(UserscriptRunAt.self, forKey: .runAt)) ?? .documentEnd
+        sourceURL = (try? c.decodeIfPresent(String.self, forKey: .sourceURL)) ?? ""
+        code = rawCode
+        isEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .isEnabled)) ?? true
+        isBuiltIn = (try? c.decodeIfPresent(Bool.self, forKey: .isBuiltIn)) ?? false
+        updatedAt = (try? c.decodeIfPresent(TimeInterval.self, forKey: .updatedAt)) ?? 0
+        allFrames = (try? c.decodeIfPresent(Bool.self, forKey: .allFrames)) ?? false
     }
 }
 
@@ -147,10 +151,18 @@ final class UserscriptManager {
 
     private func loadScripts() {
         let path = JBStoragePaths.userscriptsPath
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-           let decoded = try? JSONDecoder().decode([UserscriptItem].self, from: data) {
-            scripts = decoded
-            ensureBuiltInScriptsPresent()
+        let fileExists = FileManager.default.fileExists(atPath: path)
+        if fileExists {
+            let data = try? Data(contentsOf: URL(fileURLWithPath: path))
+            if let data = data,
+               !data.isEmpty,
+               let wrapped = try? JSONDecoder().decode([JBFailableDecodable<UserscriptItem>].self, from: data) {
+                scripts = wrapped.compactMap { $0.value }
+                ensureBuiltInScriptsPresent()
+                return
+            }
+            JBPersistenceGuard.backupCorruptFileIfNeeded(at: path, data: data ?? Data(), tag: "USERSCRIPT")
+            scripts = UserscriptManager.makeBuiltInScripts()
             return
         }
         scripts = UserscriptManager.makeBuiltInScripts()
@@ -760,7 +772,11 @@ final class UserscriptManager {
     // MARK: - Native Message Bridge Handler
 
     func resetMenuCommands(for webView: WKWebView) {
-        menuCommandsByWebView[ObjectIdentifier(webView)] = []
+        menuCommandsByWebView.removeValue(forKey: ObjectIdentifier(webView))
+    }
+
+    func removeWebView(_ webView: WKWebView) {
+        menuCommandsByWebView.removeValue(forKey: ObjectIdentifier(webView))
     }
 
     func menuCommands(for webView: WKWebView?) -> [UserscriptMenuCommand] {

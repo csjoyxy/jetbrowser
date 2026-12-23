@@ -256,7 +256,7 @@ extension BrowserViewController {
         }
         JBLog(
             "MEMORY",
-            "Dehydrated tab '\(config.tabs[idx].title)' reason=\(reason) victims=\(victims.count) yRatio=\(String(format: "%.2f", config.tabs[idx].scrollYRatio))"
+            "Dehydrated tab '\(logSafeTitle(config.tabs[idx].title, isIncognito: config.tabs[idx].isIncognitoSpace))' reason=\(reason) victims=\(victims.count) yRatio=\(String(format: "%.2f", config.tabs[idx].scrollYRatio))"
         )
         return true
     }
@@ -783,8 +783,11 @@ extension BrowserViewController {
         for tab in config.tabs where tab.id != activeId && webViews[tab.id] != nil {
             let mb = webContentFootprintMB(forTabId: tab.id)
             if best == nil || mb > best!.mb {
-                let h = JBURLHelper.hostKey(webViews[tab.id]?.url?.absoluteString ?? tab.urlString)
-                best = (h.isEmpty ? "-" : h, mb)
+                let safeHost = logSafeHostFromURL(
+                    webViews[tab.id]?.url?.absoluteString ?? tab.urlString,
+                    isIncognito: tab.isIncognitoSpace
+                )
+                best = (safeHost, mb)
             }
         }
         return best
@@ -838,12 +841,12 @@ extension BrowserViewController {
                 continue
             }
             let rawURL = wv.url?.absoluteString ?? tab.urlString
-            let hostKey = JBURLHelper.hostKey(rawURL)
+            let safeHost = logSafeHostFromURL(rawURL, isIncognito: tab.isIncognitoSpace)
             candidates.append(OffscreenBFCacheCandidate(
                 tabId: tab.id,
                 webView: wv,
                 pid: pid,
-                host: hostKey.isEmpty ? "-" : hostKey,
+                host: safeHost,
                 tabMB: tabMB,
                 offscreenSince: rawSince,
                 offscreenSec: offscreenSec
@@ -1568,8 +1571,10 @@ extension BrowserViewController {
                 )
             }
         }
-        let activeHost = JBURLHelper.hostKey(currentTab?.urlString)
-        let logActiveHost = activeHost.isEmpty ? "-" : activeHost
+        let logActiveHost = logSafeHostFromURL(
+            currentTab?.urlString,
+            isIncognito: currentTab?.isIncognitoSpace == true
+        )
         let postSnap = captureLiveMemoryPressureSnapshot(includeBgMax: true)
         let appMBText = postSnap.hostMB >= 0 ? "\(postSnap.hostMB)" : "n/a"
         let activeWebMBText = postSnap.activeWebMB >= 0 ? "\(postSnap.activeWebMB)" : "n/a"
@@ -1749,20 +1754,20 @@ extension BrowserViewController {
         }
     }
 
-    private func shouldEnableAutoLowPowerModeNow() -> (needed: Bool, host: String) {
+    private func shouldEnableAutoLowPowerModeNow() -> (needed: Bool, host: String, isIncognito: Bool) {
         guard UIApplication.shared.applicationState == .active,
               let tab = currentTab,
               !tab.isStartPage else {
-            return (false, "")
+            return (false, "", false)
         }
         if tab.isHibernated && webViews[tab.id] == nil {
-            return (false, "")
+            return (false, "", tab.isIncognitoSpace)
         }
         let liveURLStr = currentWebView?.url?.absoluteString ?? tab.urlString
         let host = JBURLHelper.hostKey(liveURLStr)
-        guard !host.isEmpty else { return (false, "") }
+        guard !host.isEmpty else { return (false, "", tab.isIncognitoSpace) }
         let enabledForSite = (config.siteOverrides[host]?.autoLowPowerMode == true)
-        return (enabledForSite, host)
+        return (enabledForSite, host, tab.isIncognitoSpace)
     }
 
     private func setLowPowerModeWithLog(_ enabled: Bool, context: String) -> Bool {
@@ -1783,7 +1788,7 @@ extension BrowserViewController {
         if !forceRestore && check.needed {
             cancelPendingLowPowerRestore()
             if !ProcessInfo.processInfo.isLowPowerModeEnabled {
-                let ok = setLowPowerModeWithLog(true, context: "host=\(check.host)")
+                let ok = setLowPowerModeWithLog(true, context: "host=\(logSafeHostLiteral(check.host, isIncognito: check.isIncognito))")
                 if ok {
                     didBrowserEnableLowPowerMode = true
                 }

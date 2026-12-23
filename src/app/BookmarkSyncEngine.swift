@@ -24,6 +24,18 @@ struct BookmarkNode: Identifiable, Codable, Equatable {
     var createdAt: TimeInterval
     var updatedAt: TimeInterval
 
+    enum CodingKeys: String, CodingKey {
+        case id
+        case parentId
+        case kind
+        case title
+        case urlString
+        case sortIndex
+        case isFavorite
+        case createdAt
+        case updatedAt
+    }
+
     init(
         id: String = UUID().uuidString,
         parentId: String? = nil,
@@ -45,12 +57,56 @@ struct BookmarkNode: Identifiable, Codable, Equatable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        guard let decodedKind = try? c.decodeIfPresent(BookmarkNodeKind.self, forKey: .kind) else {
+            throw DecodingError.dataCorruptedError(forKey: .kind, in: c, debugDescription: "Invalid bookmark kind")
+        }
+        let rawURL = (try? c.decodeIfPresent(String.self, forKey: .urlString)) ?? ""
+        let sanitizedURL = (decodedKind == .bookmark) ? JBURLHelper.sanitizePersistedURL(rawURL) : ""
+        if decodedKind == .bookmark && sanitizedURL.isEmpty {
+            throw DecodingError.dataCorruptedError(forKey: .urlString, in: c, debugDescription: "Empty bookmark url")
+        }
+        self.id = (try? c.decodeIfPresent(String.self, forKey: .id)).flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
+        self.parentId = (try? c.decodeIfPresent(String.self, forKey: .parentId)).flatMap { $0.isEmpty ? nil : $0 }
+        self.kind = decodedKind
+        self.title = ((try? c.decodeIfPresent(String.self, forKey: .title)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.urlString = sanitizedURL
+        self.sortIndex = (try? c.decodeIfPresent(Int.self, forKey: .sortIndex)) ?? 0
+        self.isFavorite = (decodedKind == .bookmark) ? ((try? c.decodeIfPresent(Bool.self, forKey: .isFavorite)) ?? false) : false
+        let created = (try? c.decodeIfPresent(TimeInterval.self, forKey: .createdAt)) ?? 0
+        self.createdAt = created
+        self.updatedAt = (try? c.decodeIfPresent(TimeInterval.self, forKey: .updatedAt)) ?? created
+    }
 }
 
 struct BookmarkTombstone: Codable, Equatable {
     var id: String
     var canonicalKey: String
     var deletedAt: TimeInterval
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case canonicalKey
+        case deletedAt
+    }
+
+    init(id: String, canonicalKey: String, deletedAt: TimeInterval) {
+        self.id = id
+        self.canonicalKey = canonicalKey
+        self.deletedAt = deletedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        guard let key = try? c.decodeIfPresent(String.self, forKey: .canonicalKey), !key.isEmpty else {
+            throw DecodingError.dataCorruptedError(forKey: .canonicalKey, in: c, debugDescription: "Empty tombstone key")
+        }
+        self.id = (try? c.decodeIfPresent(String.self, forKey: .id)).flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
+        self.canonicalKey = key
+        self.deletedAt = (try? c.decodeIfPresent(TimeInterval.self, forKey: .deletedAt)) ?? 0
+    }
 }
 
 struct BookmarkStoreData: Codable {
@@ -58,6 +114,40 @@ struct BookmarkStoreData: Codable {
     var nodes: [BookmarkNode] = []
     var tombstones: [BookmarkTombstone] = []
     var lastHTMLDigest: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion
+        case nodes
+        case tombstones
+        case lastHTMLDigest
+    }
+
+    init(
+        schemaVersion: Int = 1,
+        nodes: [BookmarkNode] = [],
+        tombstones: [BookmarkTombstone] = [],
+        lastHTMLDigest: String = ""
+    ) {
+        self.schemaVersion = schemaVersion
+        self.nodes = nodes
+        self.tombstones = tombstones
+        self.lastHTMLDigest = lastHTMLDigest
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        guard c.contains(.nodes) else {
+            throw DecodingError.keyNotFound(
+                CodingKeys.nodes,
+                DecodingError.Context(codingPath: c.codingPath, debugDescription: "Missing nodes key in BookmarkStoreData")
+            )
+        }
+        let wrappedNodes = try c.decode([JBFailableDecodable<BookmarkNode>].self, forKey: .nodes)
+        self.nodes = wrappedNodes.compactMap { $0.value }
+        self.schemaVersion = (try? c.decodeIfPresent(Int.self, forKey: .schemaVersion)) ?? 1
+        self.tombstones = (try? c.decodeIfPresent([JBFailableDecodable<BookmarkTombstone>].self, forKey: .tombstones))?.compactMap { $0.value } ?? []
+        self.lastHTMLDigest = (try? c.decodeIfPresent(String.self, forKey: .lastHTMLDigest)) ?? ""
+    }
 }
 
 enum BookmarkMoveResult: Equatable {
@@ -1372,9 +1462,17 @@ final class BookmarkSyncEngine {
         self.bookmarksPath = bookmarksPath
         self.syncSettings = GitHubSyncSettings()
 
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: bookmarksPath)),
-           let decoded = try? JSONDecoder().decode(BookmarkStoreData.self, from: data) {
-            self.store = decoded
+        let fileExists = FileManager.default.fileExists(atPath: bookmarksPath)
+        if fileExists {
+            let data = try? Data(contentsOf: URL(fileURLWithPath: bookmarksPath))
+            if let data = data,
+               !data.isEmpty,
+               let decoded = try? JSONDecoder().decode(BookmarkStoreData.self, from: data) {
+                self.store = decoded
+            } else {
+                JBPersistenceGuard.backupCorruptFileIfNeeded(at: bookmarksPath, data: data ?? Data(), tag: "BOOKMARK")
+                self.store = BookmarkSyncEngine.makeStarterStore()
+            }
         } else {
             self.store = BookmarkSyncEngine.makeStarterStore()
             saveStoreToDisk()

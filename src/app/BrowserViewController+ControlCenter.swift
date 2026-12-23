@@ -602,9 +602,10 @@ extension BrowserViewController {
             }
         }
         let storedStr = ov.autoTranslate.map { $0 ? "true" : "false" } ?? "nil"
+        let isIncog = (currentTab?.isIncognitoSpace == true) || (config.activeSpaceId == SpaceProfile.incognitoID)
         JBLogVerbose(
             "TRANSLATE",
-            "Site override updated host=\(host) enabled=\(enabled) global=\(config.isAutoTranslateEnabled) stored=\(storedStr)"
+            "Site override updated host=\(logSafeHostLiteral(host, isIncognito: isIncog, emptyFallback: "")) enabled=\(enabled) global=\(config.isAutoTranslateEnabled) stored=\(storedStr)"
         )
         let msg: String
         if enabled {
@@ -639,9 +640,10 @@ extension BrowserViewController {
         refreshAddressBarState()
         reconcileAppModePresentation(animated: true)
         let storedStr = ov.appMode.map { $0 ? "true" : "false" } ?? "nil"
+        let isIncog = (currentTab?.isIncognitoSpace == true) || (config.activeSpaceId == SpaceProfile.incognitoID)
         JBLogVerbose(
             "APPMODE",
-            "Site override updated host=\(host) enabled=\(enabled) space=\(spaceAppOn) stored=\(storedStr)"
+            "Site override updated host=\(logSafeHostLiteral(host, isIncognito: isIncog, emptyFallback: "")) enabled=\(enabled) space=\(spaceAppOn) stored=\(storedStr)"
         )
         let msg: String
         if enabled {
@@ -872,6 +874,7 @@ extension BrowserViewController {
         }
         isRepairingCurrentSite = true
         let root = Self.rootDomain(forHost: host)
+        let isIncog = tab.isIncognitoSpace || (config.activeSpaceId == SpaceProfile.incognitoID)
 
         config.tabs[idx].urlString = liveURLStr
         config.tabs[idx].isHibernated = false
@@ -894,7 +897,7 @@ extension BrowserViewController {
             guard let self = self else { return }
             self.isRepairingCurrentSite = false
             JBBridgeReleaseHostMemory()
-            JBLog("REPAIR", "Cache-cleared login-preserving repair host=\(host) root=\(root) records=\(clearedCount)")
+            JBLog("REPAIR", "Cache-cleared login-preserving repair host=\(self.logSafeHostLiteral(host, isIncognito: isIncog, emptyFallback: "")) root=\(self.logSafeHostLiteral(root, isIncognito: isIncog, emptyFallback: "")) records=\(clearedCount)")
             self.renderActiveTab(keepHibernatedStandby: false)
             self.refreshAddressBarState()
             JBToastBanner.show(
@@ -1191,9 +1194,10 @@ extension BrowserViewController {
             }
             JBBridgeReleaseHostMemory()
             self.inFlightSiteDataClearKeys.remove(opKey)
+            let isIncog = (spaceId == SpaceProfile.incognitoID)
             JBLog(
                 "SITE-DATA",
-                "Cleared all site data host=\(scope.host) scope=\(scope.scopeDomain) space=\(spaceId) records=\(clearedRecords) extraCookies=\(clearedCookies) affectedLiveTabs=\(affectedLiveTabCount)"
+                "Cleared all site data host=\(self.logSafeHostLiteral(scope.host, isIncognito: isIncog, emptyFallback: "")) scope=\(self.logSafeHostLiteral(scope.scopeDomain, isIncognito: isIncog, emptyFallback: "")) space=\(spaceId) records=\(clearedRecords) extraCookies=\(clearedCookies) affectedLiveTabs=\(affectedLiveTabCount)"
             )
 
             if self.currentTab?.id == tabId && self.config.activeSpaceId == spaceId {

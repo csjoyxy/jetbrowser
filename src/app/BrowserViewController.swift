@@ -626,7 +626,10 @@ final class BrowserViewController: UIViewController,
         BookmarkSyncEngine.shared.triggerLaunchSilentSyncIfNeeded()
         pruneStaleHTMLPreviewDirs()
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            self?.retryPendingPurgeSpacesAndPruneFallbackOrphans()
+            guard let self = self else { return }
+            self.retryPendingPurgeSpacesAndPruneFallbackOrphans()
+            let validIds = Set(self.config.tabs.map { $0.id })
+            TabSnapshotStore.shared.pruneOrphanFiles(validTabIds: validIds)
         }
 
         if !queuedExternalURLs.isEmpty {
@@ -879,7 +882,7 @@ final class BrowserViewController: UIViewController,
                     self.clampHorizontalScrollOffsetIfNeeded(on: wv, delay: 0.32)
                     JBLogVerbose(
                         "ZOOM",
-                        "Rotation zoom reset from=\(String(format: "%.2f", beforeScale)) to=\(String(format: "%.2f", sv.minimumZoomScale)) host=\(JBURLHelper.hostKey(tab.urlString))"
+                        "Rotation zoom reset from=\(String(format: "%.2f", beforeScale)) to=\(String(format: "%.2f", sv.minimumZoomScale)) host=\(self.logSafeHostFromURL(tab.urlString, isIncognito: tab.isIncognitoSpace, emptyFallback: ""))"
                     )
                 }
             }
@@ -936,7 +939,7 @@ final class BrowserViewController: UIViewController,
             self.clampHorizontalScrollOffsetIfNeeded(on: wv, delay: 0.05)
             JBLogVerbose(
                 "ZOOM",
-                "Offscreen tab rotation reconcile from=\(String(format: "%.2f", beforeScale)) to=\(String(format: "%.2f", sv.minimumZoomScale)) host=\(JBURLHelper.hostKey(curTab.urlString))"
+                "Offscreen tab rotation reconcile from=\(String(format: "%.2f", beforeScale)) to=\(String(format: "%.2f", sv.minimumZoomScale)) host=\(self.logSafeHostFromURL(curTab.urlString, isIncognito: curTab.isIncognitoSpace, emptyFallback: ""))"
             )
         }
         pendingRotationZoomResetWorkItem = workItem
@@ -1302,9 +1305,10 @@ final class BrowserViewController: UIViewController,
 
         if nextAppMode != isAppModeActive {
             isAppModeActive = nextAppMode
+            let isIncog = (config.activeSpaceId == SpaceProfile.incognitoID) || (currentTab?.isIncognitoSpace == true)
             JBLogVerbose(
                 "APPMODE",
-                "active=\(nextAppMode) space=\(config.activeSpaceId) host=\(host) start=\(isStart) standby=\(isStandby) err=\(isError) temp=\(tempRevealed)"
+                "active=\(nextAppMode) space=\(config.activeSpaceId) host=\(logSafeHostLiteral(host, isIncognito: isIncog, emptyFallback: "")) start=\(isStart) standby=\(isStandby) err=\(isError) temp=\(tempRevealed)"
             )
             rebuildDynamicViewportConstraints(animated: animated)
         }
@@ -2059,14 +2063,43 @@ final class BrowserViewController: UIViewController,
         return item
     }
 
-    func closeTab(id: String) {
-        guard let idx = config.tabs.firstIndex(where: { $0.id == id }) else { return }
-        if id == currentTab?.id {
-            cancelPendingPostLoadHeavyTrim()
-            resetKeyboardZoomTracking()
-            resetRotationZoomTracking()
+    func isIncognitoTab(id: String?) -> Bool {
+        guard let id = id else { return false }
+        return config.tabs.first(where: { $0.id == id })?.isIncognitoSpace == true
+    }
+
+    func isIncognitoWebView(_ wv: WKWebView?) -> Bool {
+        guard let wv = wv else { return false }
+        if !wv.configuration.websiteDataStore.isPersistent {
+            return true
         }
-        let removed = config.tabs.remove(at: idx)
+        if let tid = webViews.first(where: { $0.value === wv })?.key {
+            return isIncognitoTab(id: tid)
+        }
+        return false
+    }
+
+    func logSafeHostLiteral(_ host: String, isIncognito: Bool, emptyFallback: String = "-") -> String {
+        if isIncognito { return "<incognito>" }
+        return host.isEmpty ? emptyFallback : host
+    }
+
+    func logSafeHostFromURL(_ urlString: String?, isIncognito: Bool, emptyFallback: String = "-") -> String {
+        if isIncognito { return "<incognito>" }
+        let h = JBURLHelper.hostKey(urlString)
+        return h.isEmpty ? emptyFallback : h
+    }
+
+    func logSafeURL(_ url: URL?, isIncognito: Bool) -> String {
+        if isIncognito { return "<incognito>" }
+        return JBLogger.maskURL(url)
+    }
+
+    func logSafeTitle(_ title: String, isIncognito: Bool) -> String {
+        return isIncognito ? "<incognito>" : title
+    }
+
+    private func purgeDeadTabTracking(forTabId id: String) {
         downloadOnlyTabIds.remove(id)
         appModeTemporarilyRevealedTabIds.remove(id)
         pendingRotationReconcileTabIds.remove(id)
@@ -2075,11 +2108,30 @@ final class BrowserViewController: UIViewController,
         fgTransientRetryEpochByTabId.removeValue(forKey: id)
         pendingColdCookieReplayByTabId.removeValue(forKey: id)
         coldCookieReplayedNetPIDByTabId.removeValue(forKey: id)
+        pendingScrollRestoreRatio.removeValue(forKey: id)
+        recentCrashByTabId.removeValue(forKey: id)
+        crashedReloadOnceSet.remove(id)
+        if bgTerminatedActiveTabId == id {
+            bgTerminatedActiveTabId = nil
+        }
+        cleanupUniversalLinkTracking(forTabId: id)
+        tabLoadGeneration.removeValue(forKey: id)
+    }
+
+    func closeTab(id: String) {
+        guard let idx = config.tabs.firstIndex(where: { $0.id == id }) else { return }
+        if id == currentTab?.id {
+            cancelPendingPostLoadHeavyTrim()
+            resetKeyboardZoomTracking()
+            resetRotationZoomTracking()
+        }
+        let removed = config.tabs.remove(at: idx)
         let openerId = popupOpenerTabIds.removeValue(forKey: id)
         popupOpenerTabIds = popupOpenerTabIds.filter { $0.value != id }
-        cleanupUniversalLinkTracking(forTabId: id)
         TabSnapshotStore.shared.remove(forTabId: id)
         destroyWebView(forTabId: id, reapProcess: true, flushPool: false)
+        purgeDeadTabTracking(forTabId: id)
+        downloadOriginTabIds = downloadOriginTabIds.filter { $0.value != id }
 
         let remaining = tabs(in: removed.spaceId)
         if remaining.isEmpty {
@@ -2547,8 +2599,10 @@ final class BrowserViewController: UIViewController,
         offscreenBFCacheTrimmedTabIds.remove(id)
         tabLoadGeneration[id] = (tabLoadGeneration[id] ?? 0) &+ 1
         guard let wv = webViews.removeValue(forKey: id) else { return [] }
+        cancelPendingAppLinkPrompt(forTabId: "wv-\(ObjectIdentifier(wv).hashValue)")
         cleanupZoomTracking(for: wv)
         PageTranslationEngine.shared.removeWebView(wv)
+        UserscriptManager.shared.removeWebView(wv)
 
         let store = wv.configuration.websiteDataStore
         if store.isPersistent {
@@ -2598,8 +2652,10 @@ final class BrowserViewController: UIViewController,
         offscreenBFCacheTrimmedTabIds.remove(id)
         tabLoadGeneration[id] = (tabLoadGeneration[id] ?? 0) &+ 1
         guard let wv = webViews.removeValue(forKey: id) else { return 0 }
+        cancelPendingAppLinkPrompt(forTabId: "wv-\(ObjectIdentifier(wv).hashValue)")
         cleanupZoomTracking(for: wv)
         PageTranslationEngine.shared.removeWebView(wv)
+        UserscriptManager.shared.removeWebView(wv)
 
         let store = wv.configuration.websiteDataStore
         if store.isPersistent {
@@ -2657,12 +2713,13 @@ final class BrowserViewController: UIViewController,
                     let oldTab = config.tabs.first(where: { $0.id == tid })
                     let oldURL = wv.url?.absoluteString ?? oldTab?.urlString ?? ""
                     let oldHost = JBURLHelper.hostKey(oldURL)
+                    let oldIncog = (oldTab?.isIncognitoSpace == true) || !wv.configuration.websiteDataStore.isPersistent
                     let oldLocked = oldTab?.keepAliveLocked ?? false
                     let pressure = captureLiveMemoryPressureSnapshot(includeBgMax: false)
                     let hostMBText = pressure.hostMB > 0 ? "\(pressure.hostMB)" : "n/a"
                     JBLogVerbose(
                         "MEMORY",
-                        "TabSwitch action=detach_only host=\(oldHost.isEmpty ? "-" : oldHost) tabMB=\(oldMB) locked=\(oldLocked) hostMB=\(hostMBText) webTotalMB=\(pressure.webContentTotalMB) allTotalMB=\(pressure.totalFootprintMB) liveWV=\(pressure.liveWVCount) lockedLive=\(pressure.lockedLiveCount)"
+                        "TabSwitch action=detach_only host=\(logSafeHostLiteral(oldHost, isIncognito: oldIncog)) tabMB=\(oldMB) locked=\(oldLocked) hostMB=\(hostMBText) webTotalMB=\(pressure.webContentTotalMB) allTotalMB=\(pressure.totalFootprintMB) liveWV=\(pressure.liveWVCount) lockedLive=\(pressure.lockedLiveCount)"
                     )
                 }
             }
@@ -3378,15 +3435,12 @@ final class BrowserViewController: UIViewController,
             let victimIds = Set(victims.map { $0.id })
             var victimPIDs: [NSNumber] = []
             for v in victims {
-                self.fgTransientRetryEpochByTabId.removeValue(forKey: v.id)
-                self.coldCookieReplayedNetPIDByTabId.removeValue(forKey: v.id)
-                self.tabOffscreenSinceByTabId.removeValue(forKey: v.id)
-                self.offscreenBFCacheTrimmedTabIds.remove(v.id)
-                self.cleanupUniversalLinkTracking(forTabId: v.id)
                 TabSnapshotStore.shared.remove(forTabId: v.id)
                 victimPIDs.append(contentsOf: self.destroyWebViewCollectingVictims(forTabId: v.id))
+                self.purgeDeadTabTracking(forTabId: v.id)
             }
             self.popupOpenerTabIds = self.popupOpenerTabIds.filter { !victimIds.contains($0.key) && !victimIds.contains($0.value) }
+            self.downloadOriginTabIds = self.downloadOriginTabIds.filter { !victimIds.contains($0.value) }
             self.reapVictimPIDsAsync(victimPIDs)
             self.config.tabs.removeAll { victimIds.contains($0.id) }
             self.ensureValidSelection(in: spaceId)
@@ -3513,21 +3567,15 @@ final class BrowserViewController: UIViewController,
         let incIds = Set(incTabs.map { $0.id })
         var victimPIDs: [NSNumber] = []
         for t in incTabs {
-            downloadOnlyTabIds.remove(t.id)
-            pendingRotationReconcileTabIds.remove(t.id)
-            tabOffscreenSinceByTabId.removeValue(forKey: t.id)
-            offscreenBFCacheTrimmedTabIds.remove(t.id)
-            fgTransientRetryEpochByTabId.removeValue(forKey: t.id)
-            pendingColdCookieReplayByTabId.removeValue(forKey: t.id)
-            coldCookieReplayedNetPIDByTabId.removeValue(forKey: t.id)
-            pendingScrollRestoreRatio.removeValue(forKey: t.id)
-            recentCrashByTabId.removeValue(forKey: t.id)
-            crashedReloadOnceSet.remove(t.id)
-            cleanupUniversalLinkTracking(forTabId: t.id)
             victimPIDs.append(contentsOf: destroyWebViewCollectingVictims(forTabId: t.id))
+            purgeDeadTabTracking(forTabId: t.id)
         }
         popupOpenerTabIds = popupOpenerTabIds.filter { !incIds.contains($0.key) && !incIds.contains($0.value) }
         downloadOriginTabIds = downloadOriginTabIds.filter { !incIds.contains($0.value) }
+        lastWebErrorRecord = nil
+        diagHintShownHosts.removeAll()
+        recentDownloadPromptAt.removeAll()
+        PageTranslationEngine.shared.clearCache()
         reapVictimPIDsAsync(victimPIDs)
         TabSnapshotStore.shared.clearIncognito()
         config.tabs.removeAll { $0.isIncognitoSpace }
@@ -4085,23 +4133,9 @@ final class BrowserViewController: UIViewController,
                 resetKeyboardZoomTracking()
                 resetRotationZoomTracking()
             }
-            downloadOnlyTabIds.remove(tid)
-            appModeTemporarilyRevealedTabIds.remove(tid)
-            pendingRotationReconcileTabIds.remove(tid)
-            tabOffscreenSinceByTabId.removeValue(forKey: tid)
-            offscreenBFCacheTrimmedTabIds.remove(tid)
-            fgTransientRetryEpochByTabId.removeValue(forKey: tid)
-            pendingColdCookieReplayByTabId.removeValue(forKey: tid)
-            coldCookieReplayedNetPIDByTabId.removeValue(forKey: tid)
-            pendingScrollRestoreRatio.removeValue(forKey: tid)
-            recentCrashByTabId.removeValue(forKey: tid)
-            crashedReloadOnceSet.remove(tid)
-            if bgTerminatedActiveTabId == tid {
-                bgTerminatedActiveTabId = nil
-            }
-            cleanupUniversalLinkTracking(forTabId: tid)
             TabSnapshotStore.shared.remove(forTabId: tid)
             victimPIDs.append(contentsOf: destroyWebViewCollectingVictims(forTabId: tid, flushPool: false))
+            purgeDeadTabTracking(forTabId: tid)
         }
         popupOpenerTabIds = popupOpenerTabIds.filter {
             !victimIds.contains($0.key) && !victimIds.contains($0.value)

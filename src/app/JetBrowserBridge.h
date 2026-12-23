@@ -5,7 +5,7 @@
 #import <WebKit/WebKit.h>
 #import <Security/Security.h>
 
-#define JB_VERSION "0.2.1"
+#define JB_VERSION "0.2.2"
 #ifndef JB_COMMIT
 #define JB_COMMIT "dev"
 #endif

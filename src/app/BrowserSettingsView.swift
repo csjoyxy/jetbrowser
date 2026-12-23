@@ -2475,6 +2475,15 @@ console.log('Hello from JetBrowser Userscript!');
                         Text("v\(item.version)")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(.secondary)
+                        if item.allFrames {
+                            Text("含子帧")
+                                .font(.system(size: 10, weight: .medium))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.accentColor.opacity(0.14))
+                                .foregroundColor(.accentColor)
+                                .cornerRadius(4)
+                        }
                     }
                     if !item.summary.isEmpty {
                         Text(item.summary)

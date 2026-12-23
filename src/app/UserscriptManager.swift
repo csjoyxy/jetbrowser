@@ -33,6 +33,12 @@ struct UserscriptItem: Identifiable, Codable, Equatable {
     var isEnabled: Bool
     var isBuiltIn: Bool
     var updatedAt: TimeInterval
+    var allFrames: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, version, summary, matches, includes, excludes
+        case runAt, sourceURL, code, isEnabled, isBuiltIn, updatedAt, allFrames
+    }
 
     init(
         id: String = UUID().uuidString,
@@ -47,7 +53,8 @@ struct UserscriptItem: Identifiable, Codable, Equatable {
         code: String,
         isEnabled: Bool = true,
         isBuiltIn: Bool = false,
-        updatedAt: TimeInterval = Date().timeIntervalSince1970
+        updatedAt: TimeInterval = Date().timeIntervalSince1970,
+        allFrames: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -62,6 +69,25 @@ struct UserscriptItem: Identifiable, Codable, Equatable {
         self.isEnabled = isEnabled
         self.isBuiltIn = isBuiltIn
         self.updatedAt = updatedAt
+        self.allFrames = allFrames
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        version = try c.decode(String.self, forKey: .version)
+        summary = try c.decode(String.self, forKey: .summary)
+        matches = try c.decode([String].self, forKey: .matches)
+        includes = try c.decode([String].self, forKey: .includes)
+        excludes = try c.decode([String].self, forKey: .excludes)
+        runAt = try c.decode(UserscriptRunAt.self, forKey: .runAt)
+        sourceURL = try c.decode(String.self, forKey: .sourceURL)
+        code = try c.decode(String.self, forKey: .code)
+        isEnabled = try c.decode(Bool.self, forKey: .isEnabled)
+        isBuiltIn = try c.decode(Bool.self, forKey: .isBuiltIn)
+        updatedAt = try c.decode(TimeInterval.self, forKey: .updatedAt)
+        allFrames = try c.decodeIfPresent(Bool.self, forKey: .allFrames) ?? false
     }
 }
 
@@ -176,6 +202,8 @@ final class UserscriptManager {
         var excludes: [String] = []
         var runAt: UserscriptRunAt = .documentEnd
         var updateURL = sourceURL
+        var allFrames = false
+        var hasNoFrames = false
 
         var inHeader = false
         for rawLine in source.components(separatedBy: .newlines) {
@@ -194,6 +222,29 @@ final class UserscriptManager {
             guard let keySub = parts.first else { continue }
             let key = String(keySub).lowercased()
             let val = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespaces) : ""
+
+            switch key {
+            case "@noframes":
+                hasNoFrames = true
+                continue
+            case "@jb-all-frames":
+                if val.isEmpty {
+                    allFrames = true
+                } else {
+                    switch val.lowercased() {
+                    case "true", "1", "yes":
+                        allFrames = true
+                    case "false", "0", "no":
+                        allFrames = false
+                    default:
+                        break
+                    }
+                }
+                continue
+            default:
+                break
+            }
+
             if val.isEmpty { continue }
 
             switch key {
@@ -228,6 +279,8 @@ final class UserscriptManager {
             matches = ["*://*/*"]
         }
 
+        let effectiveAllFrames = allFrames && !hasNoFrames
+
         return UserscriptItem(
             name: name,
             version: version,
@@ -239,7 +292,8 @@ final class UserscriptManager {
             sourceURL: updateURL,
             code: source,
             isEnabled: true,
-            isBuiltIn: false
+            isBuiltIn: false,
+            allFrames: effectiveAllFrames
         )
     }
 
@@ -393,7 +447,7 @@ final class UserscriptManager {
             scripts.append(parsed)
         }
         saveScripts()
-        JBLog("USERSCRIPT", "Saved script '\(parsed.name)' v\(parsed.version)")
+        JBLog("USERSCRIPT", "Saved script '\(parsed.name)' v\(parsed.version) allFrames=\(parsed.allFrames)")
         return parsed
     }
 
@@ -434,7 +488,7 @@ final class UserscriptManager {
             result.append(WKUserScript(
                 source: wrapped,
                 injectionTime: wkTime,
-                forMainFrameOnly: true,
+                forMainFrameOnly: !item.allFrames,
                 in: .page
             ))
         }

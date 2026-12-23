@@ -57,6 +57,8 @@ jobs:
             JetBrowserBridge.o \
             app/Logger.swift \
             app/Models.swift \
+            app/PrivacyLockManager.swift \
+            app/UniversalLinkPolicyEngine.swift \
             app/DownloadManager.swift \
             app/WebCompatEngine.swift \
             app/PageTranslationEngine.swift \
@@ -76,7 +78,7 @@ jobs:
             app/AppMain.swift \
             -Xlinker -rpath -Xlinker /usr/lib/swift \
             -lsqlite3 \
-            -framework UIKit -framework SwiftUI -framework Foundation -framework CoreFoundation -framework WebKit -framework Security -framework CoreGraphics -framework QuartzCore -framework UniformTypeIdentifiers \
+            -framework UIKit -framework SwiftUI -framework Foundation -framework CoreFoundation -framework WebKit -framework Security -framework CoreGraphics -framework QuartzCore -framework UniformTypeIdentifiers -framework LocalAuthentication \
             -o JetBrowser
           rm -f JetBrowserBridge.o
           ldid -Sentitlements-app.plist JetBrowser

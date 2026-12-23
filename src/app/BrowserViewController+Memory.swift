@@ -175,6 +175,7 @@ extension BrowserViewController {
         guard let wv = webViews[id],
               let tab = config.tabs.first(where: { $0.id == id }),
               !tab.isStartPage,
+              !(tab.isIncognitoSpace && config.isIncognitoThumbnailPrivacyEnabled),
               wv.bounds.width > 20,
               wv.bounds.height > 20 else {
             completion?()
@@ -229,6 +230,7 @@ extension BrowserViewController {
             && wv.bounds.height > 20
             && UIApplication.shared.applicationState == .active
             && !reason.contains("terminated")
+            && !(config.tabs[idx].isIncognitoSpace && config.isIncognitoThumbnailPrivacyEnabled)
             && !TabSnapshotStore.shared.hasFreshSnapshot(forTabId: id, isIncognito: config.tabs[idx].isIncognitoSpace, maxAge: 2.5),
            let snap = TabSnapshotStore.captureDownsampledImage(from: wv) {
             TabSnapshotStore.shared.store(image: snap, forTabId: id, isIncognito: config.tabs[idx].isIncognitoSpace)
@@ -712,6 +714,12 @@ extension BrowserViewController {
             self,
             selector: #selector(handleMemoryWarning),
             name: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleWillResignActive),
+            name: UIApplication.willResignActiveNotification,
             object: nil
         )
         nc.addObserver(
@@ -1586,7 +1594,15 @@ extension BrowserViewController {
         )
     }
 
+    @objc private func handleWillResignActive() {
+        JBToastBanner.dismissActive(in: view, animated: false)
+        PrivacyLockManager.shared.handleWillResignActive()
+    }
+
     @objc private func handleDidEnterBackground() {
+        JBToastBanner.dismissActive(in: view, animated: false)
+        cancelAllPendingAppLinkPrompts()
+        PrivacyLockManager.shared.handleDidEnterBackground()
         guard !isInBackgroundFreeze else { return }
         isInBackgroundFreeze = true
         let now = ProcessInfo.processInfo.systemUptime
@@ -1614,8 +1630,9 @@ extension BrowserViewController {
 
         if !isRapidBounce {
             captureCurrentTabScrollRatio()
-            if let activeId = currentTab?.id {
-                captureSnapshotForTab(id: activeId)
+            if let cur = currentTab,
+               !(cur.isIncognitoSpace && config.isIncognitoThumbnailPrivacyEnabled) {
+                captureSnapshotForTab(id: cur.id)
             }
             config.save(immediate: true)
             HistoryStore.shared.flushPendingSave()
@@ -1706,6 +1723,7 @@ extension BrowserViewController {
     }
 
     @objc private func handleDidBecomeActive() {
+        PrivacyLockManager.shared.handleDidBecomeActive()
         isInBackgroundFreeze = false
         restoreBgTerminatedActiveTabIfNeeded()
         reconcileAutoLowPowerMode()
@@ -1823,7 +1841,7 @@ extension BrowserViewController {
         DispatchQueue.main.asyncAfter(deadline: .now() + 8.0, execute: work)
     }
 
-    private func restoreBgTerminatedActiveTabIfNeeded() {
+    func restoreBgTerminatedActiveTabIfNeeded() {
         guard let tab = currentTab,
               !tab.isStartPage,
               webViews[tab.id] == nil else {
@@ -1835,10 +1853,13 @@ extension BrowserViewController {
         guard bgTerminatedActiveTabId == tab.id else {
             return
         }
+        if tab.isIncognitoSpace && PrivacyLockManager.shared.isIncognitoAccessBlockedNow {
+            return
+        }
         bgTerminatedActiveTabId = nil
         crashedReloadOnceSet.remove(tab.id)
         let host = JBURLHelper.hostKey(tab.urlString)
-        let logHost = host.isEmpty ? "-" : host
+        let logHost = tab.isIncognitoSpace ? "incognito" : (host.isEmpty ? "-" : host)
         JBLog("FG", "Restoring active tab host=\(logHost) reason=bg_terminated")
         renderActiveTab(keepHibernatedStandby: false)
         refreshAddressBarState()

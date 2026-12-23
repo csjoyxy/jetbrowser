@@ -480,6 +480,99 @@ enum JBURLHelper {
         return host.isEmpty ? "起始页" : host
     }
 
+    static func downloadSourceDomain(for url: URL?, fallbackHost: String? = nil) -> String {
+        if let host = url?.host?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty {
+            return host
+        }
+        if url?.isFileURL == true {
+            return "本地文件"
+        }
+        if let url = url, url.scheme?.lowercased() == "blob" {
+            let abs = url.absoluteString
+            if abs.count > 5,
+               let innerHost = URL(string: String(abs.dropFirst(5)))?.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !innerHost.isEmpty {
+                return innerHost
+            }
+        }
+        if let fallback = fallbackHost?.trimmingCharacters(in: .whitespacesAndNewlines), !fallback.isEmpty {
+            return fallback
+        }
+        return "未知来源"
+    }
+
+    static func fallbackExtension(forMIMEType rawMIMEType: String?) -> String? {
+        guard let raw = rawMIMEType?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let primary = raw.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
+            .first
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
+        switch primary {
+        case "video/mp4": return "mp4"
+        case "video/quicktime": return "mov"
+        case "video/x-m4v": return "m4v"
+        case "video/webm": return "webm"
+        case "audio/mpeg": return "mp3"
+        case "audio/mp4": return "m4a"
+        case "image/jpeg": return "jpg"
+        case "image/png": return "png"
+        case "image/webp": return "webp"
+        case "image/gif": return "gif"
+        case "application/pdf": return "pdf"
+        case "application/zip": return "zip"
+        case "text/html": return "html"
+        default: return nil
+        }
+    }
+
+    static func resolvedDownloadFilename(
+        suggestedFilename: String,
+        mimeType: String?,
+        preferredExtension: String?,
+        fallbackTimestamp: Int = Int(Date().timeIntervalSince1970)
+    ) -> String {
+        let cleaned = suggestedFilename
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let base: String = (cleaned.isEmpty || cleaned == "." || cleaned == "..")
+            ? "download-\(fallbackTimestamp)"
+            : cleaned
+        if (base as NSString).pathExtension.isEmpty {
+            let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "."))
+            let preferredTrimmed = preferredExtension?.trimmingCharacters(in: trimSet).lowercased()
+            let candidateExt: String?
+            if let pref = preferredTrimmed, !pref.isEmpty {
+                candidateExt = pref
+            } else {
+                candidateExt = fallbackExtension(forMIMEType: mimeType)?
+                    .trimmingCharacters(in: trimSet)
+                    .lowercased()
+            }
+            if let ext = candidateExt,
+               !ext.isEmpty,
+               ext.count <= 10,
+               ext != "bin",
+               ext.unicodeScalars.allSatisfy({ ($0.value >= 97 && $0.value <= 122) || ($0.value >= 48 && $0.value <= 57) }) {
+                return "\(base).\(ext)"
+            }
+        }
+        return base
+    }
+
+    static func isAttachmentContentDisposition(_ rawHeader: String?) -> Bool {
+        guard let trimmed = rawHeader?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty else {
+            return false
+        }
+        return trimmed == "attachment"
+            || trimmed.hasPrefix("attachment;")
+            || trimmed.hasPrefix("attachment ")
+            || trimmed.hasPrefix("attachment\t")
+    }
+
     static func isPrivateOrLocalHost(_ rawHost: String) -> Bool {
         var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if host.hasPrefix("[") && host.hasSuffix("]") {
@@ -717,6 +810,7 @@ struct SitePolicyOverride: Codable, Equatable {
     var pageZoomPercent: Int? = nil
     var autoLowPowerMode: Bool? = nil
     var appMode: Bool? = nil
+    var universalLinkPolicy: String? = nil
 
     var isDefault: Bool {
         uaMode == "inherit"
@@ -728,6 +822,7 @@ struct SitePolicyOverride: Codable, Equatable {
             && (pageZoomPercent == nil || pageZoomPercent == 100)
             && (autoLowPowerMode ?? false) == false
             && appMode == nil
+            && universalLinkPolicy == nil
     }
 }
 
@@ -849,6 +944,20 @@ struct TabItem: Identifiable, Codable, Equatable {
     }
 }
 
+enum BackgroundPrivacyShieldMode: String, Codable, CaseIterable {
+    case incognitoOnly = "incognito_only"
+    case always = "always"
+    case off = "off"
+
+    var displayName: String {
+        switch self {
+        case .incognitoOnly: return "仅无痕空间"
+        case .always: return "全部空间"
+        case .off: return "关闭"
+        }
+    }
+}
+
 struct BrowserConfig: Codable {
     static let allowedDehydrateMinutes = [0, 10, 20, 30, 60]
 
@@ -893,6 +1002,10 @@ struct BrowserConfig: Codable {
     var appModeFabEdge: String? = nil
     var appModeFabYRatio: Double? = nil
     var appModeShowTabShortcut: Bool? = nil
+    var incognitoLockEnabled: Bool? = nil
+    var incognitoThumbnailPrivacyEnabled: Bool? = nil
+    var backgroundPrivacyShieldMode: String? = nil
+    var universalLinkPolicy: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case addressBarPosition
@@ -934,6 +1047,10 @@ struct BrowserConfig: Codable {
         case appModeFabEdge
         case appModeFabYRatio
         case appModeShowTabShortcut
+        case incognitoLockEnabled
+        case incognitoThumbnailPrivacyEnabled
+        case backgroundPrivacyShieldMode
+        case universalLinkPolicy
     }
 
     init() {}
@@ -979,6 +1096,10 @@ struct BrowserConfig: Codable {
         appModeFabEdge = try? c.decodeIfPresent(String.self, forKey: .appModeFabEdge)
         appModeFabYRatio = try? c.decodeIfPresent(Double.self, forKey: .appModeFabYRatio)
         appModeShowTabShortcut = try? c.decodeIfPresent(Bool.self, forKey: .appModeShowTabShortcut)
+        incognitoLockEnabled = try? c.decodeIfPresent(Bool.self, forKey: .incognitoLockEnabled)
+        incognitoThumbnailPrivacyEnabled = try? c.decodeIfPresent(Bool.self, forKey: .incognitoThumbnailPrivacyEnabled)
+        backgroundPrivacyShieldMode = try? c.decodeIfPresent(String.self, forKey: .backgroundPrivacyShieldMode)
+        universalLinkPolicy = try? c.decodeIfPresent(String.self, forKey: .universalLinkPolicy)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1022,6 +1143,10 @@ struct BrowserConfig: Codable {
         try c.encodeIfPresent(appModeFabEdge, forKey: .appModeFabEdge)
         try c.encodeIfPresent(appModeFabYRatio, forKey: .appModeFabYRatio)
         try c.encodeIfPresent(appModeShowTabShortcut, forKey: .appModeShowTabShortcut)
+        try c.encodeIfPresent(incognitoLockEnabled, forKey: .incognitoLockEnabled)
+        try c.encodeIfPresent(incognitoThumbnailPrivacyEnabled, forKey: .incognitoThumbnailPrivacyEnabled)
+        try c.encodeIfPresent(backgroundPrivacyShieldMode, forKey: .backgroundPrivacyShieldMode)
+        try c.encodeIfPresent(universalLinkPolicy, forKey: .universalLinkPolicy)
     }
 
     var effectiveAppModeFabEdge: String {
@@ -1036,6 +1161,42 @@ struct BrowserConfig: Codable {
     var isAppModeTabShortcutEnabled: Bool {
         get { appModeShowTabShortcut ?? true }
         set { appModeShowTabShortcut = newValue }
+    }
+
+    var isIncognitoLockEnabled: Bool {
+        get { incognitoLockEnabled ?? false }
+        set { incognitoLockEnabled = newValue }
+    }
+
+    var isIncognitoThumbnailPrivacyEnabled: Bool {
+        get { incognitoThumbnailPrivacyEnabled ?? true }
+        set { incognitoThumbnailPrivacyEnabled = newValue }
+    }
+
+    var effectiveBackgroundPrivacyShieldMode: BackgroundPrivacyShieldMode {
+        get {
+            guard let raw = backgroundPrivacyShieldMode,
+                  let parsed = BackgroundPrivacyShieldMode(rawValue: raw) else {
+                return .incognitoOnly
+            }
+            return parsed
+        }
+        set {
+            backgroundPrivacyShieldMode = newValue.rawValue
+        }
+    }
+
+    var effectiveUniversalLinkPolicy: UniversalLinkPolicy {
+        get {
+            guard let raw = universalLinkPolicy,
+                  let parsed = UniversalLinkPolicy(rawValue: raw) else {
+                return .ask
+            }
+            return parsed
+        }
+        set {
+            universalLinkPolicy = newValue.rawValue
+        }
     }
 
     var effectiveSpaces: [SpaceProfile] {

@@ -60,6 +60,40 @@ private final class JSPromptGuard {
     deinit { invoke(nil) }
 }
 
+private final class NavigationPolicyDecisionGuard {
+    private let lock = NSLock()
+    private let preferences: WKWebpagePreferences
+    private var handler: ((WKNavigationActionPolicy, WKWebpagePreferences) -> Void)?
+
+    init(
+        preferences: WKWebpagePreferences,
+        handler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
+    ) {
+        self.preferences = preferences
+        self.handler = handler
+    }
+
+    func invoke(_ policy: WKNavigationActionPolicy) {
+        lock.lock()
+        let block = handler
+        handler = nil
+        lock.unlock()
+        guard let block = block else { return }
+        let prefs = preferences
+        if Thread.isMainThread {
+            block(policy, prefs)
+        } else {
+            DispatchQueue.main.async {
+                block(policy, prefs)
+            }
+        }
+    }
+
+    deinit {
+        invoke(.cancel)
+    }
+}
+
 private final class DownloadDestinationGuard {
     private let lock = NSLock()
     private var isCompleted = false
@@ -345,7 +379,24 @@ extension BrowserViewController:
             // 2. Non-web custom URL schemes (prompt before jumping out to WeChat / Alipay / App Store)
             if !scheme.isEmpty && !["http", "https", "about", "blob", "data", "file", "javascript"].contains(scheme) {
                 decisionHandler(.cancel, preferences)
-                if webView === currentWebView, UIApplication.shared.canOpenURL(url) {
+                let tid = webViews.first(where: { $0.value === webView })?.key
+                let tab = tid.flatMap { id in config.tabs.first(where: { $0.id == id }) }
+                let isIncog = (tab?.isIncognitoSpace == true)
+                let now = ProcessInfo.processInfo.systemUptime
+                if UniversalLinkPolicyEngine.shouldSuppressAutoCustomScheme(
+                    nowUptime: now,
+                    suppressedUntilUptime: tid.flatMap { suppressAutoCustomSchemeUntilByTabId[$0] },
+                    isExplicitUserLinkTap: navigationAction.navigationType == .linkActivated
+                ) {
+                    let rawHost = JBURLHelper.hostKey(webView.url?.absoluteString ?? tab?.urlString)
+                    let logHost = UniversalLinkPolicyEngine.sanitizedLogHost(rawHost, isIncognito: isIncog)
+                    JBLogVerbose("APPLINK", "suppressed_auto_custom_scheme host=\(logHost)")
+                    return
+                }
+                if webView === currentWebView,
+                   presentedViewController == nil,
+                   !PrivacyLockManager.shared.isIncognitoLockOverlayVisible,
+                   UIApplication.shared.canOpenURL(url) {
                     let alert = UIAlertController(
                         title: "允许打开外部应用？",
                         message: "网页请求拉起「\(scheme)://」协议应用",
@@ -357,6 +408,17 @@ extension BrowserViewController:
                     })
                     present(alert, animated: true)
                 }
+                return
+            }
+
+            // 2.5. Standard <a download> / blob: download requests (iOS 14.5+ WKNavigationAction.shouldPerformDownload)
+            if navigationAction.shouldPerformDownload {
+                let tid = webViews.first(where: { $0.value === webView })?.key
+                let tab = tid.flatMap { id in config.tabs.first(where: { $0.id == id }) }
+                let isIncog = (tab?.isIncognitoSpace == true)
+                let logURL = isIncog ? "incognito" : JBLogger.maskURL(url)
+                JBLogVerbose("DOWNLOAD", "Action requested download scheme=\(scheme) url=\(logURL)")
+                decisionHandler(.download, preferences)
                 return
             }
 
@@ -393,36 +455,426 @@ extension BrowserViewController:
             let enforceLockdown = shouldEnforceLockdown(forURL: policyURLStr)
             JBBridgeApplyWebpageLockdownPreference(preferences, enforceLockdown)
 
-            if isMainFrame && isHTTP {
-                JBBridgeApplyWebpageLockdownPreference(webView.configuration.defaultWebpagePreferences, enforceLockdown)
-                webView.configuration.defaultWebpagePreferences.preferredContentMode = preferences.preferredContentMode
-                let desiredUA = WebCompatEngine.customUserAgentString(for: uaMode)
-                if webView.customUserAgent != desiredUA {
-                    webView.customUserAgent = desiredUA
-                }
+            let isNewWindow = (navigationAction.targetFrame == nil)
+
+            if isMainFrame && scheme == "https" {
+                let tid = webViews.first(where: { $0.value === webView })?.key
+                let tab = tid.flatMap { id in config.tabs.first(where: { $0.id == id }) }
+                let isIncog = (tab?.isIncognitoSpace == true)
                 let targetHost = JBURLHelper.hostKey(url.absoluteString)
-                let curHost = JBURLHelper.hostKey(webView.url?.absoluteString)
-                if !targetHost.isEmpty && targetHost != curHost {
-                    injectConfiguredScriptsAndRules(into: webView.configuration.userContentController, forURL: url.absoluteString)
-                }
-                let navKey = "\(ObjectIdentifier(webView).hashValue)|\(JBLogger.maskURL(url))|\(navigationAction.targetFrame == nil ? "new" : "main")"
+                let targetScope = targetHost.isEmpty ? "" : universalLinkScopeDomain(forHost: targetHost)
+                let rawSourceURLStr = JBBridgeNavigationActionSourceURLString(navigationAction) ?? webView.url?.absoluteString
+                let sourceHost = JBURLHelper.hostKey(rawSourceURLStr)
+                let sourceScope = sourceHost.isEmpty ? "" : universalLinkScopeDomain(forHost: sourceHost)
                 let now = ProcessInfo.processInfo.systemUptime
-                if navKey != lastNavLogKey || (now - lastNavLogAt) >= 0.2 {
-                    lastNavLogKey = navKey
-                    lastNavLogAt = now
-                    let targetSuffix = (navigationAction.targetFrame == nil) ? " target=new" : ""
-                    let siteCompatDisabled = (!targetHost.isEmpty && (config.siteOverrides[targetHost]?.webCompatDisabled == true))
-                    let effectiveCompat = config.webCompatEnabled && !siteCompatDisabled
-                    let compatOverrideSuffix = siteCompatDisabled ? " siteCompatDisabled=true" : ""
-                    JBLogVerbose(
-                        "NAV",
-                        "url=\(JBLogger.maskURL(url)) ua=\(uaMode.rawValue) lockdown=\(enforceLockdown) compat=\(effectiveCompat)\(compatOverrideSuffix) exp=\(config.unlockExperimentalWebKit)\(targetSuffix)"
-                    )
+
+                if let tid = tid,
+                   let stayScope = tabWebStayScopeDomainByTabId[tid],
+                   !targetScope.isEmpty,
+                   stayScope != targetScope {
+                    tabWebStayScopeDomainByTabId.removeValue(forKey: tid)
                 }
+
+                let isOneShotFallback: Bool
+                if let tid = tid, oneShotSkipAppLinkURLByTabId[tid] == url.absoluteString {
+                    oneShotSkipAppLinkURLByTabId.removeValue(forKey: tid)
+                    isOneShotFallback = true
+                } else {
+                    isOneShotFallback = false
+                }
+
+                let recentClick = tid.flatMap { recentUserLinkClickByTabId[$0] }
+                var effectiveSourceScope = sourceScope
+                let isProgrammaticLoad: Bool
+                let navKind: UniversalLinkNavigationKind
+                switch navigationAction.navigationType {
+                case .linkActivated:
+                    if let tid = tid {
+                        programmaticLoadGenByTabId.removeValue(forKey: tid)
+                        recentUserLinkClickByTabId[tid] = (uptime: now, sourceScopeDomain: sourceScope)
+                    }
+                    isProgrammaticLoad = false
+                    navKind = .linkActivated
+                case .reload:
+                    isProgrammaticLoad = false
+                    navKind = .reload
+                case .backForward:
+                    isProgrammaticLoad = false
+                    navKind = .backForward
+                case .formSubmitted, .formResubmitted:
+                    isProgrammaticLoad = false
+                    navKind = .formSubmit
+                case .other:
+                    if let tid = tid,
+                       let progGen = programmaticLoadGenByTabId[tid],
+                       tabLoadGeneration[tid] == progGen {
+                        isProgrammaticLoad = true
+                        navKind = .programmatic
+                    } else if let tid = tid,
+                              webView.backForwardList.currentItem == nil,
+                              popupOpenerTabIds[tid] != nil {
+                        isProgrammaticLoad = false
+                        navKind = .windowOpenPopup
+                    } else if UniversalLinkPolicyEngine.isWithinRecentUserLinkRedirectWindow(
+                        nowUptime: now,
+                        clickUptime: recentClick?.uptime
+                    ) {
+                        isProgrammaticLoad = false
+                        navKind = .redirectAfterUserClick
+                        if let recentSource = recentClick?.sourceScopeDomain, !recentSource.isEmpty {
+                            effectiveSourceScope = recentSource
+                        }
+                    } else {
+                        isProgrammaticLoad = false
+                        navKind = .other
+                    }
+                @unknown default:
+                    isProgrammaticLoad = false
+                    navKind = .other
+                }
+
+                let stayScope = tid.flatMap { tabWebStayScopeDomainByTabId[$0] } ?? ""
+                let siteOverrideRaw = targetHost.isEmpty ? nil : config.siteOverrides[targetHost]?.universalLinkPolicy
+                let navCtx = UniversalLinkNavContext(
+                    isMainFrame: isMainFrame,
+                    schemeLower: scheme,
+                    isOneShotFallbackWebLoad: isOneShotFallback,
+                    isProgrammaticLoad: isProgrammaticLoad,
+                    navKind: navKind,
+                    sourceScopeDomain: effectiveSourceScope,
+                    targetScopeDomain: targetScope,
+                    tabWebStayScopeDomain: stayScope,
+                    globalPolicy: config.effectiveUniversalLinkPolicy,
+                    siteOverrideRaw: siteOverrideRaw,
+                    isCurrentActiveWebView: (webView === currentWebView),
+                    hasPresentedModal: (presentedViewController != nil),
+                    isIncognitoLockOverlayVisible: PrivacyLockManager.shared.isIncognitoLockOverlayVisible
+                )
+                let logHost = UniversalLinkPolicyEngine.sanitizedLogHost(targetHost, isIncognito: isIncog)
+                let decision = UniversalLinkPolicyEngine.evaluateNavigation(navCtx)
+
+                switch decision {
+                case .passThroughOriginalAllow:
+                    applyMainFrameHTTPNavigationContext(
+                        webView: webView,
+                        url: url,
+                        preferences: preferences,
+                        uaMode: uaMode,
+                        enforceLockdown: enforceLockdown,
+                        isNewWindow: isNewWindow
+                    )
+                    decisionHandler(.allow, preferences)
+                    return
+
+                case .allowAppLinkDirectly:
+                    applyMainFrameHTTPNavigationContext(
+                        webView: webView,
+                        url: url,
+                        preferences: preferences,
+                        uaMode: uaMode,
+                        enforceLockdown: enforceLockdown,
+                        isNewWindow: isNewWindow
+                    )
+                    JBLogVerbose("APPLINK", "allow_direct host=\(logHost)")
+                    decisionHandler(.allow, preferences)
+                    return
+
+                case .allowWithoutAppLink(let reason):
+                    if reason == "policy_web_only", let tid = tid {
+                        suppressAutoCustomSchemeUntilByTabId[tid] = now + UniversalLinkPolicyEngine.defaultAutoCustomSchemeSuppressSeconds
+                    }
+                    applyMainFrameHTTPNavigationContext(
+                        webView: webView,
+                        url: url,
+                        preferences: preferences,
+                        uaMode: uaMode,
+                        enforceLockdown: enforceLockdown,
+                        isNewWindow: isNewWindow
+                    )
+                    decisionHandler(JBBridgePolicyAllowWithoutAppLink(), preferences)
+                    return
+
+                case .probeAndPrompt:
+                    let promptKey = tid ?? "wv-\(ObjectIdentifier(webView).hashValue)"
+                    cancelPendingAppLinkPrompt(forTabId: promptKey)
+                    let guardDecision = NavigationPolicyDecisionGuard(
+                        preferences: preferences,
+                        handler: decisionHandler
+                    )
+                    let probeStart = ProcessInfo.processInfo.systemUptime
+                    let spiHint = JBBridgeNavigationActionShouldOpenAppLinks(navigationAction)
+                    var cancelled = false
+                    weak var activeSheet: JBGlassSheetController? = nil
+
+                    pendingAppLinkPromptCancelByTabId[promptKey] = { [weak self] in
+                        cancelled = true
+                        guardDecision.invoke(.cancel)
+                        if let sheet = activeSheet {
+                            if self?.presentedAppLinkSheet === sheet {
+                                self?.presentedAppLinkSheet = nil
+                            }
+                            if sheet.presentingViewController != nil {
+                                sheet.dismiss(animated: false, completion: nil)
+                            }
+                        }
+                    }
+
+                    JBBridgeProbeUniversalLinkApp(url, 300) { [weak self, weak webView] matched, appName, bundleId, detail in
+                        guard !cancelled, let self = self, let webView = webView else {
+                            guardDecision.invoke(.cancel)
+                            return
+                        }
+                        let probeMs = Int(((ProcessInfo.processInfo.systemUptime - probeStart) * 1000.0).rounded())
+                        if !matched {
+                            self.pendingAppLinkPromptCancelByTabId.removeValue(forKey: promptKey)
+                            JBLogVerbose("APPLINK", "probe_miss detail=\(detail) spi=\(spiHint) ms=\(probeMs) host=\(logHost)")
+                            self.applyMainFrameHTTPNavigationContext(
+                                webView: webView,
+                                url: url,
+                                preferences: preferences,
+                                uaMode: uaMode,
+                                enforceLockdown: enforceLockdown,
+                                isNewWindow: isNewWindow
+                            )
+                            guardDecision.invoke(JBBridgePolicyAllowWithoutAppLink())
+                            return
+                        }
+
+                        guard self.currentWebView === webView,
+                              self.presentedViewController == nil,
+                              !PrivacyLockManager.shared.isIncognitoLockOverlayVisible else {
+                            self.pendingAppLinkPromptCancelByTabId.removeValue(forKey: promptKey)
+                            JBLogVerbose("APPLINK", "probe_hit_ui_busy detail=\(detail) spi=\(spiHint) ms=\(probeMs) host=\(logHost)")
+                            self.applyMainFrameHTTPNavigationContext(
+                                webView: webView,
+                                url: url,
+                                preferences: preferences,
+                                uaMode: uaMode,
+                                enforceLockdown: enforceLockdown,
+                                isNewWindow: isNewWindow
+                            )
+                            guardDecision.invoke(JBBridgePolicyAllowWithoutAppLink())
+                            return
+                        }
+
+                        JBLogVerbose("APPLINK", "probe_hit detail=\(detail) spi=\(spiHint) ms=\(probeMs) host=\(logHost)")
+                        self.view.endEditing(true)
+
+                        let openInAppAction: () -> Void = { [weak self, weak webView] in
+                            guard !cancelled, let self = self, let webView = webView else { return }
+                            self.pendingAppLinkPromptCancelByTabId.removeValue(forKey: promptKey)
+                            if self.presentedAppLinkSheet === activeSheet {
+                                self.presentedAppLinkSheet = nil
+                            }
+                            guardDecision.invoke(.cancel)
+                            let reclaimZombie = UniversalLinkPolicyEngine.shouldReclaimZombiePopupTab(
+                                hasCommittedBackForwardItem: webView.backForwardList.currentItem != nil,
+                                hasPopupOpener: tid.flatMap { self.popupOpenerTabIds[$0] } != nil
+                            )
+                            if reclaimZombie, let tid = tid {
+                                self.closeTab(id: tid)
+                            }
+                            self.openUniversalLinkInExternalApp(
+                                url,
+                                preferredBundleId: bundleId,
+                                fallbackTabId: reclaimZombie ? nil : tid,
+                                fallbackWebView: reclaimZombie ? nil : webView,
+                                isIncognito: isIncog,
+                                logHost: logHost
+                            )
+                        }
+
+                        let stayInWebAction: () -> Void = { [weak self, weak webView] in
+                            guard !cancelled, let self = self, let webView = webView else { return }
+                            self.pendingAppLinkPromptCancelByTabId.removeValue(forKey: promptKey)
+                            if self.presentedAppLinkSheet === activeSheet {
+                                self.presentedAppLinkSheet = nil
+                            }
+                            if let tid = tid {
+                                if !targetScope.isEmpty {
+                                    self.tabWebStayScopeDomainByTabId[tid] = targetScope
+                                }
+                                self.suppressAutoCustomSchemeUntilByTabId[tid] = ProcessInfo.processInfo.systemUptime
+                                    + UniversalLinkPolicyEngine.defaultAutoCustomSchemeSuppressSeconds
+                                self.recentUserLinkClickByTabId.removeValue(forKey: tid)
+                            }
+                            self.applyMainFrameHTTPNavigationContext(
+                                webView: webView,
+                                url: url,
+                                preferences: preferences,
+                                uaMode: uaMode,
+                                enforceLockdown: enforceLockdown,
+                                isNewWindow: isNewWindow
+                            )
+                            guardDecision.invoke(JBBridgePolicyAllowWithoutAppLink())
+                        }
+
+                        let cancelAction: () -> Void = { [weak self, weak webView] in
+                            guard !cancelled else { return }
+                            self?.pendingAppLinkPromptCancelByTabId.removeValue(forKey: promptKey)
+                            if let self = self, self.presentedAppLinkSheet === activeSheet {
+                                self.presentedAppLinkSheet = nil
+                            }
+                            guardDecision.invoke(.cancel)
+                            if let self = self,
+                               let webView = webView,
+                               let tid = tid,
+                               UniversalLinkPolicyEngine.shouldReclaimZombiePopupTab(
+                                   hasCommittedBackForwardItem: webView.backForwardList.currentItem != nil,
+                                   hasPopupOpener: self.popupOpenerTabIds[tid] != nil
+                               ) {
+                                self.closeTab(id: tid)
+                            }
+                        }
+
+                        let primaryRows: [JBGlassRowItem] = [
+                            JBGlassRowItem(
+                                symbol: "arrow.up.forward.app.fill",
+                                tint: .systemBlue,
+                                title: "在「\(appName)」中打开"
+                            ) {
+                                openInAppAction()
+                            },
+                            JBGlassRowItem(
+                                symbol: "safari.fill",
+                                tint: .systemTeal,
+                                title: "继续在网页中打开"
+                            ) {
+                                stayInWebAction()
+                            }
+                        ]
+
+                        var sections: [[JBGlassRowItem]] = [primaryRows]
+                        if !isIncog
+                            && UniversalLinkPolicyEngine.canPersistSiteOverride(isIncognito: isIncog)
+                            && !targetHost.isEmpty {
+                            let rememberRows: [JBGlassRowItem] = [
+                                JBGlassRowItem(
+                                    symbol: "globe",
+                                    tint: .systemGreen,
+                                    title: "此网站始终网页打开"
+                                ) { [weak self] in
+                                    self?.setSiteUniversalLinkPolicy(host: targetHost, overrideValue: .web)
+                                    stayInWebAction()
+                                },
+                                JBGlassRowItem(
+                                    symbol: "checkmark.circle.fill",
+                                    tint: .systemOrange,
+                                    title: "此网站始终打开 App"
+                                ) { [weak self] in
+                                    self?.setSiteUniversalLinkPolicy(host: targetHost, overrideValue: .app)
+                                    openInAppAction()
+                                }
+                            ]
+                            sections.append(rememberRows)
+                        }
+
+                        let subtitle = isIncog
+                            ? "\(targetHost) · 跳出后将自动锁定无痕空间"
+                            : targetHost
+
+                        let sheet = JBGlassSheetController(
+                            icon: .symbol(name: "arrow.up.forward.app.fill", top: .systemBlue, bottom: .systemIndigo),
+                            title: "是否打开「\(appName)」？",
+                            subtitle: subtitle,
+                            sections: sections,
+                            onCancel: cancelAction
+                        )
+                        activeSheet = sheet
+                        self.presentedAppLinkSheet = sheet
+                        self.present(sheet, animated: false)
+                    }
+                    return
+                }
+            }
+
+            if isMainFrame && isHTTP {
+                applyMainFrameHTTPNavigationContext(
+                    webView: webView,
+                    url: url,
+                    preferences: preferences,
+                    uaMode: uaMode,
+                    enforceLockdown: enforceLockdown,
+                    isNewWindow: isNewWindow
+                )
             }
         }
 
         decisionHandler(.allow, preferences)
+    }
+
+    private func applyMainFrameHTTPNavigationContext(
+        webView: WKWebView,
+        url: URL,
+        preferences: WKWebpagePreferences,
+        uaMode: UAMode,
+        enforceLockdown: Bool,
+        isNewWindow: Bool
+    ) {
+        JBBridgeApplyWebpageLockdownPreference(webView.configuration.defaultWebpagePreferences, enforceLockdown)
+        webView.configuration.defaultWebpagePreferences.preferredContentMode = preferences.preferredContentMode
+        let desiredUA = WebCompatEngine.customUserAgentString(for: uaMode)
+        if webView.customUserAgent != desiredUA {
+            webView.customUserAgent = desiredUA
+        }
+        let targetHost = JBURLHelper.hostKey(url.absoluteString)
+        let curHost = JBURLHelper.hostKey(webView.url?.absoluteString)
+        if !targetHost.isEmpty && targetHost != curHost {
+            injectConfiguredScriptsAndRules(into: webView.configuration.userContentController, forURL: url.absoluteString)
+        }
+        let navKey = "\(ObjectIdentifier(webView).hashValue)|\(JBLogger.maskURL(url))|\(isNewWindow ? "new" : "main")"
+        let now = ProcessInfo.processInfo.systemUptime
+        if navKey != lastNavLogKey || (now - lastNavLogAt) >= 0.2 {
+            lastNavLogKey = navKey
+            lastNavLogAt = now
+            let targetSuffix = isNewWindow ? " target=new" : ""
+            let siteCompatDisabled = (!targetHost.isEmpty && (config.siteOverrides[targetHost]?.webCompatDisabled == true))
+            let effectiveCompat = config.webCompatEnabled && !siteCompatDisabled
+            let compatOverrideSuffix = siteCompatDisabled ? " siteCompatDisabled=true" : ""
+            JBLogVerbose(
+                "NAV",
+                "url=\(JBLogger.maskURL(url)) ua=\(uaMode.rawValue) lockdown=\(enforceLockdown) compat=\(effectiveCompat)\(compatOverrideSuffix) exp=\(config.unlockExperimentalWebKit)\(targetSuffix)"
+            )
+        }
+    }
+
+    func openUniversalLinkInExternalApp(
+        _ url: URL,
+        preferredBundleId: String,
+        fallbackTabId: String?,
+        fallbackWebView: WKWebView?,
+        isIncognito: Bool,
+        logHost: String
+    ) {
+        let safeHost = UniversalLinkPolicyEngine.sanitizedLogHost(logHost, isIncognito: isIncognito)
+        UIApplication.shared.open(url, options: [.universalLinksOnly: true]) { [weak self, weak fallbackWebView] success in
+            if success {
+                JBLog("APPLINK", "opened_app method=uiapp host=\(safeHost)")
+                return
+            }
+            JBBridgeOpenUniversalLinkViaLSAppLink(url, preferredBundleId.isEmpty ? nil : preferredBundleId) { [weak self, weak fallbackWebView] opened in
+                if opened {
+                    JBLog("APPLINK", "opened_app method=lsapplink host=\(safeHost)")
+                    return
+                }
+                JBLog("APPLINK", "open_app_failed_fallback_web host=\(safeHost)")
+                guard let self = self,
+                      let tid = fallbackTabId,
+                      let wv = fallbackWebView,
+                      self.webViews[tid] === wv,
+                      self.config.tabs.contains(where: { $0.id == tid }) else {
+                    return
+                }
+                self.oneShotSkipAppLinkURLByTabId[tid] = url.absoluteString
+                self.performCookieSafeLoad(url, forTabId: tid, on: wv)
+                JBToastBanner.show(
+                    in: self.view,
+                    message: "未能拉起外部应用，已改为网页打开",
+                    symbol: "safari.fill",
+                    tint: .systemOrange
+                )
+            }
+        }
     }
 
     func webView(
@@ -431,8 +883,7 @@ extension BrowserViewController:
         decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
     ) {
         if let http = navigationResponse.response as? HTTPURLResponse,
-           let disp = http.value(forHTTPHeaderField: "Content-Disposition")?.lowercased(),
-           disp.hasPrefix("attachment") {
+           JBURLHelper.isAttachmentContentDisposition(http.value(forHTTPHeaderField: "Content-Disposition")) {
             decisionHandler(.download)
             return
         }
@@ -471,6 +922,11 @@ extension BrowserViewController:
         if tid == currentTab?.id {
             refreshAddressBarState()
         }
+    }
+
+    private func originTab(for download: WKDownload) -> TabItem? {
+        guard let tid = downloadOriginTabIds[ObjectIdentifier(download)] else { return nil }
+        return config.tabs.first(where: { $0.id == tid })
     }
 
     private func cleanupDownloadOnlyWebViewIfNeeded(for download: WKDownload) {
@@ -556,10 +1012,13 @@ extension BrowserViewController:
         completionHandler: @escaping (URL?) -> Void
     ) {
         let destGuard = DownloadDestinationGuard(completionHandler)
+        let origin = originTab(for: download)
+        let isIncog = (origin?.isIncognitoSpace == true)
         if let rawURL = response.url?.absoluteString, !rawURL.isEmpty {
             let now = ProcessInfo.processInfo.systemUptime
             if let prevAt = recentDownloadPromptAt[rawURL], (now - prevAt) < 2.0 {
-                JBLogVerbose("DOWNLOAD", "Deduplicated rapid duplicate download prompt url=\(JBLogger.maskURL(response.url))")
+                let logURL = isIncog ? "incognito" : JBLogger.maskURL(response.url)
+                JBLogVerbose("DOWNLOAD", "Deduplicated rapid duplicate download prompt url=\(logURL)")
                 destGuard.invoke(nil)
                 cleanupDownloadOnlyWebViewIfNeeded(for: download)
                 return
@@ -569,30 +1028,39 @@ extension BrowserViewController:
             }
             recentDownloadPromptAt[rawURL] = now
         }
-        let rawSuggested = suggestedFilename.trimmingCharacters(in: .whitespacesAndNewlines)
-        let displayFilename: String = {
-            let cleaned = rawSuggested
-                .replacingOccurrences(of: "/", with: "_")
-                .replacingOccurrences(of: ":", with: "_")
-            if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
-                return "download-\(Int(Date().timeIntervalSince1970))"
+        let inferredExt: String? = {
+            guard let rawMIME = response.mimeType?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawMIME.isEmpty else {
+                return nil
             }
-            return cleaned
+            let primaryMIME = rawMIME.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
+                .first
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
+            guard !primaryMIME.isEmpty, primaryMIME != "application/octet-stream" else {
+                return nil
+            }
+            return UTType(mimeType: primaryMIME)?.preferredFilenameExtension
         }()
+        let displayFilename = JBURLHelper.resolvedDownloadFilename(
+            suggestedFilename: suggestedFilename,
+            mimeType: response.mimeType,
+            preferredExtension: inferredExt
+        )
 
         let expectedLength = response.expectedContentLength
         let sizeText = expectedLength > 0
             ? ByteCountFormatter.string(fromByteCount: expectedLength, countStyle: .file)
             : "未知大小"
-        let sourceDomain: String = {
-            if let host = response.url?.host?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty {
-                return host
+        let fallbackHost: String? = {
+            guard let origin = origin else { return nil }
+            let liveHost = JBURLHelper.hostKey(webViews[origin.id]?.url?.absoluteString)
+            if !liveHost.isEmpty {
+                return liveHost
             }
-            if response.url?.isFileURL == true {
-                return "本地文件"
-            }
-            return "未知来源"
+            let savedHost = JBURLHelper.hostKey(origin.urlString)
+            return savedHost.isEmpty ? nil : savedHost
         }()
+        let sourceDomain = JBURLHelper.downloadSourceDomain(for: response.url, fallbackHost: fallbackHost)
 
         enqueueDownloadConfirmation { [weak self] in
             let releaseQueueAfterDismiss: () -> Void = { [weak self] in
@@ -687,9 +1155,10 @@ extension BrowserViewController:
     }
 
     func downloadDidFinish(_ download: WKDownload) {
+        let isIncog = (originTab(for: download)?.isIncognitoSpace == true)
         cleanupDownloadOnlyWebViewIfNeeded(for: download)
         guard let item = DownloadManager.shared.completeDownload(download) else { return }
-        JBLog("DOWNLOAD", "Completed \(item.filename)")
+        JBLog("DOWNLOAD", "Completed \(isIncog ? "<incognito>" : item.filename)")
         if presentedViewController is UIHostingController<HistoryAndDownloadsSheetView> {
             return
         }
@@ -814,16 +1283,18 @@ extension BrowserViewController:
     }
 
     func download(_ download: WKDownload, didFailWithError error: any Error, resumeData: Data?) {
+        let isIncog = (originTab(for: download)?.isIncognitoSpace == true)
         cleanupDownloadOnlyWebViewIfNeeded(for: download)
         let res = DownloadManager.shared.failDownload(download)
         guard let item = res.item else { return }
         try? FileManager.default.removeItem(at: item.destinationURL)
+        let logName = isIncog ? "<incognito>" : item.filename
         let nsErr = error as NSError
         if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
-            JBLog("DOWNLOAD", "Cancelled \(item.filename)")
+            JBLog("DOWNLOAD", "Cancelled \(logName)")
             return
         }
-        JBLog("DOWNLOAD", "Failed \(item.filename): \(error.localizedDescription)")
+        JBLog("DOWNLOAD", "Failed \(logName): \(error.localizedDescription)")
         let toastHost: UIView = (presentedViewController != nil && !(presentedViewController is UIAlertController))
             ? presentedViewController!.view
             : view
@@ -968,6 +1439,7 @@ extension BrowserViewController:
             let tab = config.tabs[idx]
             finishedTabKeepAliveLocked = tab.keepAliveLocked
             crashedReloadOnceSet.remove(tid)
+            recentUserLinkClickByTabId.removeValue(forKey: tid)
             HistoryStore.shared.recordVisit(
                 title: tab.title,
                 urlString: tab.urlString,
@@ -1320,6 +1792,20 @@ setTimeout(function() {
             popupOpenerTabIds[item.id] = openerTabId
         }
         let oldSpaceId = config.activeSpaceId
+        let suppressLockedIncognitoTakeover = (
+            openerSpaceId == SpaceProfile.incognitoID
+            && oldSpaceId != SpaceProfile.incognitoID
+            && PrivacyLockManager.shared.isIncognitoAccessBlockedNow
+        )
+        if suppressLockedIncognitoTakeover {
+            config.tabs.append(item)
+            config.selectedTabIdsBySpace[openerSpaceId] = item.id
+            let childWV = buildWebView(for: item, inheritedConfiguration: configuration)
+            config.save()
+            refreshAddressBarState()
+            JBLog("PRIVACY", "Suppressed silent space switch for locked incognito popup")
+            return childWV
+        }
         if openerSpaceId != oldSpaceId {
             dehydrateLeavingSpaceNonLockedTabs(leavingSpaceId: oldSpaceId, targetSpaceId: openerSpaceId)
         } else {
@@ -1350,7 +1836,24 @@ setTimeout(function() {
         if let targetURL = targetURL,
            !scheme.isEmpty,
            !["http", "https", "about", "blob", "data", "file", "javascript"].contains(scheme) {
-            if webView === currentWebView, UIApplication.shared.canOpenURL(targetURL) {
+            let tid = webViews.first(where: { $0.value === webView })?.key
+            let tab = tid.flatMap { id in config.tabs.first(where: { $0.id == id }) }
+            let isIncog = (tab?.isIncognitoSpace == true)
+            let now = ProcessInfo.processInfo.systemUptime
+            if UniversalLinkPolicyEngine.shouldSuppressAutoCustomScheme(
+                nowUptime: now,
+                suppressedUntilUptime: tid.flatMap { suppressAutoCustomSchemeUntilByTabId[$0] },
+                isExplicitUserLinkTap: navigationAction.navigationType == .linkActivated
+            ) {
+                let rawHost = JBURLHelper.hostKey(webView.url?.absoluteString ?? tab?.urlString)
+                let logHost = UniversalLinkPolicyEngine.sanitizedLogHost(rawHost, isIncognito: isIncog)
+                JBLogVerbose("APPLINK", "suppressed_auto_custom_scheme host=\(logHost)")
+                return nil
+            }
+            if webView === currentWebView,
+               presentedViewController == nil,
+               !PrivacyLockManager.shared.isIncognitoLockOverlayVisible,
+               UIApplication.shared.canOpenURL(targetURL) {
                 let alert = UIAlertController(
                     title: "允许打开外部应用？",
                     message: "网页请求拉起「\(scheme)://」协议应用",
@@ -1503,7 +2006,7 @@ setTimeout(function() {
                         JBToastBanner.show(in: self.view, message: "已在后台新建标签", symbol: "plus.square.on.square")
                     })
                     items.append(UIAction(title: "无痕隐私打开", image: UIImage(systemName: "eye.slash")) { _ in
-                        self?.createNewTab(in: SpaceProfile.incognitoID, urlString: linkURL.absoluteString, selectImmediately: true)
+                        self?.openNewIncognitoTabFromUI(urlString: linkURL.absoluteString, source: "link_context_incognito")
                     })
                     items.append(UIAction(title: "拷贝链接地址", image: UIImage(systemName: "doc.on.doc")) { _ in
                         UIPasteboard.general.string = linkURL.absoluteString

@@ -7,8 +7,8 @@
 	<key>CFBundleName</key><string>JetBrowser</string>
 	<key>CFBundleDisplayName</key><string>JetBrowser</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>0.2.0</string>
-	<key>CFBundleVersion</key><string>72</string>
+	<key>CFBundleShortVersionString</key><string>0.2.1</string>
+	<key>CFBundleVersion</key><string>77</string>
 	<key>JBGitCommit</key><string></string>
 	<key>MinimumOSVersion</key><string>15.0</string>
 	<key>UIDeviceFamily</key>
@@ -102,6 +102,7 @@
 	<key>NSPhotoLibraryAddUsageDescription</key><string>供长按网页图片保存到系统相册使用</string>
 	<key>NSLocationWhenInUseUsageDescription</key><string>供网页地图或本地生活服务获取当前位置使用</string>
 	<key>NSLocalNetworkUsageDescription</key><string>供访问家庭局域网路由、NAS 与自建服务使用</string>
+	<key>NSFaceIDUsageDescription</key><string>用于解锁无痕隐私空间，保护您的私密浏览内容</string>
 	<key>CFBundleIcons</key>
 	<dict>
 		<key>CFBundlePrimaryIcon</key>

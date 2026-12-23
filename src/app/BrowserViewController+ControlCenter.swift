@@ -71,12 +71,24 @@ extension BrowserViewController {
                     BookmarkSyncEngine.shared.deleteNode(id: bm.id)
                     JBToastBanner.show(in: self.view, message: "已移除书签", symbol: "bookmark.slash", tint: .systemOrange)
                 } else {
-                    BookmarkSyncEngine.shared.addOrUpdateBookmark(
+                    if let saved = BookmarkSyncEngine.shared.addOrUpdateBookmark(
                         title: rawTitle.isEmpty ? host : rawTitle,
                         urlString: liveURLStr,
                         isFavorite: true
-                    )
-                    JBToastBanner.show(in: self.view, message: "已加入收藏并排队同步", symbol: "star.fill", tint: .systemOrange)
+                    ) {
+                        let folderPath = BookmarkSyncEngine.shared.folderDisplayPath(forParentId: saved.parentId)
+                        let msg = (saved.parentId == nil) ? "已添加到书签" : "已保存到「\(folderPath)」"
+                        JBToastBanner.show(
+                            in: self.view,
+                            message: msg,
+                            symbol: "star.fill",
+                            tint: .systemOrange,
+                            duration: 3.8,
+                            actionTitle: "修改文件夹"
+                        ) { [weak self] in
+                            self?.presentBookmarkFolderPicker(forBookmarkId: saved.id)
+                        }
+                    }
                 }
             },
             JBGlassTileItem(
@@ -331,7 +343,7 @@ extension BrowserViewController {
                 }
             ]
 
-            let contentAndTranslateGroup: [JBGlassRowItem] = [
+            var contentAndTranslateGroup: [JBGlassRowItem] = [
                 JBGlassRowItem(
                     symbol: "globe",
                     tint: .systemTeal,
@@ -361,6 +373,25 @@ extension BrowserViewController {
                     self?.setSiteAllowPopups(host: host, allow: !siteAllowsPopups)
                 }
             ]
+
+            let isIncog = (self.currentTab?.isIncognitoSpace == true)
+            if !isIncog && isHTTPPage && !host.isEmpty {
+                let siteOverride = self.config.siteOverrides[host]
+                let siteULink = SiteUniversalLinkOverride.fromStorage(siteOverride?.universalLinkPolicy)
+                contentAndTranslateGroup.append(
+                    JBGlassRowItem(
+                        symbol: "arrow.up.forward.app",
+                        tint: .systemIndigo,
+                        title: "此站点跳转 App 策略",
+                        trailingText: siteULink.displayName,
+                        dismissesSheet: false
+                    ) { [weak self] in
+                        guard let self = self else { return }
+                        let current = SiteUniversalLinkOverride.fromStorage(self.config.siteOverrides[host]?.universalLinkPolicy)
+                        self.setSiteUniversalLinkPolicy(host: host, overrideValue: current.nextCycled)
+                    }
+                )
+            }
 
             let lowLevelGroup: [JBGlassRowItem] = [
                 JBGlassRowItem(
@@ -1443,8 +1474,7 @@ extension BrowserViewController: UIContextMenuInteractionDelegate {
                     title: "新建无痕标签页",
                     image: UIImage(systemName: "eye.slash")
                 ) { [weak self] _ in
-                    self?.switchSpace(to: SpaceProfile.incognitoID)
-                    self?.createNewTab(in: SpaceProfile.incognitoID, urlString: "", selectImmediately: true)
+                    self?.openNewIncognitoTabFromUI(source: "bar_context_incognito")
                 }
             ]
             if let cur = currentTab, !cur.isStartPage {

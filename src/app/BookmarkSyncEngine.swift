@@ -60,6 +60,25 @@ struct BookmarkStoreData: Codable {
     var lastHTMLDigest: String = ""
 }
 
+enum BookmarkMoveResult: Equatable {
+    case moved(BookmarkNode)
+    case mergedIntoExisting(BookmarkNode)
+    case unchanged(BookmarkNode)
+    case invalidBookmark
+    case invalidTargetFolder
+}
+
+struct BookmarkFolderOption: Identifiable, Equatable {
+    let folderId: String?
+    let title: String
+    let fullPathDisplay: String
+    let depth: Int
+    let directBookmarkCount: Int
+    let totalDescendantCount: Int
+
+    var id: String { folderId ?? "__ROOT__" }
+}
+
 enum GitHubSyncMode: String, CaseIterable, Codable {
     case gist = "gist"
     case repo = "repo"
@@ -391,14 +410,16 @@ enum BookmarkThreeWayMerger {
         return String(own[..<slash])
     }
 
-    private static func parentPathFromBookmarkKey(_ bKey: String) -> String {
+    static func parentPathFromBookmarkKey(_ bKey: String) -> String {
         let body = String(bKey.dropFirst(2))
         guard let bar = body.firstIndex(of: "|") else { return "" }
         return String(body[..<bar])
     }
 
-    private static func unescapeSegment(_ seg: String) -> String {
+    static func unescapeSegment(_ seg: String) -> String {
         return seg
+            .replacingOccurrences(of: "%7C", with: "|")
+            .replacingOccurrences(of: "%7c", with: "|")
             .replacingOccurrences(of: "%2F", with: "/")
             .replacingOccurrences(of: "%2f", with: "/")
             .replacingOccurrences(of: "%25", with: "%")
@@ -1674,6 +1695,7 @@ final class BookmarkSyncEngine {
         return clean
             .replacingOccurrences(of: "%", with: "%25")
             .replacingOccurrences(of: "/", with: "%2F")
+            .replacingOccurrences(of: "|", with: "%7C")
     }
 
     static func buildFolderPathMap(nodes: [BookmarkNode]) -> [String: String] {
@@ -1755,6 +1777,134 @@ final class BookmarkSyncEngine {
         }
     }
 
+    func node(byId id: String) -> BookmarkNode? {
+        store.nodes.first { $0.id == id }
+    }
+
+    func folderDisplayPath(forParentId parentId: String?) -> String {
+        guard let startId = parentId, !startId.isEmpty else { return "根目录" }
+        let byId = Dictionary(store.nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var segments: [String] = []
+        var visited: Set<String> = []
+        var cur: String? = startId
+        var depth = 0
+        while let id = cur, depth < 16, visited.insert(id).inserted {
+            guard let folder = byId[id], folder.kind == .folder else { break }
+            let clean = folder.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            segments.append(clean.isEmpty ? "文件夹" : clean)
+            cur = folder.parentId
+            depth += 1
+        }
+        if segments.isEmpty { return "根目录" }
+        return segments.reversed().joined(separator: " / ")
+    }
+
+    func descendantCounts(ofFolderId folderId: String) -> (folders: Int, bookmarks: Int) {
+        var childrenByParent: [String: [BookmarkNode]] = [:]
+        for n in store.nodes {
+            if let pid = n.parentId, !pid.isEmpty {
+                childrenByParent[pid, default: []].append(n)
+            }
+        }
+        var visitedFolders: Set<String> = [folderId]
+        var queue: [String] = [folderId]
+        var head = 0
+        var folderCount = 0
+        var bookmarkCount = 0
+        while head < queue.count {
+            let cur = queue[head]
+            head += 1
+            guard let kids = childrenByParent[cur] else { continue }
+            for kid in kids {
+                if kid.kind == .folder {
+                    if visitedFolders.insert(kid.id).inserted {
+                        folderCount += 1
+                        queue.append(kid.id)
+                    }
+                } else if !kid.urlString.isEmpty {
+                    bookmarkCount += 1
+                }
+            }
+        }
+        return (folders: folderCount, bookmarks: bookmarkCount)
+    }
+
+    func folderOptionsSnapshot() -> [BookmarkFolderOption] {
+        var foldersByParent: [String: [BookmarkNode]] = [:]
+        var directBookmarksByParent: [String: Int] = [:]
+        var totalBookmarksAll = 0
+
+        for n in store.nodes {
+            let key = (n.parentId?.isEmpty == false) ? n.parentId! : "__ROOT__"
+            if n.kind == .folder {
+                foldersByParent[key, default: []].append(n)
+            } else if !n.urlString.isEmpty {
+                directBookmarksByParent[key, default: 0] += 1
+                totalBookmarksAll += 1
+            }
+        }
+
+        for key in foldersByParent.keys {
+            foldersByParent[key]?.sort {
+                if $0.sortIndex != $1.sortIndex { return $0.sortIndex < $1.sortIndex }
+                if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
+                return $0.id < $1.id
+            }
+        }
+
+        var totalMemo: [String: Int] = [:]
+        var counting: Set<String> = []
+        func totalBookmarksInFolder(_ fid: String, depth: Int) -> Int {
+            if let cached = totalMemo[fid] { return cached }
+            guard depth <= 16, counting.insert(fid).inserted else { return 0 }
+            defer { counting.remove(fid) }
+            var sum = directBookmarksByParent[fid, default: 0]
+            if let subFolders = foldersByParent[fid] {
+                for sf in subFolders {
+                    sum += totalBookmarksInFolder(sf.id, depth: depth + 1)
+                }
+            }
+            totalMemo[fid] = sum
+            return sum
+        }
+
+        let rootDirect = directBookmarksByParent["__ROOT__", default: 0]
+        var result: [BookmarkFolderOption] = [
+            BookmarkFolderOption(
+                folderId: nil,
+                title: "根目录",
+                fullPathDisplay: "根目录",
+                depth: 0,
+                directBookmarkCount: rootDirect,
+                totalDescendantCount: totalBookmarksAll
+            )
+        ]
+
+        var visited: Set<String> = []
+        func dfs(parentKey: String, parentPath: String, depth: Int) {
+            guard depth <= 16, let kids = foldersByParent[parentKey] else { return }
+            for folder in kids {
+                guard visited.insert(folder.id).inserted else { continue }
+                let cleanTitle = folder.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let displayTitle = cleanTitle.isEmpty ? "文件夹" : cleanTitle
+                let fullPath = parentPath.isEmpty ? displayTitle : "\(parentPath) / \(displayTitle)"
+                let direct = directBookmarksByParent[folder.id, default: 0]
+                let total = totalBookmarksInFolder(folder.id, depth: 0)
+                result.append(BookmarkFolderOption(
+                    folderId: folder.id,
+                    title: displayTitle,
+                    fullPathDisplay: fullPath,
+                    depth: depth,
+                    directBookmarkCount: direct,
+                    totalDescendantCount: total
+                ))
+                dfs(parentKey: folder.id, parentPath: fullPath, depth: depth + 1)
+            }
+        }
+        dfs(parentKey: "__ROOT__", parentPath: "", depth: 1)
+        return result
+    }
+
     func search(_ query: String, limit: Int = 8) -> [BookmarkNode] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return Array(allBookmarks.prefix(limit)) }
@@ -1763,6 +1913,28 @@ final class BookmarkSyncEngine {
                 $0.title.lowercased().contains(q) || $0.urlString.lowercased().contains(q)
             }.prefix(limit)
         )
+    }
+
+    func searchBookmarks(_ query: String) -> [BookmarkNode] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let bookmarks = allBookmarks
+        guard !q.isEmpty else { return bookmarks }
+        var pathCache: [String: String] = [:]
+        return bookmarks.filter { bm in
+            if bm.title.lowercased().contains(q) || bm.urlString.lowercased().contains(q) {
+                return true
+            }
+            let cacheKey = bm.parentId ?? "__ROOT__"
+            let pathLower: String
+            if let cached = pathCache[cacheKey] {
+                pathLower = cached
+            } else {
+                let computed = folderDisplayPath(forParentId: bm.parentId).lowercased()
+                pathCache[cacheKey] = computed
+                pathLower = computed
+            }
+            return pathLower.contains(q)
+        }
     }
 
     @discardableResult
@@ -1844,8 +2016,187 @@ final class BookmarkSyncEngine {
         return false
     }
 
+    @discardableResult
+    func moveBookmark(id: String, toParentId targetParentId: String?) -> BookmarkMoveResult {
+        let normalizedTarget: String? = (targetParentId?.isEmpty == true) ? nil : targetParentId
+        guard let idx = store.nodes.firstIndex(where: { $0.id == id && $0.kind == .bookmark }) else {
+            return .invalidBookmark
+        }
+        if let targetId = normalizedTarget {
+            guard store.nodes.contains(where: { $0.id == targetId && $0.kind == .folder }) else {
+                return .invalidTargetFolder
+            }
+        }
+        if store.nodes[idx].parentId == normalizedTarget {
+            return .unchanged(store.nodes[idx])
+        }
+
+        let oldFolderPaths = BookmarkSyncEngine.buildFolderPathMap(nodes: store.nodes)
+        let movingNode = store.nodes[idx]
+        let oldKey = BookmarkSyncEngine.canonicalKey(for: movingNode, folderPaths: oldFolderPaths)
+        let tombAt = Date().timeIntervalSince1970
+        let updatedAt = tombAt + 0.001
+
+        let normURL = movingNode.urlString.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        if let existingIdx = store.nodes.firstIndex(where: {
+            $0.id != id &&
+            $0.kind == .bookmark &&
+            $0.parentId == normalizedTarget &&
+            $0.urlString.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased() == normURL
+        }) {
+            store.nodes[existingIdx].isFavorite = store.nodes[existingIdx].isFavorite || movingNode.isFavorite
+            store.nodes[existingIdx].updatedAt = updatedAt
+            let mergedNode = store.nodes[existingIdx]
+            store.nodes.removeAll { $0.id == id }
+            let movedTombId = "moved:\(id):\(oldKey)"
+            store.tombstones.removeAll { $0.canonicalKey == oldKey }
+            store.tombstones.append(BookmarkTombstone(id: movedTombId, canonicalKey: oldKey, deletedAt: tombAt))
+            clearTombstone(forNode: mergedNode)
+            notifyBookmarksChanged(triggerAutoSync: true)
+            return .mergedIntoExisting(mergedNode)
+        }
+
+        let nextSort = children(of: normalizedTarget).count
+        store.nodes[idx].parentId = normalizedTarget
+        store.nodes[idx].sortIndex = nextSort
+        store.nodes[idx].updatedAt = updatedAt
+        let updated = store.nodes[idx]
+
+        let newFolderPaths = BookmarkSyncEngine.buildFolderPathMap(nodes: store.nodes)
+        let newKey = BookmarkSyncEngine.canonicalKey(for: updated, folderPaths: newFolderPaths)
+        if oldKey != newKey {
+            let movedTombId = "moved:\(id):\(oldKey)"
+            store.tombstones.removeAll { $0.canonicalKey == oldKey }
+            store.tombstones.append(BookmarkTombstone(id: movedTombId, canonicalKey: oldKey, deletedAt: tombAt))
+        }
+        clearTombstone(forNode: updated)
+        notifyBookmarksChanged(triggerAutoSync: true)
+        return .moved(updated)
+    }
+
+    @discardableResult
+    func deleteFolderPromotingChildren(id: String) -> Bool {
+        guard let folder = store.nodes.first(where: { $0.id == id && $0.kind == .folder }) else {
+            return false
+        }
+        let oldFolderPaths = BookmarkSyncEngine.buildFolderPathMap(nodes: store.nodes)
+        let tombAt = Date().timeIntervalSince1970
+        let updatedAt = tombAt + 0.001
+
+        let targetParentId: String?
+        if let pid = folder.parentId, !pid.isEmpty,
+           store.nodes.contains(where: { $0.id == pid && $0.kind == .folder && $0.id != id }) {
+            targetParentId = pid
+        } else {
+            targetParentId = nil
+        }
+
+        let folderOldKey = BookmarkSyncEngine.canonicalKey(for: folder, folderPaths: oldFolderPaths)
+
+        // BFS collect all descendants and snapshot their old canonical keys
+        var childrenByParent: [String: [BookmarkNode]] = [:]
+        for n in store.nodes {
+            if let pid = n.parentId, !pid.isEmpty {
+                childrenByParent[pid, default: []].append(n)
+            }
+        }
+        var oldKeyById: [String: String] = [:]
+        var visited: Set<String> = [id]
+        var queue: [String] = [id]
+        var head = 0
+        while head < queue.count {
+            let cur = queue[head]
+            head += 1
+            guard let kids = childrenByParent[cur] else { continue }
+            for kid in kids {
+                guard visited.insert(kid.id).inserted else { continue }
+                oldKeyById[kid.id] = BookmarkSyncEngine.canonicalKey(for: kid, folderPaths: oldFolderPaths)
+                if kid.kind == .folder {
+                    queue.append(kid.id)
+                }
+            }
+        }
+
+        let directChildren = children(of: id)
+        var nextSort = children(of: targetParentId).count
+        var removedDuplicateIds: Set<String> = []
+        var mergedExistingIds: Set<String> = []
+
+        for child in directChildren {
+            guard let childIdx = store.nodes.firstIndex(where: { $0.id == child.id }) else { continue }
+            if child.kind == .bookmark {
+                let normURL = child.urlString.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+                if let existingIdx = store.nodes.firstIndex(where: {
+                    $0.id != child.id &&
+                    !removedDuplicateIds.contains($0.id) &&
+                    $0.kind == .bookmark &&
+                    $0.parentId == targetParentId &&
+                    $0.urlString.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased() == normURL
+                }) {
+                    store.nodes[existingIdx].isFavorite = store.nodes[existingIdx].isFavorite || child.isFavorite
+                    store.nodes[existingIdx].updatedAt = updatedAt
+                    mergedExistingIds.insert(store.nodes[existingIdx].id)
+                    removedDuplicateIds.insert(child.id)
+                } else {
+                    store.nodes[childIdx].parentId = targetParentId
+                    store.nodes[childIdx].sortIndex = nextSort
+                    nextSort += 1
+                    store.nodes[childIdx].updatedAt = updatedAt
+                }
+            } else {
+                store.nodes[childIdx].parentId = targetParentId
+                store.nodes[childIdx].sortIndex = nextSort
+                nextSort += 1
+                store.nodes[childIdx].updatedAt = updatedAt
+            }
+        }
+
+        store.nodes.removeAll { $0.id == id || removedDuplicateIds.contains($0.id) }
+
+        store.tombstones.removeAll { $0.id == folder.id || $0.canonicalKey == folderOldKey }
+        store.tombstones.append(BookmarkTombstone(id: folder.id, canonicalKey: folderOldKey, deletedAt: tombAt))
+
+        for dupId in removedDuplicateIds {
+            if let oldKey = oldKeyById[dupId] {
+                let movedTombId = "moved:\(dupId):\(oldKey)"
+                store.tombstones.removeAll { $0.canonicalKey == oldKey }
+                store.tombstones.append(BookmarkTombstone(id: movedTombId, canonicalKey: oldKey, deletedAt: tombAt))
+            }
+        }
+
+        let newFolderPaths = BookmarkSyncEngine.buildFolderPathMap(nodes: store.nodes)
+        for i in store.nodes.indices {
+            let nodeId = store.nodes[i].id
+            guard let oldKey = oldKeyById[nodeId] else { continue }
+            let newKey = BookmarkSyncEngine.canonicalKey(for: store.nodes[i], folderPaths: newFolderPaths)
+            if newKey != oldKey {
+                if store.nodes[i].updatedAt < updatedAt {
+                    store.nodes[i].updatedAt = updatedAt
+                }
+                let movedTombId = "moved:\(nodeId):\(oldKey)"
+                store.tombstones.removeAll { $0.canonicalKey == oldKey }
+                store.tombstones.append(BookmarkTombstone(id: movedTombId, canonicalKey: oldKey, deletedAt: tombAt))
+            }
+            clearTombstone(forNode: store.nodes[i])
+        }
+
+        for mergedId in mergedExistingIds {
+            if let mergedNode = store.nodes.first(where: { $0.id == mergedId }) {
+                clearTombstone(forNode: mergedNode)
+            }
+        }
+
+        notifyBookmarksChanged(triggerAutoSync: true)
+        return true
+    }
+
     func updateNode(id: String, title: String, urlString: String?, isFavorite: Bool?, parentId: String?? = nil) {
         guard let idx = store.nodes.firstIndex(where: { $0.id == id }) else { return }
+        let oldFolderPaths = BookmarkSyncEngine.buildFolderPathMap(nodes: store.nodes)
+        let oldKey = BookmarkSyncEngine.canonicalKey(for: store.nodes[idx], folderPaths: oldFolderPaths)
+        let tombAt = Date().timeIntervalSince1970
+        let updatedAt = tombAt + 0.001
+
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanTitle.isEmpty {
             store.nodes[idx].title = cleanTitle
@@ -1860,14 +2211,29 @@ final class BookmarkSyncEngine {
             store.nodes[idx].isFavorite = fav
         }
         if let pWrap = parentId {
-            if store.nodes[idx].kind == .folder, let targetParent = pWrap, isNode(targetParent, equalOrDescendantOf: id) {
-                // Reject moving folder into itself or its descendant (prevent cycle)
+            let normalizedTarget: String? = (pWrap?.isEmpty == true) ? nil : pWrap
+            if let targetParent = normalizedTarget {
+                let targetExists = store.nodes.contains { $0.id == targetParent && $0.kind == .folder }
+                if !targetExists {
+                    // Reject reparenting to missing or non-folder target
+                } else if store.nodes[idx].kind == .folder, isNode(targetParent, equalOrDescendantOf: id) {
+                    // Reject moving folder into itself or its descendant (prevent cycle)
+                } else {
+                    store.nodes[idx].parentId = targetParent
+                }
             } else {
-                store.nodes[idx].parentId = pWrap
+                store.nodes[idx].parentId = nil
             }
         }
-        store.nodes[idx].updatedAt = Date().timeIntervalSince1970
+        store.nodes[idx].updatedAt = updatedAt
         let updated = store.nodes[idx]
+        let newFolderPaths = BookmarkSyncEngine.buildFolderPathMap(nodes: store.nodes)
+        let newKey = BookmarkSyncEngine.canonicalKey(for: updated, folderPaths: newFolderPaths)
+        if oldKey != newKey {
+            let movedTombId = "moved:\(updated.id):\(oldKey)"
+            store.tombstones.removeAll { $0.canonicalKey == oldKey }
+            store.tombstones.append(BookmarkTombstone(id: movedTombId, canonicalKey: oldKey, deletedAt: tombAt))
+        }
         clearTombstone(forNode: updated)
         notifyBookmarksChanged(triggerAutoSync: true)
     }

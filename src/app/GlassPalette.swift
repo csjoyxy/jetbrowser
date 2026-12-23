@@ -211,14 +211,78 @@ final class JBSquircleAvatarView: UIView {
 
 // MARK: - JetWeb Specular Spring Glass Toast Banner
 
+@objc private final class JBToastHandle: NSObject {
+    weak var hostView: UIView?
+    weak var wrap: UIView?
+    var action: (() -> Void)?
+    var dismissWorkItem: DispatchWorkItem?
+    private var didInvokeAction = false
+    private var didDismiss = false
+
+    init(hostView: UIView, wrap: UIView, action: (() -> Void)?) {
+        self.hostView = hostView
+        self.wrap = wrap
+        self.action = action
+    }
+
+    @objc func handleActionTap() {
+        guard !didInvokeAction && !didDismiss else { return }
+        didInvokeAction = true
+        let cb = action
+        action = nil
+        dismiss(animated: true, duration: 0.16)
+        cb?()
+    }
+
+    func dismiss(animated: Bool, duration: TimeInterval = 0.22) {
+        guard !didDismiss else { return }
+        didDismiss = true
+        dismissWorkItem?.cancel()
+        dismissWorkItem = nil
+        action = nil
+        if let host = hostView, JBToastBanner.activeHandles.object(forKey: host) === self {
+            JBToastBanner.activeHandles.removeObject(forKey: host)
+        }
+        guard let wrap = wrap else { return }
+        self.wrap = nil
+        if animated {
+            wrap.isUserInteractionEnabled = false
+            UIView.animate(withDuration: duration, delay: 0, options: [.curveEaseIn]) {
+                wrap.alpha = 0
+                wrap.transform = CGAffineTransform(translationX: 0, y: -12)
+            } completion: { _ in
+                wrap.removeFromSuperview()
+            }
+        } else {
+            wrap.layer.removeAllAnimations()
+            wrap.removeFromSuperview()
+        }
+    }
+}
+
 enum JBToastBanner {
+    fileprivate static let activeHandles = NSMapTable<UIView, JBToastHandle>.weakToStrongObjects()
+
+    static func dismissActive(in hostView: UIView, animated: Bool = false) {
+        if let existing = activeHandles.object(forKey: hostView) {
+            existing.dismiss(animated: animated)
+        }
+    }
+
     static func show(
         in hostView: UIView,
         message: String,
         symbol: String = "checkmark.circle.fill",
         tint: UIColor = .systemBlue,
-        duration: TimeInterval = 2.3
+        duration: TimeInterval = 2.3,
+        actionTitle: String? = nil,
+        action: (() -> Void)? = nil
     ) {
+        dismissActive(in: hostView, animated: false)
+
+        let cleanActionTitle = actionTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasAction = !(cleanActionTitle?.isEmpty ?? true) && (action != nil)
+
         let wrap = UIView()
         wrap.translatesAutoresizingMaskIntoConstraints = false
         wrap.layer.shadowColor = UIColor.black.cgColor
@@ -227,7 +291,7 @@ enum JBToastBanner {
         wrap.layer.shadowOffset = CGSize(width: 0, height: 5)
         wrap.alpha = 0
         wrap.transform = CGAffineTransform(translationX: 0, y: -16)
-        wrap.isUserInteractionEnabled = false
+        wrap.isUserInteractionEnabled = hasAction
 
         let isDark = (hostView.traitCollection.userInterfaceStyle == .dark)
         let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
@@ -237,16 +301,20 @@ enum JBToastBanner {
         blur.clipsToBounds = true
         blur.layer.borderWidth = 1.0 / UIScreen.main.scale
         blur.layer.borderColor = UIColor.white.withAlphaComponent(isDark ? 0.20 : 0.75).cgColor
+        blur.isUserInteractionEnabled = hasAction
         wrap.addSubview(blur)
+
+        let roleFg = JBGlassPalette.foreground(for: JBGlassPalette.role(for: tint))
 
         let icon = UIImageView(image: UIImage(
             systemName: symbol,
             withConfiguration: UIImage.SymbolConfiguration(pointSize: 13.5, weight: .bold)
         ))
-        icon.tintColor = JBGlassPalette.foreground(for: JBGlassPalette.role(for: tint))
+        icon.tintColor = roleFg
         icon.contentMode = .scaleAspectFit
         icon.setContentHuggingPriority(.required, for: .horizontal)
         icon.setContentCompressionResistancePriority(.required, for: .horizontal)
+        icon.isUserInteractionEnabled = false
         icon.translatesAutoresizingMaskIntoConstraints = false
 
         let lbl = UILabel()
@@ -254,7 +322,11 @@ enum JBToastBanner {
         lbl.font = .systemFont(ofSize: 12.5, weight: .semibold)
         lbl.textColor = .label
         lbl.numberOfLines = 2
+        lbl.isUserInteractionEnabled = false
         lbl.translatesAutoresizingMaskIntoConstraints = false
+        if hasAction {
+            lbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        }
 
         let stack = UIStackView(arrangedSubviews: [icon, lbl])
         stack.axis = .horizontal
@@ -263,6 +335,37 @@ enum JBToastBanner {
         stack.translatesAutoresizingMaskIntoConstraints = false
         blur.contentView.addSubview(stack)
         hostView.addSubview(wrap)
+
+        let handle = JBToastHandle(hostView: hostView, wrap: wrap, action: hasAction ? action : nil)
+        activeHandles.setObject(handle, forKey: hostView)
+
+        if hasAction, let titleText = cleanActionTitle {
+            let divider = UIView()
+            divider.translatesAutoresizingMaskIntoConstraints = false
+            divider.backgroundColor = UIColor.separator.withAlphaComponent(isDark ? 0.55 : 0.45)
+            divider.isUserInteractionEnabled = false
+            divider.setContentHuggingPriority(.required, for: .horizontal)
+            divider.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+            let btn = UIButton(type: .system)
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            btn.setTitle(titleText, for: .normal)
+            btn.setTitleColor(roleFg, for: .normal)
+            btn.tintColor = roleFg
+            btn.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .bold)
+            btn.setContentHuggingPriority(.required, for: .horizontal)
+            btn.setContentCompressionResistancePriority(.required, for: .horizontal)
+            btn.addTarget(handle, action: #selector(JBToastHandle.handleActionTap), for: .touchUpInside)
+
+            stack.addArrangedSubview(divider)
+            stack.addArrangedSubview(btn)
+
+            NSLayoutConstraint.activate([
+                divider.widthAnchor.constraint(equalToConstant: 1.0 / UIScreen.main.scale),
+                divider.heightAnchor.constraint(equalToConstant: 16),
+                btn.heightAnchor.constraint(greaterThanOrEqualToConstant: 28)
+            ])
+        }
 
         NSLayoutConstraint.activate([
             wrap.topAnchor.constraint(equalTo: hostView.safeAreaLayoutGuide.topAnchor, constant: 8),
@@ -286,17 +389,17 @@ enum JBToastBanner {
             delay: 0,
             usingSpringWithDamping: 0.84,
             initialSpringVelocity: 0.5,
-            options: [.curveEaseOut]
+            options: [.curveEaseOut, .allowUserInteraction]
         ) {
             wrap.alpha = 1
             wrap.transform = .identity
         }
-        UIView.animate(withDuration: 0.22, delay: max(0.5, duration), options: [.curveEaseIn]) {
-            wrap.alpha = 0
-            wrap.transform = CGAffineTransform(translationX: 0, y: -12)
-        } completion: { _ in
-            wrap.removeFromSuperview()
+
+        let workItem = DispatchWorkItem { [weak handle] in
+            handle?.dismiss(animated: true)
         }
+        handle.dismissWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.5, duration), execute: workItem)
     }
 }
 
@@ -735,6 +838,7 @@ final class JBGlassSheetController: UIViewController {
     private let primarySectionsProvider: (() -> [[JBGlassRowItem]])?
     private let secondaryPage: JBGlassSecondaryPage?
     private let showsBackOnSecondary: Bool
+    private let onCancel: (() -> Void)?
 
     private var isShowingSecondary: Bool
 
@@ -759,7 +863,8 @@ final class JBGlassSheetController: UIViewController {
         primaryChipsProvider: (() -> [JBGlassChipItem])? = nil,
         primarySectionsProvider: (() -> [[JBGlassRowItem]])? = nil,
         secondaryPage: JBGlassSecondaryPage? = nil,
-        startAtSecondary: Bool = false
+        startAtSecondary: Bool = false,
+        onCancel: (() -> Void)? = nil
     ) {
         self.headerIcon = icon
         self.sheetTitle = title
@@ -774,6 +879,7 @@ final class JBGlassSheetController: UIViewController {
         let openSecondary = startAtSecondary && (secondaryPage != nil)
         self.isShowingSecondary = openSecondary
         self.showsBackOnSecondary = !openSecondary
+        self.onCancel = onCancel
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .overFullScreen
         modalTransitionStyle = .crossDissolve
@@ -1272,7 +1378,7 @@ final class JBGlassSheetController: UIViewController {
         case .ended, .cancelled:
             let vy = pan.velocity(in: view).y
             if dy > 105 || vy > 850 {
-                dismissAndInvoke(nil)
+                dismissAndInvoke(onCancel)
             } else {
                 UIView.animate(
                     withDuration: 0.24,
@@ -1291,7 +1397,7 @@ final class JBGlassSheetController: UIViewController {
     }
 
     @objc private func dismissTapped() {
-        dismissAndInvoke(nil)
+        dismissAndInvoke(onCancel)
     }
 
     private func dismissAndInvoke(_ action: (() -> Void)?) {

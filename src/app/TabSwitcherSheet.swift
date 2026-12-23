@@ -211,8 +211,15 @@ final class TabCardCell: UICollectionViewCell, UIGestureRecognizerDelegate {
     private let quickDehydrateButton = UIButton(type: .system)
     private var statusBlurMaxTrailingToQuickDehydrate: NSLayoutConstraint!
 
+    private static let defaultPreviewBackgroundColor = UIColor { tc in
+        tc.userInterfaceStyle == .dark
+            ? UIColor(red: 0.08, green: 0.095, blue: 0.135, alpha: 1.0)
+            : UIColor(red: 0.935, green: 0.948, blue: 0.975, alpha: 1.0)
+    }
+
     private var lastIsSelected = false
     private var lastIsIncognito = false
+    private var isIncognitoPreviewMasked = false
     private var isPinnedCard = false
     private var isDismissingBySwipe = false
     private var swipePanRecognizer: UIPanGestureRecognizer!
@@ -300,11 +307,7 @@ final class TabCardCell: UICollectionViewCell, UIGestureRecognizerDelegate {
 
         previewViewport.translatesAutoresizingMaskIntoConstraints = false
         previewViewport.clipsToBounds = true
-        previewViewport.backgroundColor = UIColor { tc in
-            tc.userInterfaceStyle == .dark
-                ? UIColor(red: 0.08, green: 0.095, blue: 0.135, alpha: 1.0)
-                : UIColor(red: 0.935, green: 0.948, blue: 0.975, alpha: 1.0)
-        }
+        previewViewport.backgroundColor = Self.defaultPreviewBackgroundColor
         cardView.addSubview(previewViewport)
 
         previewImageView.translatesAutoresizingMaskIntoConstraints = false
@@ -463,7 +466,9 @@ final class TabCardCell: UICollectionViewCell, UIGestureRecognizerDelegate {
         super.prepareForReuse()
         representedTabId = ""
         lastIsDimmedPreview = false
+        isIncognitoPreviewMasked = false
         isDismissingBySwipe = false
+        previewViewport.backgroundColor = Self.defaultPreviewBackgroundColor
         previewImageView.image = nil
         previewImageView.isHidden = true
         placeholderStack.isHidden = false
@@ -482,13 +487,22 @@ final class TabCardCell: UICollectionViewCell, UIGestureRecognizerDelegate {
         }
     }
 
-    func configure(tab: TabItem, isSelected: Bool, isLiveLoaded: Bool, memoryMB: Int?, snapshot: UIImage?) {
+    func configure(
+        tab: TabItem,
+        isSelected: Bool,
+        isLiveLoaded: Bool,
+        memoryMB: Int?,
+        snapshot: UIImage?,
+        maskIncognitoPreview: Bool = false
+    ) {
         self.representedTabId = tab.id
         self.lastIsSelected = isSelected
         self.lastIsIncognito = tab.isIncognitoSpace
         self.isPinnedCard = tab.isPinned
         self.lastIsDimmedPreview = (tab.isHibernated || !isLiveLoaded)
         self.isDismissingBySwipe = false
+        let shouldMaskIncognito = maskIncognitoPreview && tab.isIncognitoSpace && !tab.isStartPage
+        self.isIncognitoPreviewMasked = shouldMaskIncognito
         shadowContainer.transform = .identity
         shadowContainer.alpha = 1.0
 
@@ -521,8 +535,18 @@ final class TabCardCell: UICollectionViewCell, UIGestureRecognizerDelegate {
             quickDehydrateButton.isHidden = true
         } else {
             miniAvatar.configureWithTitle(displayTitle, seedKey: domain, fontSize: 10)
-            placeholderAvatar.configureWithTitle(displayTitle, seedKey: domain, fontSize: 18)
-            placeholderDomainLabel.text = domain
+            if shouldMaskIncognito {
+                placeholderAvatar.configureWithSymbol(
+                    "eye.slash.fill",
+                    topColor: UIColor.systemPurple,
+                    bottomColor: UIColor(red: 0.42, green: 0.24, blue: 0.78, alpha: 1.0),
+                    pointSize: 18
+                )
+                placeholderDomainLabel.text = domain.isEmpty ? "无痕隐私标签" : domain
+            } else {
+                placeholderAvatar.configureWithTitle(displayTitle, seedKey: domain, fontSize: 18)
+                placeholderDomainLabel.text = domain
+            }
             if tab.isHibernated || !isLiveLoaded {
                 statusDot.backgroundColor = .systemOrange
                 statusLabel.text = "待机 · 0 MB"
@@ -539,13 +563,19 @@ final class TabCardCell: UICollectionViewCell, UIGestureRecognizerDelegate {
         }
         statusBlurMaxTrailingToQuickDehydrate.isActive = !quickDehydrateButton.isHidden
 
-        applyPreviewSnapshot(snapshot, isStartPage: tab.isStartPage, isDimmed: lastIsDimmedPreview)
+        if shouldMaskIncognito {
+            previewViewport.backgroundColor = UIColor.systemPurple.withAlphaComponent(0.10)
+            applyPreviewSnapshot(nil, isStartPage: false, isDimmed: lastIsDimmedPreview)
+        } else {
+            previewViewport.backgroundColor = Self.defaultPreviewBackgroundColor
+            applyPreviewSnapshot(snapshot, isStartPage: tab.isStartPage, isDimmed: lastIsDimmedPreview)
+        }
 
         updateCardBorderAndShadow()
     }
 
     func applyAsyncSnapshot(_ snapshot: UIImage?, forTabId tabId: String) {
-        guard representedTabId == tabId, let snap = snapshot, snap.size.width > 1 else { return }
+        guard !isIncognitoPreviewMasked, representedTabId == tabId, let snap = snapshot, snap.size.width > 1 else { return }
         applyPreviewSnapshot(snap, isStartPage: false, isDimmed: lastIsDimmedPreview)
     }
 
@@ -983,8 +1013,10 @@ final class TabSwitcherSheet: UIViewController,
     var snapshotProvider: ((TabItem) -> UIImage?)?
     var asyncSnapshotLoader: ((TabItem, @escaping (UIImage?) -> Void) -> Void)?
     var sourceViewportProvider: (() -> (frameInWindow: CGRect, snapshotView: UIView?))?
+    var incognitoThumbnailPrivacyProvider: (() -> Bool)?
 
     var onSwitchSpace: ((String) -> Void)?
+    var onRequestSpaceSwitch: ((String, @escaping (Bool) -> Void) -> Void)?
     var onSelectTab: ((TabItem) -> Void)?
     var onCloseTab: ((String) -> Void)?
     var onTogglePinTab: ((String) -> Void)?
@@ -996,12 +1028,13 @@ final class TabSwitcherSheet: UIViewController,
     var onWipeIncognitoSpace: (() -> Void)?
     var onCreateNewTabInSpace: ((String) -> Void)?
     var onCloneTabToSpace: ((TabItem, String) -> Void)?
+    var onRequestCloneTabToSpace: ((TabItem, String, @escaping (Bool) -> Void) -> Void)?
     var onCreateCustomSpace: ((String) -> SpaceProfile?)?
     var onRenameCustomSpace: ((String, String) -> SpaceProfile?)?
     var onDeleteCustomSpace: ((String) -> Bool)?
 
     private var spaces: [SpaceProfile]
-    private var activeSpaceId: String
+    private(set) var activeSpaceId: String
     private var activeSpace: SpaceProfile {
         spaces.first(where: { $0.id == activeSpaceId }) ?? spaces.first ?? SpaceProfile.standardDefault()
     }
@@ -1545,17 +1578,37 @@ final class TabSwitcherSheet: UIViewController,
         collectionView?.reloadData()
     }
 
+    func forceSwitchToSpace(_ spaceId: String) {
+        let resolvedId = spaces.contains(where: { $0.id == spaceId })
+            ? spaceId
+            : (spaces.first?.id ?? SpaceProfile.standardID)
+        activeSpaceId = resolvedId
+        reloadSpaceTabs()
+        zoomTargetTabId = selectedTabIdProvider?(activeSpaceId)
+        scrollActiveSpacePillIntoView(animated: false)
+    }
+
     private func handleSelectSpacePill(_ space: SpaceProfile) {
         guard space.id != activeSpaceId else {
             scrollActiveSpacePillIntoView(animated: true)
             return
         }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        activeSpaceId = space.id
-        onSwitchSpace?(activeSpaceId)
-        reloadSpaceTabs()
-        zoomTargetTabId = selectedTabIdProvider?(activeSpaceId)
-        scrollActiveSpacePillIntoView(animated: true)
+        if let onRequestSpaceSwitch = onRequestSpaceSwitch {
+            onRequestSpaceSwitch(space.id) { [weak self] granted in
+                guard let self = self, granted else { return }
+                self.activeSpaceId = space.id
+                self.reloadSpaceTabs()
+                self.zoomTargetTabId = self.selectedTabIdProvider?(self.activeSpaceId)
+                self.scrollActiveSpacePillIntoView(animated: true)
+            }
+        } else {
+            activeSpaceId = space.id
+            onSwitchSpace?(activeSpaceId)
+            reloadSpaceTabs()
+            zoomTargetTabId = selectedTabIdProvider?(activeSpaceId)
+            scrollActiveSpacePillIntoView(animated: true)
+        }
     }
 
     @objc private func addSpacePillTapped() {
@@ -1734,9 +1787,17 @@ final class TabSwitcherSheet: UIViewController,
         let selId = selectedTabIdProvider?(activeSpaceId)
         let isLive = spaceLiveTabIds.contains(tab.id)
         let memMB = isLive ? spaceMemoryMBByTabId[tab.id] : nil
-        let snap = snapshotProvider?(tab)
-        cell.configure(tab: tab, isSelected: tab.id == selId, isLiveLoaded: isLive, memoryMB: memMB, snapshot: snap)
-        if snap == nil && !tab.isStartPage {
+        let maskIncog = (incognitoThumbnailPrivacyProvider?() ?? true) && tab.isIncognitoSpace && !tab.isStartPage
+        let snap = maskIncog ? nil : snapshotProvider?(tab)
+        cell.configure(
+            tab: tab,
+            isSelected: tab.id == selId,
+            isLiveLoaded: isLive,
+            memoryMB: memMB,
+            snapshot: snap,
+            maskIncognitoPreview: maskIncog
+        )
+        if snap == nil && !tab.isStartPage && !maskIncog {
             let targetTabId = tab.id
             asyncSnapshotLoader?(tab) { [weak cell] decoded in
                 cell?.applyAsyncSnapshot(decoded, forTabId: targetTabId)
@@ -1810,10 +1871,19 @@ final class TabSwitcherSheet: UIViewController,
             if !tab.isStartPage {
                 let otherSpaces = (self?.spaces ?? SpaceProfile.defaultSpaces()).filter { $0.id != tab.spaceId }
                 let spaceSubActions = otherSpaces.map { targetSpace in
-                    UIAction(title: "在「\(targetSpace.displayName)」打开", image: UIImage(systemName: targetSpace.symbolName)) { _ in
-                        self?.onCloneTabToSpace?(tab, targetSpace.id)
-                        self?.zoomTargetTabId = self?.selectedTabIdProvider?(targetSpace.id)
-                        self?.dismiss(animated: true)
+                    UIAction(title: "在「\(targetSpace.displayName)」打开", image: UIImage(systemName: targetSpace.symbolName)) { [weak self] _ in
+                        guard let self = self else { return }
+                        if let onRequestCloneTabToSpace = self.onRequestCloneTabToSpace {
+                            onRequestCloneTabToSpace(tab, targetSpace.id) { [weak self] granted in
+                                guard let self = self, granted else { return }
+                                self.zoomTargetTabId = self.selectedTabIdProvider?(targetSpace.id)
+                                self.dismiss(animated: true)
+                            }
+                        } else {
+                            self.onCloneTabToSpace?(tab, targetSpace.id)
+                            self.zoomTargetTabId = self.selectedTabIdProvider?(targetSpace.id)
+                            self.dismiss(animated: true)
+                        }
                     }
                 }
                 actions.append(UIMenu(title: "跨空间分身打开", image: UIImage(systemName: "person.2"), children: spaceSubActions))

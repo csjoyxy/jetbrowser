@@ -71,12 +71,24 @@ extension BrowserViewController {
                     BookmarkSyncEngine.shared.deleteNode(id: bm.id)
                     JBToastBanner.show(in: self.view, message: "已移除书签", symbol: "bookmark.slash", tint: .systemOrange)
                 } else {
-                    BookmarkSyncEngine.shared.addOrUpdateBookmark(
+                    if let saved = BookmarkSyncEngine.shared.addOrUpdateBookmark(
                         title: rawTitle.isEmpty ? host : rawTitle,
                         urlString: liveURLStr,
                         isFavorite: true
-                    )
-                    JBToastBanner.show(in: self.view, message: "已加入收藏并排队同步", symbol: "star.fill", tint: .systemOrange)
+                    ) {
+                        let folderPath = BookmarkSyncEngine.shared.folderDisplayPath(forParentId: saved.parentId)
+                        let msg = (saved.parentId == nil) ? "已添加到书签" : "已保存到「\(folderPath)」"
+                        JBToastBanner.show(
+                            in: self.view,
+                            message: msg,
+                            symbol: "star.fill",
+                            tint: .systemOrange,
+                            duration: 3.8,
+                            actionTitle: "修改文件夹"
+                        ) { [weak self] in
+                            self?.presentBookmarkFolderPicker(forBookmarkId: saved.id)
+                        }
+                    }
                 }
             },
             JBGlassTileItem(

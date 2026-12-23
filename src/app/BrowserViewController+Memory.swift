@@ -1595,10 +1595,12 @@ extension BrowserViewController {
     }
 
     @objc private func handleWillResignActive() {
+        JBToastBanner.dismissActive(in: view, animated: false)
         PrivacyLockManager.shared.handleWillResignActive()
     }
 
     @objc private func handleDidEnterBackground() {
+        JBToastBanner.dismissActive(in: view, animated: false)
         cancelAllPendingAppLinkPrompts()
         PrivacyLockManager.shared.handleDidEnterBackground()
         guard !isInBackgroundFreeze else { return }

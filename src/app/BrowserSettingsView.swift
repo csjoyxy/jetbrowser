@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 
@@ -1580,6 +1581,259 @@ private struct DiagnosticLogDetailView: View {
 
 // MARK: - 2. Bookmark Manager & GitHub / Floccus / Safari Sync Hub
 
+struct BookmarkFolderPickerView: View {
+    let bookmarkId: String
+    var onMoved: (String) -> Void
+    var onDismiss: () -> Void
+
+    @State private var folderOptions: [BookmarkFolderOption] = []
+    @State private var currentBookmark: BookmarkNode? = nil
+    @State private var searchText: String = ""
+    @State private var errorMessage: String = ""
+    @State private var showCreateFolder: Bool = false
+    @State private var newFolderTitle: String = ""
+    @State private var newFolderParentKey: String = ""
+
+    private var trimmedSearch: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isSearching: Bool {
+        !trimmedSearch.isEmpty
+    }
+
+    private var filteredOptions: [BookmarkFolderOption] {
+        guard isSearching else { return folderOptions }
+        let q = trimmedSearch.lowercased()
+        return folderOptions.filter {
+            $0.title.lowercased().contains(q) || $0.fullPathDisplay.lowercased().contains(q)
+        }
+    }
+
+    private var currentParentId: String? {
+        currentBookmark?.parentId
+    }
+
+    var body: some View {
+        NavigationView {
+            List {
+                Section(header: Text("当前书签")) {
+                    if let bm = currentBookmark {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(bm.title)
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .foregroundColor(.primary)
+                                .lineLimit(2)
+                            Text(JBURLHelper.displayDomain(bm.urlString))
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                            Label(
+                                "当前位置：\(BookmarkSyncEngine.shared.folderDisplayPath(forParentId: bm.parentId))",
+                                systemImage: "folder"
+                            )
+                            .font(.system(size: 12))
+                            .foregroundColor(.blue)
+                            .lineLimit(2)
+                        }
+                        .padding(.vertical, 2)
+                    } else {
+                        Text("该书签已不存在")
+                            .font(.system(size: 13.5))
+                            .foregroundColor(.orange)
+                    }
+                }
+
+                if !errorMessage.isEmpty {
+                    Section {
+                        Text(errorMessage)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.red)
+                    }
+                }
+
+                Section {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundColor(.secondary)
+                        TextField("搜索文件夹…", text: $searchText)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                        if !searchText.isEmpty {
+                            Button(action: { searchText = "" }) {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundColor(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                Section {
+                    if !showCreateFolder {
+                        Button(action: {
+                            errorMessage = ""
+                            showCreateFolder = true
+                        }) {
+                            Label("新建文件夹并移入", systemImage: "folder.badge.plus")
+                                .font(.system(size: 14.5, weight: .medium))
+                        }
+                    } else {
+                        TextField("新文件夹名称", text: $newFolderTitle)
+                        Picker("父目录", selection: $newFolderParentKey) {
+                            Text("根目录").tag("")
+                            ForEach(folderOptions.filter { $0.folderId != nil }) { opt in
+                                Text(opt.fullPathDisplay).tag(opt.folderId ?? "")
+                            }
+                        }
+                        HStack {
+                            Button("创建并移入") {
+                                createFolderAndMove()
+                            }
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .disabled(newFolderTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            Spacer()
+                            Button("取消") {
+                                newFolderTitle = ""
+                                showCreateFolder = false
+                            }
+                            .foregroundColor(.secondary)
+                        }
+                    }
+                }
+
+                Section(
+                    header: Text(
+                        isSearching
+                            ? "匹配文件夹（\(filteredOptions.count)）"
+                            : "选择目标文件夹（\(folderOptions.count)）"
+                    )
+                ) {
+                    if filteredOptions.isEmpty {
+                        Text("未找到匹配的文件夹")
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(filteredOptions) { opt in
+                            let isCurrent = (opt.folderId == currentParentId)
+                            let indent: CGFloat = isSearching ? 0 : CGFloat(min(max(0, opt.depth - 1), 5)) * 16
+                            let parentSubtitle = isSearching ? parentPathDisplay(for: opt) : ""
+                            Button(action: { selectFolder(opt) }) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: opt.folderId == nil ? "tray.full.fill" : "folder.fill")
+                                        .foregroundColor(opt.folderId == nil ? .indigo : .blue)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(opt.title)
+                                            .font(.system(size: 14.5, weight: isCurrent ? .semibold : .regular))
+                                            .foregroundColor(.primary)
+                                            .lineLimit(1)
+                                        if !parentSubtitle.isEmpty {
+                                            Text(parentSubtitle)
+                                                .font(.system(size: 11.5))
+                                                .foregroundColor(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Spacer()
+                                    Text("\(opt.folderId == nil ? opt.directBookmarkCount : opt.totalDescendantCount)")
+                                        .font(.system(size: 12))
+                                        .foregroundColor(.secondary)
+                                    if isCurrent {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundColor(.blue)
+                                    }
+                                }
+                                .padding(.leading, indent)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("选择存放文件夹")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("取消", action: onDismiss)
+                }
+            }
+            .onAppear {
+                reloadOptions()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .jbBookmarksDidChange)) { _ in
+                reloadOptions()
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    private func parentPathDisplay(for opt: BookmarkFolderOption) -> String {
+        guard opt.folderId != nil else { return "" }
+        if opt.depth <= 1 { return "根目录" }
+        let parts = opt.fullPathDisplay.components(separatedBy: " / ")
+        if parts.count <= 1 { return "根目录" }
+        return parts.dropLast().joined(separator: " / ")
+    }
+
+    private func reloadOptions() {
+        let engine = BookmarkSyncEngine.shared
+        currentBookmark = engine.node(byId: bookmarkId).flatMap { $0.kind == .bookmark ? $0 : nil }
+        let opts = engine.folderOptionsSnapshot()
+        folderOptions = opts
+        if !newFolderParentKey.isEmpty && !opts.contains(where: { $0.folderId == newFolderParentKey }) {
+            newFolderParentKey = ""
+        }
+    }
+
+    private func selectFolder(_ opt: BookmarkFolderOption) {
+        errorMessage = ""
+        let res = BookmarkSyncEngine.shared.moveBookmark(id: bookmarkId, toParentId: opt.folderId)
+        switch res {
+        case .moved, .mergedIntoExisting:
+            onMoved(opt.title)
+        case .unchanged:
+            onDismiss()
+        case .invalidBookmark:
+            reloadOptions()
+            errorMessage = "该书签已不存在，无法移动"
+        case .invalidTargetFolder:
+            reloadOptions()
+            errorMessage = "目标文件夹已不存在，已刷新列表，请重新选择"
+        }
+    }
+
+    private func createFolderAndMove() {
+        let trimmed = newFolderTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorMessage = "请输入文件夹名称"
+            return
+        }
+        errorMessage = ""
+        let parentId: String? = newFolderParentKey.isEmpty ? nil : newFolderParentKey
+        if let pid = parentId,
+           BookmarkSyncEngine.shared.node(byId: pid)?.kind != .folder {
+            reloadOptions()
+            errorMessage = "所选父目录已不存在，已刷新列表，请重新选择"
+            return
+        }
+        let created = BookmarkSyncEngine.shared.createFolder(title: trimmed, parentId: parentId)
+        let res = BookmarkSyncEngine.shared.moveBookmark(id: bookmarkId, toParentId: created.id)
+        switch res {
+        case .moved, .mergedIntoExisting:
+            newFolderTitle = ""
+            showCreateFolder = false
+            onMoved(created.title)
+        case .unchanged:
+            onDismiss()
+        case .invalidBookmark:
+            reloadOptions()
+            errorMessage = "文件夹已创建，但原书签已不存在"
+        case .invalidTargetFolder:
+            reloadOptions()
+            errorMessage = "移动失败，请重新选择目标文件夹"
+        }
+    }
+}
+
 struct BookmarkHubSheetView: View {
     var onOpenURL: (String) -> Void
     var onRequestImportLocalFile: () -> Void
@@ -1589,6 +1843,12 @@ struct BookmarkHubSheetView: View {
     @State private var currentFolderId: String? = nil
     @State private var folderTrail: [(id: String?, title: String)] = [(nil, "根目录")]
     @State private var items: [BookmarkNode] = []
+    @State private var searchQuery: String = ""
+    @State private var searchResults: [BookmarkNode] = []
+    @State private var movingBookmark: BookmarkNode? = nil
+    @State private var folderPendingDelete: BookmarkNode? = nil
+    @State private var showDeleteFolderConfirm: Bool = false
+
     @State private var syncSettings: GitHubSyncSettings = BookmarkSyncEngine.shared.syncSettings
     @State private var isSyncing: Bool = BookmarkSyncEngine.shared.isSyncing
     @State private var keychainNotice: String = ""
@@ -1603,6 +1863,14 @@ struct BookmarkHubSheetView: View {
     @State private var showAddFolder = false
     @State private var newFolderTitle = ""
 
+    private var trimmedSearchQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isSearchingBookmarks: Bool {
+        !trimmedSearchQuery.isEmpty
+    }
+
     var body: some View {
         NavigationView {
             List {
@@ -1614,73 +1882,86 @@ struct BookmarkHubSheetView: View {
                     }
                 }
 
-                Section(header: Text("当前路径：\(folderTrail.map { $0.title }.joined(separator: " / "))")) {
-                    if folderTrail.count > 1 {
-                        Button(action: popFolder) {
-                            Label("返回上一级文件夹", systemImage: "arrow.turn.up.left")
+                Section {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundColor(.secondary)
+                        TextField("搜索书签（标题 / 网址 / 文件夹）", text: $searchQuery)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                        if !searchQuery.isEmpty {
+                            Button(action: { searchQuery = "" }) {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundColor(.secondary)
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
+                }
 
-                    if items.isEmpty {
-                        Text("此目录暂无书签")
-                            .foregroundColor(.secondary)
-                    } else {
-                        ForEach(items) { node in
-                            if node.kind == .folder {
-                                Button(action: { enterFolder(node) }) {
-                                    HStack {
-                                        Image(systemName: "folder.fill").foregroundColor(.blue)
-                                        Text(node.title).foregroundColor(.primary)
-                                        Spacer()
-                                        Image(systemName: "chevron.right").font(.system(size: 12)).foregroundColor(.secondary)
-                                    }
-                                }
-                            } else {
-                                HStack {
-                                    Button(action: {
-                                        onOpenURL(node.urlString)
-                                    }) {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(node.title)
-                                                .font(.system(size: 14.5, weight: .semibold))
-                                                .foregroundColor(.primary)
-                                            Text(node.urlString)
-                                                .font(.system(size: 11.5))
+                if isSearchingBookmarks {
+                    Section(header: Text("搜索结果（\(searchResults.count)）")) {
+                        if searchResults.isEmpty {
+                            Text("未找到匹配的书签")
+                                .foregroundColor(.secondary)
+                        } else {
+                            ForEach(searchResults) { node in
+                                bookmarkRow(node, showPathBadge: true)
+                            }
+                        }
+                    }
+                } else {
+                    Section(header: Text("当前路径：\(folderTrail.map { $0.title }.joined(separator: " / "))")) {
+                        if folderTrail.count > 1 {
+                            Button(action: popFolder) {
+                                Label("返回上一级文件夹", systemImage: "arrow.turn.up.left")
+                            }
+                        }
+
+                        if items.isEmpty {
+                            Text("此目录暂无书签")
+                                .foregroundColor(.secondary)
+                        } else {
+                            ForEach(items) { node in
+                                if node.kind == .folder {
+                                    let counts = BookmarkSyncEngine.shared.descendantCounts(ofFolderId: node.id)
+                                    let itemCount = counts.bookmarks + counts.folders
+                                    Button(action: { enterFolder(node) }) {
+                                        HStack {
+                                            Image(systemName: "folder.fill").foregroundColor(.blue)
+                                            Text(node.title).foregroundColor(.primary)
+                                            Spacer()
+                                            Text("\(itemCount)")
+                                                .font(.system(size: 12))
                                                 .foregroundColor(.secondary)
-                                                .lineLimit(1)
+                                            Image(systemName: "chevron.right").font(.system(size: 12)).foregroundColor(.secondary)
                                         }
                                     }
-                                    .buttonStyle(.plain)
-                                    Spacer()
-                                    Button(action: {
-                                        BookmarkSyncEngine.shared.toggleFavorite(id: node.id)
-                                        refreshList()
-                                    }) {
-                                        Image(systemName: node.isFavorite ? "star.fill" : "star")
-                                            .foregroundColor(node.isFavorite ? .orange : .secondary)
+                                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                        Button {
+                                            handleFolderDeleteTap(node)
+                                        } label: {
+                                            Label("删除", systemImage: "trash")
+                                        }
+                                        .tint(.red)
                                     }
-                                    .buttonStyle(.plain)
+                                } else {
+                                    bookmarkRow(node, showPathBadge: false)
                                 }
                             }
                         }
-                        .onDelete { offsets in
-                            for idx in offsets {
-                                BookmarkSyncEngine.shared.deleteNode(id: items[idx].id)
-                            }
-                            refreshList()
-                        }
-                    }
 
-                    HStack(spacing: 16) {
-                        Button(action: { showAddBookmark = true }) {
-                            Label("新增书签", systemImage: "plus.circle.fill")
+                        HStack(spacing: 16) {
+                            Button(action: { showAddBookmark = true }) {
+                                Label("新增书签", systemImage: "plus.circle.fill")
+                            }
+                            .buttonStyle(.borderless)
+                            Spacer()
+                            Button(action: { showAddFolder = true }) {
+                                Label("新建文件夹", systemImage: "folder.badge.plus")
+                            }
+                            .buttonStyle(.borderless)
                         }
-                        .buttonStyle(.borderless)
-                        Spacer()
-                        Button(action: { showAddFolder = true }) {
-                            Label("新建文件夹", systemImage: "folder.badge.plus")
-                        }
-                        .buttonStyle(.borderless)
                     }
                 }
 
@@ -1829,13 +2110,177 @@ struct BookmarkHubSheetView: View {
             .onAppear {
                 refreshList()
             }
+            .onChange(of: searchQuery) { _ in
+                refreshSearchResults()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .jbBookmarksDidChange)) { _ in
+                refreshList()
+            }
         }
         .navigationViewStyle(.stack)
+        .sheet(item: $movingBookmark) { bm in
+            BookmarkFolderPickerView(
+                bookmarkId: bm.id,
+                onMoved: { targetName in
+                    movingBookmark = nil
+                    bannerMessage = "已移动到「\(targetName)」"
+                    refreshList()
+                },
+                onDismiss: {
+                    movingBookmark = nil
+                }
+            )
+        }
+        .confirmationDialog(
+            folderPendingDelete.map { "删除文件夹「\($0.title)」" } ?? "删除文件夹",
+            isPresented: $showDeleteFolderConfirm,
+            titleVisibility: .visible,
+            presenting: folderPendingDelete
+        ) { folder in
+            let parentDisplay = BookmarkSyncEngine.shared.folderDisplayPath(forParentId: folder.parentId)
+            Button("仅删文件夹（内容移回\(parentDisplay)）") {
+                BookmarkSyncEngine.shared.deleteFolderPromotingChildren(id: folder.id)
+                folderPendingDelete = nil
+                bannerMessage = "已删除文件夹「\(folder.title)」，内容已移回\(parentDisplay)"
+                refreshList()
+            }
+            Button("连同内部全部书签一并删除", role: .destructive) {
+                BookmarkSyncEngine.shared.deleteNode(id: folder.id)
+                folderPendingDelete = nil
+                bannerMessage = "已删除文件夹「\(folder.title)」及内部全部内容"
+                refreshList()
+            }
+            Button("取消", role: .cancel) {
+                folderPendingDelete = nil
+            }
+        } message: { folder in
+            let counts = BookmarkSyncEngine.shared.descendantCounts(ofFolderId: folder.id)
+            if counts.folders > 0 {
+                Text("该文件夹内包含 \(counts.folders) 个子文件夹和 \(counts.bookmarks) 条书签。")
+            } else {
+                Text("该文件夹内包含 \(counts.bookmarks) 条书签。")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func bookmarkRow(_ node: BookmarkNode, showPathBadge: Bool) -> some View {
+        HStack(spacing: 10) {
+            Button(action: {
+                onOpenURL(node.urlString)
+            }) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(node.title)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                    Text(node.urlString)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                    if showPathBadge {
+                        Text("📁 \(BookmarkSyncEngine.shared.folderDisplayPath(forParentId: node.parentId))")
+                            .font(.system(size: 11))
+                            .foregroundColor(.blue)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            Spacer()
+            Button(action: {
+                movingBookmark = node
+            }) {
+                Image(systemName: "folder")
+                    .foregroundColor(.blue)
+            }
+            .buttonStyle(.plain)
+            Button(action: {
+                BookmarkSyncEngine.shared.toggleFavorite(id: node.id)
+                refreshList()
+            }) {
+                Image(systemName: node.isFavorite ? "star.fill" : "star")
+                    .foregroundColor(node.isFavorite ? .orange : .secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .contextMenu {
+            Button {
+                movingBookmark = node
+            } label: {
+                Label("移动到文件夹", systemImage: "folder.fill")
+            }
+            Button {
+                BookmarkSyncEngine.shared.toggleFavorite(id: node.id)
+                refreshList()
+            } label: {
+                Label(
+                    node.isFavorite ? "取消个人收藏" : "加入个人收藏",
+                    systemImage: node.isFavorite ? "star.slash" : "star.fill"
+                )
+            }
+            Button(role: .destructive) {
+                BookmarkSyncEngine.shared.deleteNode(id: node.id)
+                refreshList()
+            } label: {
+                Label("删除书签", systemImage: "trash")
+            }
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button {
+                BookmarkSyncEngine.shared.deleteNode(id: node.id)
+                refreshList()
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+            .tint(.red)
+            Button {
+                movingBookmark = node
+            } label: {
+                Label("移动", systemImage: "folder.fill")
+            }
+            .tint(.blue)
+        }
+    }
+
+    private func handleFolderDeleteTap(_ folder: BookmarkNode) {
+        let counts = BookmarkSyncEngine.shared.descendantCounts(ofFolderId: folder.id)
+        if counts.folders == 0 && counts.bookmarks == 0 {
+            BookmarkSyncEngine.shared.deleteNode(id: folder.id)
+            refreshList()
+        } else {
+            folderPendingDelete = folder
+            showDeleteFolderConfirm = true
+        }
+    }
+
+    private func reconcileFolderTrail() {
+        var validTrail: [(id: String?, title: String)] = [(nil, "根目录")]
+        for entry in folderTrail.dropFirst() {
+            guard let fid = entry.id,
+                  let live = BookmarkSyncEngine.shared.node(byId: fid),
+                  live.kind == .folder else {
+                break
+            }
+            validTrail.append((live.id, live.title))
+        }
+        folderTrail = validTrail
+        currentFolderId = validTrail.last?.id ?? nil
+    }
+
+    private func refreshSearchResults() {
+        if isSearchingBookmarks {
+            searchResults = BookmarkSyncEngine.shared.searchBookmarks(trimmedSearchQuery)
+        } else {
+            searchResults = []
+        }
     }
 
     private func refreshList() {
         BookmarkSyncEngine.shared.retryPendingTokenOperationsIfNeeded()
+        reconcileFolderTrail()
         items = BookmarkSyncEngine.shared.children(of: currentFolderId)
+        refreshSearchResults()
         syncSettings = BookmarkSyncEngine.shared.syncSettings
         isSyncing = BookmarkSyncEngine.shared.isSyncing
         updateKeychainNotice()

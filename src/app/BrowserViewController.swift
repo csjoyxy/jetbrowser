@@ -2011,6 +2011,7 @@ final class BrowserViewController: UIViewController,
         autoSelectTabId: String? = nil,
         keepHibernatedStandby: Bool = true
     ) {
+        JBToastBanner.dismissActive(in: view, animated: false)
         cancelAllPendingAppLinkPrompts()
         let resolvedTarget = config.resolvedSpace(for: targetSpaceId).id
         let leavingSpaceId = config.activeSpaceId
@@ -2626,6 +2627,7 @@ final class BrowserViewController: UIViewController,
     // MARK: - Rendering Active Tab & Navigation
 
     func renderActiveTab(keepHibernatedStandby: Bool = false) {
+        JBToastBanner.dismissActive(in: view, animated: false)
         cancelPendingPostLoadHeavyTrim()
         resetKeyboardZoomTracking()
         resetRotationZoomTracking()
@@ -3662,6 +3664,13 @@ final class BrowserViewController: UIViewController,
                 }
             },
             JBGlassRowItem(
+                symbol: "folder.fill",
+                tint: .systemBlue,
+                title: "移动到文件夹"
+            ) { [weak self] in
+                self?.presentBookmarkFolderPicker(forBookmarkId: node.id)
+            },
+            JBGlassRowItem(
                 symbol: "trash.fill",
                 tint: .systemRed,
                 title: "删除此书签",
@@ -3678,6 +3687,32 @@ final class BrowserViewController: UIViewController,
             sections: [openRows, manageRows]
         )
         present(sheet, animated: false)
+    }
+
+    func presentBookmarkFolderPicker(forBookmarkId bookmarkId: String) {
+        guard presentedViewController == nil, !PrivacyLockManager.shared.isIncognitoLockOverlayVisible else { return }
+        guard let node = BookmarkSyncEngine.shared.node(byId: bookmarkId), node.kind == .bookmark else {
+            JBToastBanner.show(in: view, message: "该书签已不存在", symbol: "exclamationmark.triangle.fill", tint: .systemOrange)
+            return
+        }
+        let hostVC = UIHostingController(rootView: BookmarkFolderPickerView(
+            bookmarkId: bookmarkId,
+            onMoved: { [weak self] targetName in
+                self?.dismiss(animated: true) {
+                    guard let self = self else { return }
+                    JBToastBanner.show(
+                        in: self.view,
+                        message: "已移动到「\(targetName)」",
+                        symbol: "folder.fill",
+                        tint: .systemBlue
+                    )
+                }
+            },
+            onDismiss: { [weak self] in
+                self?.dismiss(animated: true)
+            }
+        ))
+        present(hostVC, animated: true)
     }
 
     func presentBookmarkHub() {

@@ -93,4 +93,19 @@ FOUNDATION_EXPORT void JBBridgeSetDefaultBrowser(
 FOUNDATION_EXPORT BOOL JBSetLowPowerModeEnabled(BOOL enabled);
 FOUNDATION_EXPORT BOOL JBSetLowPowerModeEnabledWithDetail(BOOL enabled, NSString * _Nullable * _Nullable outDetail);
 
+// Universal Link Policy & LaunchServices AppLink Bridge
+FOUNDATION_EXPORT WKNavigationActionPolicy JBBridgePolicyAllowWithoutAppLink(void);
+// Returns 1 (YES), 0 (NO), or -1 (unavailable) for WKNavigationAction._shouldOpenAppLinks diagnostic check.
+FOUNDATION_EXPORT NSInteger JBBridgeNavigationActionShouldOpenAppLinks(WKNavigationAction * _Nullable action);
+FOUNDATION_EXPORT void JBBridgeProbeUniversalLinkApp(
+    NSURL *url,
+    NSInteger timeoutMs,
+    void (^completion)(BOOL matched, NSString *appName, NSString *bundleId, NSString *detail)
+);
+FOUNDATION_EXPORT void JBBridgeOpenUniversalLinkViaLSAppLink(
+    NSURL *url,
+    NSString * _Nullable preferredBundleId,
+    void (^completion)(BOOL opened)
+);
+
 NS_ASSUME_NONNULL_END

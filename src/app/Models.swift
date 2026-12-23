@@ -717,6 +717,7 @@ struct SitePolicyOverride: Codable, Equatable {
     var pageZoomPercent: Int? = nil
     var autoLowPowerMode: Bool? = nil
     var appMode: Bool? = nil
+    var universalLinkPolicy: String? = nil
 
     var isDefault: Bool {
         uaMode == "inherit"
@@ -728,6 +729,7 @@ struct SitePolicyOverride: Codable, Equatable {
             && (pageZoomPercent == nil || pageZoomPercent == 100)
             && (autoLowPowerMode ?? false) == false
             && appMode == nil
+            && universalLinkPolicy == nil
     }
 }
 
@@ -910,6 +912,7 @@ struct BrowserConfig: Codable {
     var incognitoLockEnabled: Bool? = nil
     var incognitoThumbnailPrivacyEnabled: Bool? = nil
     var backgroundPrivacyShieldMode: String? = nil
+    var universalLinkPolicy: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case addressBarPosition
@@ -954,6 +957,7 @@ struct BrowserConfig: Codable {
         case incognitoLockEnabled
         case incognitoThumbnailPrivacyEnabled
         case backgroundPrivacyShieldMode
+        case universalLinkPolicy
     }
 
     init() {}
@@ -1002,6 +1006,7 @@ struct BrowserConfig: Codable {
         incognitoLockEnabled = try? c.decodeIfPresent(Bool.self, forKey: .incognitoLockEnabled)
         incognitoThumbnailPrivacyEnabled = try? c.decodeIfPresent(Bool.self, forKey: .incognitoThumbnailPrivacyEnabled)
         backgroundPrivacyShieldMode = try? c.decodeIfPresent(String.self, forKey: .backgroundPrivacyShieldMode)
+        universalLinkPolicy = try? c.decodeIfPresent(String.self, forKey: .universalLinkPolicy)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1048,6 +1053,7 @@ struct BrowserConfig: Codable {
         try c.encodeIfPresent(incognitoLockEnabled, forKey: .incognitoLockEnabled)
         try c.encodeIfPresent(incognitoThumbnailPrivacyEnabled, forKey: .incognitoThumbnailPrivacyEnabled)
         try c.encodeIfPresent(backgroundPrivacyShieldMode, forKey: .backgroundPrivacyShieldMode)
+        try c.encodeIfPresent(universalLinkPolicy, forKey: .universalLinkPolicy)
     }
 
     var effectiveAppModeFabEdge: String {
@@ -1084,6 +1090,19 @@ struct BrowserConfig: Codable {
         }
         set {
             backgroundPrivacyShieldMode = newValue.rawValue
+        }
+    }
+
+    var effectiveUniversalLinkPolicy: UniversalLinkPolicy {
+        get {
+            guard let raw = universalLinkPolicy,
+                  let parsed = UniversalLinkPolicy(rawValue: raw) else {
+                return .ask
+            }
+            return parsed
+        }
+        set {
+            universalLinkPolicy = newValue.rawValue
         }
     }
 

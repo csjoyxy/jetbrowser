@@ -58,6 +58,7 @@ jobs:
             app/Logger.swift \
             app/Models.swift \
             app/PrivacyLockManager.swift \
+            app/UniversalLinkPolicyEngine.swift \
             app/DownloadManager.swift \
             app/WebCompatEngine.swift \
             app/PageTranslationEngine.swift \

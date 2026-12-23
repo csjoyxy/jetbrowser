@@ -2536,3 +2536,318 @@ BOOL JBSetLowPowerModeEnabled(BOOL enabled) {
     return JBSetLowPowerModeEnabledWithDetail(enabled, NULL);
 }
 
+// MARK: - Universal Link Policy & LaunchServices AppLink Bridge
+
+WKNavigationActionPolicy JBBridgePolicyAllowWithoutAppLink(void) {
+    // Corresponds to WebKit private _WKNavigationActionPolicyAllowWithoutTryingAppLink (rawValue = 3)
+    return (WKNavigationActionPolicy)(WKNavigationActionPolicyAllow + 2);
+}
+
+NSInteger JBBridgeNavigationActionShouldOpenAppLinks(WKNavigationAction *action) {
+    if (!action) {
+        return -1;
+    }
+    @try {
+        SEL sel = NSSelectorFromString(@"_shouldOpenAppLinks");
+        if ([action respondsToSelector:sel]) {
+            BOOL shouldOpen = ((BOOL (*)(id, SEL))objc_msgSend)(action, sel);
+            return shouldOpen ? 1 : 0;
+        }
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+    return -1;
+}
+
+static BOOL JBExtractThirdPartyAppLinkCandidate(
+    id appLink,
+    NSString *selfBundleId,
+    NSString **outAppName,
+    NSString **outBundleId
+) {
+    if (!appLink) {
+        return NO;
+    }
+
+    @try {
+        SEL enabledSel = NSSelectorFromString(@"isEnabled");
+        if ([appLink respondsToSelector:enabledSel]) {
+            BOOL enabled = ((BOOL (*)(id, SEL))objc_msgSend)(appLink, enabledSel);
+            if (!enabled) {
+                return NO;
+            }
+        }
+
+        id target = nil;
+        SEL recordSel = NSSelectorFromString(@"targetApplicationRecord");
+        if ([appLink respondsToSelector:recordSel]) {
+            target = ((id (*)(id, SEL))objc_msgSend)(appLink, recordSel);
+        }
+        if (!target) {
+            SEL proxySel = NSSelectorFromString(@"targetApplicationProxy");
+            if ([appLink respondsToSelector:proxySel]) {
+                target = ((id (*)(id, SEL))objc_msgSend)(appLink, proxySel);
+            }
+        }
+        if (!target) {
+            return NO;
+        }
+
+        NSString *bundleId = nil;
+        SEL bundleIdSel = NSSelectorFromString(@"bundleIdentifier");
+        if ([target respondsToSelector:bundleIdSel]) {
+            id bidObj = ((id (*)(id, SEL))objc_msgSend)(target, bundleIdSel);
+            if ([bidObj isKindOfClass:[NSString class]]) {
+                bundleId = [(NSString *)bidObj stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            }
+        }
+        if (bundleId.length == 0) {
+            return NO;
+        }
+
+        NSString *lowerBundleId = bundleId.lowercaseString;
+        NSString *lowerSelf = (selfBundleId.length > 0) ? selfBundleId.lowercaseString : @"";
+        if ((lowerSelf.length > 0 && [lowerBundleId isEqualToString:lowerSelf])
+            || [lowerBundleId isEqualToString:@"com.apple.mobilesafari"]) {
+            return NO;
+        }
+
+        SEL browserSel = NSSelectorFromString(@"isWebBrowser");
+        if ([target respondsToSelector:browserSel]) {
+            BOOL isBrowser = ((BOOL (*)(id, SEL))objc_msgSend)(target, browserSel);
+            if (isBrowser) {
+                return NO;
+            }
+        }
+
+        NSString *appName = nil;
+        SEL nameSel = NSSelectorFromString(@"localizedName");
+        if ([target respondsToSelector:nameSel]) {
+            id nameObj = ((id (*)(id, SEL))objc_msgSend)(target, nameSel);
+            if ([nameObj isKindOfClass:[NSString class]]) {
+                NSString *trimmed = [(NSString *)nameObj stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (trimmed.length > 0) {
+                    appName = trimmed;
+                }
+            }
+        }
+        if (appName.length == 0) {
+            SEL shortNameSel = NSSelectorFromString(@"localizedShortName");
+            if ([target respondsToSelector:shortNameSel]) {
+                id shortObj = ((id (*)(id, SEL))objc_msgSend)(target, shortNameSel);
+                if ([shortObj isKindOfClass:[NSString class]]) {
+                    NSString *trimmed = [(NSString *)shortObj stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    if (trimmed.length > 0) {
+                        appName = trimmed;
+                    }
+                }
+            }
+        }
+        if (appName.length == 0) {
+            appName = bundleId;
+        }
+
+        if (outAppName) {
+            *outAppName = appName;
+        }
+        if (outBundleId) {
+            *outBundleId = bundleId;
+        }
+        return YES;
+    } @catch (NSException *ex) {
+        (void)ex;
+        return NO;
+    }
+}
+
+void JBBridgeProbeUniversalLinkApp(
+    NSURL *url,
+    NSInteger timeoutMs,
+    void (^completion)(BOOL matched, NSString *appName, NSString *bundleId, NSString *detail)
+) {
+    if (!completion) {
+        return;
+    }
+    if (!url) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(NO, @"", @"", @"invalid_url");
+        });
+        return;
+    }
+
+    JBLoadCoreServicesAndWebBookmarksOnce(NO);
+    Class lsAppLinkClass = NSClassFromString(@"LSAppLink");
+    SEL getSel = NSSelectorFromString(@"getAppLinksWithURL:completionHandler:");
+    if (!lsAppLinkClass || ![lsAppLinkClass respondsToSelector:getSel]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(NO, @"", @"", @"unavailable");
+        });
+        return;
+    }
+
+    NSObject *lockObj = [NSObject new];
+    __block BOOL completed = NO;
+    void (^finish)(BOOL, NSString *, NSString *, NSString *) = ^(BOOL matched, NSString *appName, NSString *bundleId, NSString *detail) {
+        BOOL shouldFire = NO;
+        @synchronized (lockObj) {
+            if (!completed) {
+                completed = YES;
+                shouldFire = YES;
+            }
+        }
+        if (!shouldFire) {
+            return;
+        }
+        NSString *safeName = appName ?: @"";
+        NSString *safeBid = bundleId ?: @"";
+        NSString *safeDetail = detail ?: @"";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(matched, safeName, safeBid, safeDetail);
+        });
+    };
+
+    NSInteger clampedMs = MAX(50, MIN(2000, timeoutMs));
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)clampedMs * NSEC_PER_MSEC),
+        dispatch_get_main_queue(),
+        ^{
+            finish(NO, @"", @"", @"timeout");
+        }
+    );
+
+    NSString *selfBundleId = [[NSBundle mainBundle] bundleIdentifier] ?: @"com.lili.jetbrowser";
+    @try {
+        ((void (*)(id, SEL, NSURL *, void (^)(NSArray *, NSError *)))objc_msgSend)(
+            lsAppLinkClass,
+            getSel,
+            url,
+            ^(NSArray *appLinks, NSError *error) {
+                if ([appLinks isKindOfClass:[NSArray class]]) {
+                    for (id link in appLinks) {
+                        NSString *name = nil;
+                        NSString *bid = nil;
+                        if (JBExtractThirdPartyAppLinkCandidate(link, selfBundleId, &name, &bid)) {
+                            finish(YES, name ?: @"", bid ?: @"", @"lsapplink");
+                            return;
+                        }
+                    }
+                }
+                finish(NO, @"", @"", error ? @"ls_err" : @"no_match");
+            }
+        );
+    } @catch (NSException *ex) {
+        (void)ex;
+        finish(NO, @"", @"", @"exception");
+    }
+}
+
+void JBBridgeOpenUniversalLinkViaLSAppLink(
+    NSURL *url,
+    NSString *preferredBundleId,
+    void (^completion)(BOOL opened)
+) {
+    if (!completion) {
+        return;
+    }
+    if (!url) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(NO);
+        });
+        return;
+    }
+
+    JBLoadCoreServicesAndWebBookmarksOnce(NO);
+    Class lsAppLinkClass = NSClassFromString(@"LSAppLink");
+    SEL getSel = NSSelectorFromString(@"getAppLinksWithURL:completionHandler:");
+    if (!lsAppLinkClass || ![lsAppLinkClass respondsToSelector:getSel]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(NO);
+        });
+        return;
+    }
+
+    NSObject *lockObj = [NSObject new];
+    __block BOOL completed = NO;
+    void (^finish)(BOOL) = ^(BOOL opened) {
+        BOOL shouldFire = NO;
+        @synchronized (lockObj) {
+            if (!completed) {
+                completed = YES;
+                shouldFire = YES;
+            }
+        }
+        if (!shouldFire) {
+            return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(opened);
+        });
+    };
+
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)1500 * NSEC_PER_MSEC),
+        dispatch_get_main_queue(),
+        ^{
+            finish(NO);
+        }
+    );
+
+    NSString *selfBundleId = [[NSBundle mainBundle] bundleIdentifier] ?: @"com.lili.jetbrowser";
+    NSString *preferredLower = (preferredBundleId.length > 0) ? preferredBundleId.lowercaseString : @"";
+    @try {
+        ((void (*)(id, SEL, NSURL *, void (^)(NSArray *, NSError *)))objc_msgSend)(
+            lsAppLinkClass,
+            getSel,
+            url,
+            ^(NSArray *appLinks, NSError *error) {
+                (void)error;
+                id chosenLink = nil;
+                id firstValidLink = nil;
+                if ([appLinks isKindOfClass:[NSArray class]]) {
+                    for (id link in appLinks) {
+                        NSString *name = nil;
+                        NSString *bid = nil;
+                        if (JBExtractThirdPartyAppLinkCandidate(link, selfBundleId, &name, &bid)) {
+                            if (!firstValidLink) {
+                                firstValidLink = link;
+                            }
+                            if (preferredLower.length > 0 && [bid.lowercaseString isEqualToString:preferredLower]) {
+                                chosenLink = link;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!chosenLink) {
+                    chosenLink = firstValidLink;
+                }
+                if (!chosenLink) {
+                    finish(NO);
+                    return;
+                }
+                SEL openSel = NSSelectorFromString(@"openWithCompletionHandler:");
+                if (![chosenLink respondsToSelector:openSel]) {
+                    finish(NO);
+                    return;
+                }
+                @try {
+                    ((void (*)(id, SEL, void (^)(BOOL, NSError *)))objc_msgSend)(
+                        chosenLink,
+                        openSel,
+                        ^(BOOL opened, NSError *openErr) {
+                            (void)openErr;
+                            finish(opened);
+                        }
+                    );
+                } @catch (NSException *ex) {
+                    (void)ex;
+                    finish(NO);
+                }
+            }
+        );
+    } @catch (NSException *ex) {
+        (void)ex;
+        finish(NO);
+    }
+}
+

@@ -735,6 +735,7 @@ final class JBGlassSheetController: UIViewController {
     private let primarySectionsProvider: (() -> [[JBGlassRowItem]])?
     private let secondaryPage: JBGlassSecondaryPage?
     private let showsBackOnSecondary: Bool
+    private let onCancel: (() -> Void)?
 
     private var isShowingSecondary: Bool
 
@@ -759,7 +760,8 @@ final class JBGlassSheetController: UIViewController {
         primaryChipsProvider: (() -> [JBGlassChipItem])? = nil,
         primarySectionsProvider: (() -> [[JBGlassRowItem]])? = nil,
         secondaryPage: JBGlassSecondaryPage? = nil,
-        startAtSecondary: Bool = false
+        startAtSecondary: Bool = false,
+        onCancel: (() -> Void)? = nil
     ) {
         self.headerIcon = icon
         self.sheetTitle = title
@@ -774,6 +776,7 @@ final class JBGlassSheetController: UIViewController {
         let openSecondary = startAtSecondary && (secondaryPage != nil)
         self.isShowingSecondary = openSecondary
         self.showsBackOnSecondary = !openSecondary
+        self.onCancel = onCancel
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .overFullScreen
         modalTransitionStyle = .crossDissolve
@@ -1272,7 +1275,7 @@ final class JBGlassSheetController: UIViewController {
         case .ended, .cancelled:
             let vy = pan.velocity(in: view).y
             if dy > 105 || vy > 850 {
-                dismissAndInvoke(nil)
+                dismissAndInvoke(onCancel)
             } else {
                 UIView.animate(
                     withDuration: 0.24,
@@ -1291,7 +1294,7 @@ final class JBGlassSheetController: UIViewController {
     }
 
     @objc private func dismissTapped() {
-        dismissAndInvoke(nil)
+        dismissAndInvoke(onCancel)
     }
 
     private func dismissAndInvoke(_ action: (() -> Void)?) {

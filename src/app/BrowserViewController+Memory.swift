@@ -1599,6 +1599,7 @@ extension BrowserViewController {
     }
 
     @objc private func handleDidEnterBackground() {
+        cancelAllPendingAppLinkPrompts()
         PrivacyLockManager.shared.handleDidEnterBackground()
         guard !isInBackgroundFreeze else { return }
         isInBackgroundFreeze = true

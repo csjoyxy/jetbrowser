@@ -331,7 +331,7 @@ extension BrowserViewController {
                 }
             ]
 
-            let contentAndTranslateGroup: [JBGlassRowItem] = [
+            var contentAndTranslateGroup: [JBGlassRowItem] = [
                 JBGlassRowItem(
                     symbol: "globe",
                     tint: .systemTeal,
@@ -361,6 +361,25 @@ extension BrowserViewController {
                     self?.setSiteAllowPopups(host: host, allow: !siteAllowsPopups)
                 }
             ]
+
+            let isIncog = (self.currentTab?.isIncognitoSpace == true)
+            if !isIncog && isHTTPPage && !host.isEmpty {
+                let siteOverride = self.config.siteOverrides[host]
+                let siteULink = SiteUniversalLinkOverride.fromStorage(siteOverride?.universalLinkPolicy)
+                contentAndTranslateGroup.append(
+                    JBGlassRowItem(
+                        symbol: "arrow.up.forward.app",
+                        tint: .systemIndigo,
+                        title: "此站点跳转 App 策略",
+                        trailingText: siteULink.displayName,
+                        dismissesSheet: false
+                    ) { [weak self] in
+                        guard let self = self else { return }
+                        let current = SiteUniversalLinkOverride.fromStorage(self.config.siteOverrides[host]?.universalLinkPolicy)
+                        self.setSiteUniversalLinkPolicy(host: host, overrideValue: current.nextCycled)
+                    }
+                )
+            }
 
             let lowLevelGroup: [JBGlassRowItem] = [
                 JBGlassRowItem(

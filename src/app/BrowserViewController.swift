@@ -472,6 +472,13 @@ final class BrowserViewController: UIViewController,
     var tabLoadGeneration: [String: UInt64] = [:]
     var lastForegroundTransitionUptime: TimeInterval = 0
     var fgTransientRetryEpochByTabId: [String: UInt] = [:]
+    var programmaticLoadGenByTabId: [String: UInt64] = [:]
+    var recentUserLinkClickByTabId: [String: (uptime: TimeInterval, sourceScopeDomain: String)] = [:]
+    var tabWebStayScopeDomainByTabId: [String: String] = [:]
+    var suppressAutoCustomSchemeUntilByTabId: [String: TimeInterval] = [:]
+    var oneShotSkipAppLinkURLByTabId: [String: String] = [:]
+    var pendingAppLinkPromptCancelByTabId: [String: () -> Void] = [:]
+    weak var presentedAppLinkSheet: JBGlassSheetController?
 
     static let lockdownIOQueue = DispatchQueue(label: "com.lili.jetbrowser.lockdown.io", qos: .utility)
     static let cachedSystemLockdownDomainsKey = "jb_cached_sys_lockdown_domains_v1"
@@ -2004,6 +2011,7 @@ final class BrowserViewController: UIViewController,
         autoSelectTabId: String? = nil,
         keepHibernatedStandby: Bool = true
     ) {
+        cancelAllPendingAppLinkPrompts()
         let resolvedTarget = config.resolvedSpace(for: targetSpaceId).id
         let leavingSpaceId = config.activeSpaceId
         if leavingSpaceId != resolvedTarget {
@@ -2068,6 +2076,7 @@ final class BrowserViewController: UIViewController,
         coldCookieReplayedNetPIDByTabId.removeValue(forKey: id)
         let openerId = popupOpenerTabIds.removeValue(forKey: id)
         popupOpenerTabIds = popupOpenerTabIds.filter { $0.value != id }
+        cleanupUniversalLinkTracking(forTabId: id)
         TabSnapshotStore.shared.remove(forTabId: id)
         destroyWebView(forTabId: id, reapProcess: true, flushPool: false)
 
@@ -2085,6 +2094,73 @@ final class BrowserViewController: UIViewController,
         }
         config.save()
         renderActiveTab(keepHibernatedStandby: true)
+    }
+
+    func cancelPendingAppLinkPrompt(forTabId tid: String) {
+        if let cancel = pendingAppLinkPromptCancelByTabId.removeValue(forKey: tid) {
+            cancel()
+        }
+    }
+
+    func cancelAllPendingAppLinkPrompts() {
+        let pending = pendingAppLinkPromptCancelByTabId
+        pendingAppLinkPromptCancelByTabId.removeAll()
+        for (_, cancel) in pending {
+            cancel()
+        }
+        if let sheet = presentedAppLinkSheet {
+            presentedAppLinkSheet = nil
+            if sheet.presentingViewController != nil {
+                sheet.dismiss(animated: false, completion: nil)
+            }
+        }
+    }
+
+    func cleanupUniversalLinkTracking(forTabId tid: String) {
+        cancelPendingAppLinkPrompt(forTabId: tid)
+        programmaticLoadGenByTabId.removeValue(forKey: tid)
+        recentUserLinkClickByTabId.removeValue(forKey: tid)
+        tabWebStayScopeDomainByTabId.removeValue(forKey: tid)
+        suppressAutoCustomSchemeUntilByTabId.removeValue(forKey: tid)
+        oneShotSkipAppLinkURLByTabId.removeValue(forKey: tid)
+    }
+
+    func universalLinkScopeDomain(forHost host: String) -> String {
+        SiteDataCleanupScope.resolve(forHost: host)?.scopeDomain
+            ?? host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    func setSiteUniversalLinkPolicy(host: String, overrideValue: SiteUniversalLinkOverride) {
+        guard !host.isEmpty else { return }
+        let isIncog = (currentTab?.isIncognitoSpace == true)
+        guard UniversalLinkPolicyEngine.canPersistSiteOverride(isIncognito: isIncog) else { return }
+        var ov = config.siteOverrides[host] ?? SitePolicyOverride()
+        ov.universalLinkPolicy = overrideValue.storageRawValue
+        config.siteOverrides[host] = ov.isDefault ? nil : ov
+        config.save()
+        refreshAddressBarState()
+        let msg: String
+        let sym: String
+        let tint: UIColor
+        switch overrideValue {
+        case .inherit:
+            msg = "\(host) 跳转 App 策略已恢复跟随全局"
+            sym = "arrow.uturn.backward"
+            tint = .secondaryLabel
+        case .ask:
+            msg = "\(host) 已设为跳转 App 前每次询问"
+            sym = "arrow.up.forward.app"
+            tint = .systemIndigo
+        case .web:
+            msg = "已设为 \(host) 始终网页打开"
+            sym = "globe"
+            tint = .systemGreen
+        case .app:
+            msg = "已设为 \(host) 始终打开 App"
+            sym = "checkmark.circle.fill"
+            tint = .systemOrange
+        }
+        JBToastBanner.show(in: view, message: msg, symbol: sym, tint: tint)
     }
 
     private func handleAddressSwipeStep(_ step: Int) {
@@ -2461,6 +2537,7 @@ final class BrowserViewController: UIViewController,
     }
 
     func destroyWebViewCollectingVictims(forTabId id: String, flushPool: Bool = false) -> [NSNumber] {
+        cancelPendingAppLinkPrompt(forTabId: id)
         kvoTokens.removeValue(forKey: id)?.forEach { $0.invalidate() }
         downloadOnlyTabIds.remove(id)
         pendingColdCookieReplayByTabId.removeValue(forKey: id)
@@ -2511,6 +2588,7 @@ final class BrowserViewController: UIViewController,
             return estimatedMB
         }
 
+        cancelPendingAppLinkPrompt(forTabId: id)
         kvoTokens.removeValue(forKey: id)?.forEach { $0.invalidate() }
         downloadOnlyTabIds.remove(id)
         pendingColdCookieReplayByTabId.removeValue(forKey: id)
@@ -2751,13 +2829,18 @@ final class BrowserViewController: UIViewController,
     func performCookieSafeLoad(_ url: URL, forTabId tid: String, on wv: WKWebView, allowColdZeroReplay: Bool = true) {
         pendingColdCookieReplayByTabId.removeValue(forKey: tid)
         if url.isFileURL {
-            tabLoadGeneration[tid] = (tabLoadGeneration[tid] ?? 0) &+ 1
+            let gen = (tabLoadGeneration[tid] ?? 0) &+ 1
+            tabLoadGeneration[tid] = gen
+            programmaticLoadGenByTabId[tid] = gen
+            recentUserLinkClickByTabId.removeValue(forKey: tid)
             wv.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
             return
         }
 
         let gen = (tabLoadGeneration[tid] ?? 0) &+ 1
         tabLoadGeneration[tid] = gen
+        programmaticLoadGenByTabId[tid] = gen
+        recentUserLinkClickByTabId.removeValue(forKey: tid)
 
         var req = URLRequest(url: url)
         req.httpShouldHandleCookies = true
@@ -3297,6 +3380,7 @@ final class BrowserViewController: UIViewController,
                 self.coldCookieReplayedNetPIDByTabId.removeValue(forKey: v.id)
                 self.tabOffscreenSinceByTabId.removeValue(forKey: v.id)
                 self.offscreenBFCacheTrimmedTabIds.remove(v.id)
+                self.cleanupUniversalLinkTracking(forTabId: v.id)
                 TabSnapshotStore.shared.remove(forTabId: v.id)
                 victimPIDs.append(contentsOf: self.destroyWebViewCollectingVictims(forTabId: v.id))
             }
@@ -3437,6 +3521,7 @@ final class BrowserViewController: UIViewController,
             pendingScrollRestoreRatio.removeValue(forKey: t.id)
             recentCrashByTabId.removeValue(forKey: t.id)
             crashedReloadOnceSet.remove(t.id)
+            cleanupUniversalLinkTracking(forTabId: t.id)
             victimPIDs.append(contentsOf: destroyWebViewCollectingVictims(forTabId: t.id))
         }
         popupOpenerTabIds = popupOpenerTabIds.filter { !incIds.contains($0.key) && !incIds.contains($0.value) }
@@ -3707,6 +3792,7 @@ final class BrowserViewController: UIViewController,
             self.config.incognitoLockEnabled = updated.incognitoLockEnabled
             self.config.incognitoThumbnailPrivacyEnabled = updated.incognitoThumbnailPrivacyEnabled
             self.config.backgroundPrivacyShieldMode = updated.backgroundPrivacyShieldMode
+            self.config.universalLinkPolicy = updated.universalLinkPolicy
             self.config.searchEngine = updated.searchEngine
             self.config.customSearchTemplate = updated.customSearchTemplate
             self.config.defaultUAMode = updated.defaultUAMode
@@ -3978,6 +4064,7 @@ final class BrowserViewController: UIViewController,
             if bgTerminatedActiveTabId == tid {
                 bgTerminatedActiveTabId = nil
             }
+            cleanupUniversalLinkTracking(forTabId: tid)
             TabSnapshotStore.shared.remove(forTabId: tid)
             victimPIDs.append(contentsOf: destroyWebViewCollectingVictims(forTabId: tid, flushPool: false))
         }

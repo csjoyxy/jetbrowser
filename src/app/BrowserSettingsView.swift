@@ -944,6 +944,13 @@ private struct SecurityAndLockdownSettingsView: View {
                 }
                 .onChange(of: model.config.effectivePopupPolicy) { _ in model.commitChange() }
 
+                Picker("外部 App 链接跳转策略", selection: $model.config.effectiveUniversalLinkPolicy) {
+                    ForEach(UniversalLinkPolicy.allCases, id: \.self) { pol in
+                        Text(pol.displayName).tag(pol)
+                    }
+                }
+                .onChange(of: model.config.effectiveUniversalLinkPolicy) { _ in model.commitChange() }
+
                 Toggle("启用油猴脚本注入引擎", isOn: $model.config.userscriptsEnabled)
                     .onChange(of: model.config.userscriptsEnabled) { _ in model.commitChange() }
             }

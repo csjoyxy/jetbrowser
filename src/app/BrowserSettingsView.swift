@@ -564,6 +564,21 @@ private struct GeneralAndAppearanceSettingsView: View {
                 }
                 .onChange(of: model.config.appearanceMode) { _ in model.commitChange() }
             }
+
+            Section(
+                header: Text("应用模式"),
+                footer: Text("开启后应用模式悬浮按钮显示为竖向双联微胶囊（上键直达标签页、下键打开控制中心）；关闭则收起为极简单球（单击标签页、长按控制中心）。")
+            ) {
+                Toggle(isOn: $model.config.isAppModeTabShortcutEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("悬浮按钮显示独立标签快捷键")
+                        Text("无需长按，单击即可快速切换标签页")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .onChange(of: model.config.isAppModeTabShortcutEnabled) { _ in model.commitChange() }
+            }
         }
         .navigationTitle("常规与外观")
         .navigationBarTitleDisplayMode(.inline)

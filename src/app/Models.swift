@@ -892,6 +892,7 @@ struct BrowserConfig: Codable {
     var logLevel: String? = JBLogLevel.standard.rawValue
     var appModeFabEdge: String? = nil
     var appModeFabYRatio: Double? = nil
+    var appModeShowTabShortcut: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case addressBarPosition
@@ -932,6 +933,7 @@ struct BrowserConfig: Codable {
         case logLevel
         case appModeFabEdge
         case appModeFabYRatio
+        case appModeShowTabShortcut
     }
 
     init() {}
@@ -976,6 +978,7 @@ struct BrowserConfig: Codable {
         logLevel = (try? c.decodeIfPresent(String.self, forKey: .logLevel)) ?? JBLogLevel.standard.rawValue
         appModeFabEdge = try? c.decodeIfPresent(String.self, forKey: .appModeFabEdge)
         appModeFabYRatio = try? c.decodeIfPresent(Double.self, forKey: .appModeFabYRatio)
+        appModeShowTabShortcut = try? c.decodeIfPresent(Bool.self, forKey: .appModeShowTabShortcut)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1018,6 +1021,7 @@ struct BrowserConfig: Codable {
         try c.encodeIfPresent(logLevel, forKey: .logLevel)
         try c.encodeIfPresent(appModeFabEdge, forKey: .appModeFabEdge)
         try c.encodeIfPresent(appModeFabYRatio, forKey: .appModeFabYRatio)
+        try c.encodeIfPresent(appModeShowTabShortcut, forKey: .appModeShowTabShortcut)
     }
 
     var effectiveAppModeFabEdge: String {
@@ -1027,6 +1031,11 @@ struct BrowserConfig: Codable {
     var effectiveAppModeFabYRatio: Double {
         guard let raw = appModeFabYRatio, raw.isFinite else { return 0.74 }
         return min(1.0, max(0.0, raw))
+    }
+
+    var isAppModeTabShortcutEnabled: Bool {
+        get { appModeShowTabShortcut ?? true }
+        set { appModeShowTabShortcut = newValue }
     }
 
     var effectiveSpaces: [SpaceProfile] {
@@ -1165,19 +1174,43 @@ struct BrowserConfig: Codable {
         safeBottom: Double,
         safeLeft: Double,
         safeRight: Double,
-        buttonSize: Double,
+        buttonWidth: Double,
+        buttonHeight: Double,
         edge: String,
         yRatio: Double
     ) -> (x: Double, y: Double, clampedRatio: Double) {
         let minY = safeTop + 60.0
-        let maxY = max(minY, safeBottom - 16.0 - buttonSize)
+        let maxY = max(minY, safeBottom - 16.0 - buttonHeight)
         let finiteRatio = yRatio.isFinite ? yRatio : 0.74
         let clampedRatio = min(1.0, max(0.0, finiteRatio))
         let y = minY + (maxY - minY) * clampedRatio
         let leftX = safeLeft + 8.0
-        let rightX = max(leftX, containerWidth - safeRight - 8.0 - buttonSize)
+        let rightX = max(leftX, containerWidth - safeRight - 8.0 - buttonWidth)
         let x = (edge == "left") ? leftX : rightX
         return (x: x, y: y, clampedRatio: clampedRatio)
+    }
+
+    static func computeClampedFabLayout(
+        containerWidth: Double,
+        safeTop: Double,
+        safeBottom: Double,
+        safeLeft: Double,
+        safeRight: Double,
+        buttonSize: Double,
+        edge: String,
+        yRatio: Double
+    ) -> (x: Double, y: Double, clampedRatio: Double) {
+        computeClampedFabLayout(
+            containerWidth: containerWidth,
+            safeTop: safeTop,
+            safeBottom: safeBottom,
+            safeLeft: safeLeft,
+            safeRight: safeRight,
+            buttonWidth: buttonSize,
+            buttonHeight: buttonSize,
+            edge: edge,
+            yRatio: yRatio
+        )
     }
 
     mutating func enqueuePendingPurgeUUID(_ rawUUID: String) {

@@ -1280,6 +1280,12 @@ final class BrowserViewController: UIViewController,
             && omnibarOverlay.isHidden
             && !isKeyboardVisibleForWebZoom
         let isTranslated = PageTranslationEngine.shared.isTranslated(webView: currentWebView)
+        appModeFloatingButton.setShowsTabShortcut(config.isAppModeTabShortcutEnabled)
+        let spaceProfile = config.activeSpaceProfile
+        appModeFloatingButton.updateTabCount(
+            max(1, tabs(in: spaceProfile.id).count),
+            isIncognito: spaceProfile.isIncognito
+        )
         appModeFloatingButton.updateBadge(
             isTranslated: isTranslated,
             hasActiveDownload: DownloadManager.shared.hasActiveDownloads
@@ -1619,11 +1625,14 @@ final class BrowserViewController: UIViewController,
         }
 
         // App Mode Floating Action Button
+        appModeFloatingButton.onTapTabSwitcher = { [weak self] in
+            self?.presentTabSwitcher()
+        }
         appModeFloatingButton.onTapControlCenter = { [weak self] in
             self?.presentMoreControlSheet(startAtSiteSettings: false)
         }
-        appModeFloatingButton.onLongPressTabSwitcher = { [weak self] in
-            self?.presentTabSwitcher()
+        appModeFloatingButton.onLongPressControlCenter = { [weak self] in
+            self?.presentMoreControlSheet(startAtSiteSettings: false)
         }
         appModeFloatingButton.onDidReposition = { [weak self] edge, yRatio in
             guard let self = self else { return }
@@ -2813,6 +2822,10 @@ final class BrowserViewController: UIViewController,
                 hasActiveDownloads: DownloadManager.shared.hasActiveDownloads
             )
             updateAppModeProgress(isLoading: false, progress: 0)
+            appModeFloatingButton.updateTabCount(
+                max(1, spaceTabs.count),
+                isIncognito: spaceProfile.isIncognito
+            )
             appModeFloatingButton.updateBadge(
                 isTranslated: false,
                 hasActiveDownload: DownloadManager.shared.hasActiveDownloads
@@ -2848,6 +2861,10 @@ final class BrowserViewController: UIViewController,
             hasActiveDownloads: DownloadManager.shared.hasActiveDownloads
         )
         updateAppModeProgress(isLoading: wv?.isLoading ?? false, progress: wv?.estimatedProgress ?? 0)
+        appModeFloatingButton.updateTabCount(
+            max(1, spaceTabs.count),
+            isIncognito: spaceProfile.isIncognito
+        )
         appModeFloatingButton.updateBadge(
             isTranslated: isTranslated,
             hasActiveDownload: DownloadManager.shared.hasActiveDownloads
@@ -3516,6 +3533,7 @@ final class BrowserViewController: UIViewController,
                 || logLevelChanged
             let transModeChanged = (prev.effectiveTranslateDisplayMode != updated.effectiveTranslateDisplayMode)
             let bgGuardDisabledNow = (prev.jetsamBgGuardEnabled && !updated.jetsamBgGuardEnabled)
+            let appModeFabStyleChanged = (prev.isAppModeTabShortcutEnabled != updated.isAppModeTabShortcutEnabled)
 
             // Field-by-field merge ONLY for settings edited in BrowserSettingsView.
             // Never overwrite live runtime state: tabs, spaces, spacesMigrationV019Applied,
@@ -3523,6 +3541,7 @@ final class BrowserViewController: UIViewController,
             // trustedCertFingerprints, appModeFabEdge, appModeFabYRatio.
             self.config.addressBarPosition = updated.addressBarPosition
             self.config.autoMinimizeOnScroll = updated.autoMinimizeOnScroll
+            self.config.appModeShowTabShortcut = updated.appModeShowTabShortcut
             self.config.searchEngine = updated.searchEngine
             self.config.customSearchTemplate = updated.customSearchTemplate
             self.config.defaultUAMode = updated.defaultUAMode
@@ -3551,6 +3570,9 @@ final class BrowserViewController: UIViewController,
 
             if autoMinChanged {
                 self.webScrollPanObserver?.isEnabled = self.config.autoMinimizeBarOnScroll && !self.isAppModeActive
+            }
+            if appModeFabStyleChanged {
+                self.updateAppModeFloatingButtonAppearance(animated: true)
             }
             if bgGuardDisabledNow {
                 self.releaseJetsamFloorAsync()

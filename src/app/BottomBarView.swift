@@ -1251,8 +1251,7 @@ final class AppModeFloatingButton: UIView {
     private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
     private let tabSegmentView = UIView()
     private let upperHighlightView = UIView()
-    private let tabBadgeBox = UIView()
-    private let tabCountLabel = UILabel()
+    private let tabIconView = UIImageView()
     private let dividerView = UIView()
     private let controlSegmentView = UIView()
     private let lowerHighlightView = UIView()
@@ -1305,7 +1304,7 @@ final class AppModeFloatingButton: UIView {
         blurView.isUserInteractionEnabled = false
         addSubview(blurView)
 
-        // Upper segment (or sole segment in compact mode): Tab Switcher badge
+        // Upper segment (or sole segment in compact mode): Tab Switcher icon
         tabSegmentView.translatesAutoresizingMaskIntoConstraints = false
         tabSegmentView.isUserInteractionEnabled = false
         blurView.contentView.addSubview(tabSegmentView)
@@ -1316,19 +1315,15 @@ final class AppModeFloatingButton: UIView {
         upperHighlightView.isUserInteractionEnabled = false
         tabSegmentView.addSubview(upperHighlightView)
 
-        tabBadgeBox.translatesAutoresizingMaskIntoConstraints = false
-        tabBadgeBox.layer.cornerRadius = 5.5
-        tabBadgeBox.layer.cornerCurve = .continuous
-        tabBadgeBox.layer.borderWidth = 1.5
-        tabBadgeBox.isUserInteractionEnabled = false
-        tabSegmentView.addSubview(tabBadgeBox)
-
-        tabCountLabel.translatesAutoresizingMaskIntoConstraints = false
-        tabCountLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .bold)
-        tabCountLabel.textAlignment = .center
-        tabCountLabel.text = "1"
-        tabCountLabel.isUserInteractionEnabled = false
-        tabBadgeBox.addSubview(tabCountLabel)
+        tabIconView.translatesAutoresizingMaskIntoConstraints = false
+        tabIconView.contentMode = .scaleAspectFit
+        tabIconView.tintColor = .label
+        tabIconView.isUserInteractionEnabled = false
+        tabIconView.image = UIImage(
+            systemName: "square.grid.2x2",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        )
+        tabSegmentView.addSubview(tabIconView)
 
         // Lower segment (dual mode only): Control Center
         controlSegmentView.translatesAutoresizingMaskIntoConstraints = false
@@ -1375,13 +1370,10 @@ final class AppModeFloatingButton: UIView {
             upperHighlightView.trailingAnchor.constraint(equalTo: tabSegmentView.trailingAnchor),
             upperHighlightView.bottomAnchor.constraint(equalTo: tabSegmentView.bottomAnchor),
 
-            tabBadgeBox.centerXAnchor.constraint(equalTo: tabSegmentView.centerXAnchor),
-            tabBadgeBox.centerYAnchor.constraint(equalTo: tabSegmentView.centerYAnchor),
-            tabBadgeBox.widthAnchor.constraint(equalToConstant: 19),
-            tabBadgeBox.heightAnchor.constraint(equalToConstant: 19),
-
-            tabCountLabel.centerXAnchor.constraint(equalTo: tabBadgeBox.centerXAnchor),
-            tabCountLabel.centerYAnchor.constraint(equalTo: tabBadgeBox.centerYAnchor),
+            tabIconView.centerXAnchor.constraint(equalTo: tabSegmentView.centerXAnchor),
+            tabIconView.centerYAnchor.constraint(equalTo: tabSegmentView.centerYAnchor),
+            tabIconView.widthAnchor.constraint(equalToConstant: 20),
+            tabIconView.heightAnchor.constraint(equalToConstant: 20),
 
             lowerHighlightView.topAnchor.constraint(equalTo: controlSegmentView.topAnchor),
             lowerHighlightView.leadingAnchor.constraint(equalTo: controlSegmentView.leadingAnchor),
@@ -1486,10 +1478,7 @@ final class AppModeFloatingButton: UIView {
         let safeCount = max(1, count)
         currentTabCount = safeCount
         isIncognitoStyle = isIncognito
-        tabCountLabel.text = safeCount > 99 ? "99" : "\(safeCount)"
-        let tint: UIColor = isIncognito ? .systemPurple : .label
-        tabCountLabel.textColor = tint
-        tabBadgeBox.layer.borderColor = tint.resolvedColor(with: traitCollection).cgColor
+        tabIconView.tintColor = isIncognito ? .systemPurple : .label
         updateAccessibility()
     }
 
@@ -1516,9 +1505,7 @@ final class AppModeFloatingButton: UIView {
         dividerView.backgroundColor = isDark
             ? UIColor.white.withAlphaComponent(0.18)
             : UIColor.black.withAlphaComponent(0.12)
-        let badgeColor: UIColor = isIncognitoStyle ? .systemPurple : .label
-        tabBadgeBox.layer.borderColor = badgeColor.resolvedColor(with: traitCollection).cgColor
-        tabCountLabel.textColor = badgeColor
+        tabIconView.tintColor = isIncognitoStyle ? .systemPurple : .label
     }
 
     private func clearSegmentHighlights(animated: Bool) {

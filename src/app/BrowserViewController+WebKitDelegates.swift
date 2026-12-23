@@ -411,6 +411,17 @@ extension BrowserViewController:
                 return
             }
 
+            // 2.5. Standard <a download> / blob: download requests (iOS 14.5+ WKNavigationAction.shouldPerformDownload)
+            if navigationAction.shouldPerformDownload {
+                let tid = webViews.first(where: { $0.value === webView })?.key
+                let tab = tid.flatMap { id in config.tabs.first(where: { $0.id == id }) }
+                let isIncog = (tab?.isIncognitoSpace == true)
+                let logURL = isIncog ? "incognito" : JBLogger.maskURL(url)
+                JBLogVerbose("DOWNLOAD", "Action requested download scheme=\(scheme) url=\(logURL)")
+                decisionHandler(.download, preferences)
+                return
+            }
+
             // 3. Per-webpage Desktop/Mobile Content Mode & Per-Site Lockdown Mode
             let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
             let isHTTP = (scheme == "http" || scheme == "https")
@@ -872,8 +883,7 @@ extension BrowserViewController:
         decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
     ) {
         if let http = navigationResponse.response as? HTTPURLResponse,
-           let disp = http.value(forHTTPHeaderField: "Content-Disposition")?.lowercased(),
-           disp.hasPrefix("attachment") {
+           JBURLHelper.isAttachmentContentDisposition(http.value(forHTTPHeaderField: "Content-Disposition")) {
             decisionHandler(.download)
             return
         }
@@ -912,6 +922,11 @@ extension BrowserViewController:
         if tid == currentTab?.id {
             refreshAddressBarState()
         }
+    }
+
+    private func originTab(for download: WKDownload) -> TabItem? {
+        guard let tid = downloadOriginTabIds[ObjectIdentifier(download)] else { return nil }
+        return config.tabs.first(where: { $0.id == tid })
     }
 
     private func cleanupDownloadOnlyWebViewIfNeeded(for download: WKDownload) {
@@ -997,10 +1012,13 @@ extension BrowserViewController:
         completionHandler: @escaping (URL?) -> Void
     ) {
         let destGuard = DownloadDestinationGuard(completionHandler)
+        let origin = originTab(for: download)
+        let isIncog = (origin?.isIncognitoSpace == true)
         if let rawURL = response.url?.absoluteString, !rawURL.isEmpty {
             let now = ProcessInfo.processInfo.systemUptime
             if let prevAt = recentDownloadPromptAt[rawURL], (now - prevAt) < 2.0 {
-                JBLogVerbose("DOWNLOAD", "Deduplicated rapid duplicate download prompt url=\(JBLogger.maskURL(response.url))")
+                let logURL = isIncog ? "incognito" : JBLogger.maskURL(response.url)
+                JBLogVerbose("DOWNLOAD", "Deduplicated rapid duplicate download prompt url=\(logURL)")
                 destGuard.invoke(nil)
                 cleanupDownloadOnlyWebViewIfNeeded(for: download)
                 return
@@ -1010,30 +1028,39 @@ extension BrowserViewController:
             }
             recentDownloadPromptAt[rawURL] = now
         }
-        let rawSuggested = suggestedFilename.trimmingCharacters(in: .whitespacesAndNewlines)
-        let displayFilename: String = {
-            let cleaned = rawSuggested
-                .replacingOccurrences(of: "/", with: "_")
-                .replacingOccurrences(of: ":", with: "_")
-            if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
-                return "download-\(Int(Date().timeIntervalSince1970))"
+        let inferredExt: String? = {
+            guard let rawMIME = response.mimeType?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawMIME.isEmpty else {
+                return nil
             }
-            return cleaned
+            let primaryMIME = rawMIME.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
+                .first
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
+            guard !primaryMIME.isEmpty, primaryMIME != "application/octet-stream" else {
+                return nil
+            }
+            return UTType(mimeType: primaryMIME)?.preferredFilenameExtension
         }()
+        let displayFilename = JBURLHelper.resolvedDownloadFilename(
+            suggestedFilename: suggestedFilename,
+            mimeType: response.mimeType,
+            preferredExtension: inferredExt
+        )
 
         let expectedLength = response.expectedContentLength
         let sizeText = expectedLength > 0
             ? ByteCountFormatter.string(fromByteCount: expectedLength, countStyle: .file)
             : "未知大小"
-        let sourceDomain: String = {
-            if let host = response.url?.host?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty {
-                return host
+        let fallbackHost: String? = {
+            guard let origin = origin else { return nil }
+            let liveHost = JBURLHelper.hostKey(webViews[origin.id]?.url?.absoluteString)
+            if !liveHost.isEmpty {
+                return liveHost
             }
-            if response.url?.isFileURL == true {
-                return "本地文件"
-            }
-            return "未知来源"
+            let savedHost = JBURLHelper.hostKey(origin.urlString)
+            return savedHost.isEmpty ? nil : savedHost
         }()
+        let sourceDomain = JBURLHelper.downloadSourceDomain(for: response.url, fallbackHost: fallbackHost)
 
         enqueueDownloadConfirmation { [weak self] in
             let releaseQueueAfterDismiss: () -> Void = { [weak self] in
@@ -1128,9 +1155,10 @@ extension BrowserViewController:
     }
 
     func downloadDidFinish(_ download: WKDownload) {
+        let isIncog = (originTab(for: download)?.isIncognitoSpace == true)
         cleanupDownloadOnlyWebViewIfNeeded(for: download)
         guard let item = DownloadManager.shared.completeDownload(download) else { return }
-        JBLog("DOWNLOAD", "Completed \(item.filename)")
+        JBLog("DOWNLOAD", "Completed \(isIncog ? "<incognito>" : item.filename)")
         if presentedViewController is UIHostingController<HistoryAndDownloadsSheetView> {
             return
         }
@@ -1255,16 +1283,18 @@ extension BrowserViewController:
     }
 
     func download(_ download: WKDownload, didFailWithError error: any Error, resumeData: Data?) {
+        let isIncog = (originTab(for: download)?.isIncognitoSpace == true)
         cleanupDownloadOnlyWebViewIfNeeded(for: download)
         let res = DownloadManager.shared.failDownload(download)
         guard let item = res.item else { return }
         try? FileManager.default.removeItem(at: item.destinationURL)
+        let logName = isIncog ? "<incognito>" : item.filename
         let nsErr = error as NSError
         if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
-            JBLog("DOWNLOAD", "Cancelled \(item.filename)")
+            JBLog("DOWNLOAD", "Cancelled \(logName)")
             return
         }
-        JBLog("DOWNLOAD", "Failed \(item.filename): \(error.localizedDescription)")
+        JBLog("DOWNLOAD", "Failed \(logName): \(error.localizedDescription)")
         let toastHost: UIView = (presentedViewController != nil && !(presentedViewController is UIAlertController))
             ? presentedViewController!.view
             : view

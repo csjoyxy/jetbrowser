@@ -154,19 +154,50 @@ private final class DehydratedStandbyView: UIView {
     }
 
     private var representedTabId: String = ""
+    private var isPrivacyMasked: Bool = false
 
-    func configure(tabId: String, title: String, domain: String, snapshot: UIImage?) {
+    func configure(
+        tabId: String,
+        title: String,
+        domain: String,
+        snapshot: UIImage?,
+        isIncognitoPrivacyMasked: Bool = false
+    ) {
         representedTabId = tabId
+        isPrivacyMasked = isIncognitoPrivacyMasked
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         titleLabel.text = cleanTitle.isEmpty ? (domain.isEmpty ? "已挂起标签页" : domain) : cleanTitle
         domainLabel.text = domain
         domainLabel.isHidden = domain.isEmpty
-        backdropImageView.image = snapshot
-        backdropImageView.isHidden = (snapshot == nil)
+        if isIncognitoPrivacyMasked {
+            iconView.tintColor = .systemPurple
+            iconView.image = UIImage(
+                systemName: "eye.slash.fill",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 34, weight: .semibold)
+            )
+            badgeView.backgroundColor = UIColor.systemPurple.withAlphaComponent(0.14)
+            badgeLabel.text = "无痕隐私待机 · 已隐藏缩略图 · 占用 0 MB"
+            badgeLabel.textColor = .systemPurple
+            wakeButton.backgroundColor = .systemPurple
+            backdropImageView.image = nil
+            backdropImageView.isHidden = true
+        } else {
+            iconView.tintColor = .systemOrange
+            iconView.image = UIImage(
+                systemName: "moon.zzz.fill",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 34, weight: .semibold)
+            )
+            badgeView.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.14)
+            badgeLabel.text = "已强制脱水释放内存 · 当前网页占用 0 MB"
+            badgeLabel.textColor = .systemOrange
+            wakeButton.backgroundColor = .systemBlue
+            backdropImageView.image = snapshot
+            backdropImageView.isHidden = (snapshot == nil)
+        }
     }
 
     func applyAsyncSnapshot(_ snapshot: UIImage?, forTabId tabId: String) {
-        guard representedTabId == tabId, let snap = snapshot else { return }
+        guard !isPrivacyMasked, representedTabId == tabId, let snap = snapshot else { return }
         backdropImageView.image = snap
         backdropImageView.isHidden = false
     }
@@ -540,11 +571,13 @@ final class BrowserViewController: UIViewController,
 
     private var dynamicLayoutConstraints: [NSLayoutConstraint] = []
     private var queuedExternalURLs: [URL] = []
+    weak var activeTabSwitcherSheet: TabSwitcherSheet?
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
         JBLogger.shared.setLevel(config.effectiveLogLevel)
+        configurePrivacyLockManager()
 
         syncGlobalLockdownPolicy()
         prewarmPersistentDataStoreCookies()
@@ -1547,8 +1580,7 @@ final class BrowserViewController: UIViewController,
             self.createNewTab(in: self.config.activeSpaceId, urlString: "", selectImmediately: true)
         }
         addressBar.onQuickNewIncognitoTab = { [weak self] in
-            self?.switchSpace(to: SpaceProfile.incognitoID)
-            self?.createNewTab(in: SpaceProfile.incognitoID, urlString: "", selectImmediately: true)
+            self?.openNewIncognitoTabFromUI(source: "bar_quick_incognito")
         }
         addressBar.onQuickDehydrateCurrentTab = { [weak self] in
             self?.forceDehydrateCurrentTab()
@@ -1739,6 +1771,9 @@ final class BrowserViewController: UIViewController,
         }
         if config.activeSpaceProfile.isIncognito {
             switchSpace(to: SpaceProfile.standardID)
+        } else if activeTabSwitcherSheet?.activeSpaceId == SpaceProfile.incognitoID {
+            activeTabSwitcherSheet?.forceSwitchToSpace(SpaceProfile.standardID)
+            PrivacyLockManager.shared.didLeaveIncognitoSpace()
         }
         createNewTab(in: config.activeSpaceId, urlString: staged.absoluteString, selectImmediately: true)
     }
@@ -1764,6 +1799,9 @@ final class BrowserViewController: UIViewController,
         }
         if config.activeSpaceProfile.isIncognito {
             switchSpace(to: SpaceProfile.standardID)
+        } else if activeTabSwitcherSheet?.activeSpaceId == SpaceProfile.incognitoID {
+            activeTabSwitcherSheet?.forceSwitchToSpace(SpaceProfile.standardID)
+            PrivacyLockManager.shared.didLeaveIncognitoSpace()
         }
         dismissPresentedIfNeeded { [weak self] in
             guard let self = self else { return }
@@ -1785,6 +1823,59 @@ final class BrowserViewController: UIViewController,
         } else {
             action()
         }
+    }
+
+    // MARK: - Incognito Privacy Lock & Shield Coordination
+
+    private func configurePrivacyLockManager() {
+        let mgr = PrivacyLockManager.shared
+        mgr.hostWindowProvider = { [weak self] in
+            self?.view.window
+        }
+        mgr.isIncognitoLockEnabledProvider = { [weak self] in
+            self?.config.isIncognitoLockEnabled ?? false
+        }
+        mgr.shieldScopeProvider = { [weak self] in
+            PrivacyShieldScope(rawValue: self?.config.effectiveBackgroundPrivacyShieldMode.rawValue ?? "incognito_only") ?? .incognitoOnly
+        }
+        mgr.isViewingIncognitoProvider = { [weak self] in
+            self?.isViewingIncognitoSpaceNow() ?? false
+        }
+        mgr.onUnlockedInPlace = { [weak self] in
+            self?.restoreBgTerminatedActiveTabIfNeeded()
+        }
+        mgr.onRequestFallbackToStandardSpace = { [weak self] in
+            self?.fallbackFromLockedIncognitoToStandardSpace()
+        }
+    }
+
+    func isViewingIncognitoSpaceNow() -> Bool {
+        config.activeSpaceProfile.isIncognito || activeTabSwitcherSheet?.activeSpaceId == SpaceProfile.incognitoID
+    }
+
+    func shouldMaskIncognitoThumbnails() -> Bool {
+        config.isIncognitoThumbnailPrivacyEnabled
+    }
+
+    func runAfterIncognitoUnlock(source: String, action: @escaping () -> Void) {
+        PrivacyLockManager.shared.requestIncognitoAccess(reason: source) { granted in
+            guard granted else { return }
+            action()
+        }
+    }
+
+    func openNewIncognitoTabFromUI(urlString: String = "", source: String) {
+        runAfterIncognitoUnlock(source: source) { [weak self] in
+            self?.createNewTab(in: SpaceProfile.incognitoID, urlString: urlString, selectImmediately: true)
+        }
+    }
+
+    func fallbackFromLockedIncognitoToStandardSpace() {
+        if config.activeSpaceProfile.isIncognito {
+            switchSpace(to: SpaceProfile.standardID, keepHibernatedStandby: true)
+        }
+        activeTabSwitcherSheet?.forceSwitchToSpace(SpaceProfile.standardID)
+        PrivacyLockManager.shared.didLeaveIncognitoSpace()
     }
 
     // MARK: - Multi-Space & Tab State Management
@@ -1835,6 +1926,7 @@ final class BrowserViewController: UIViewController,
            let wv = webViews[cur.id] {
             captureCurrentTabScrollRatio()
             if !cur.isStartPage,
+               !(cur.isIncognitoSpace && config.isIncognitoThumbnailPrivacyEnabled),
                wv.window != nil,
                wv.bounds.width > 20,
                wv.bounds.height > 20,
@@ -1927,6 +2019,9 @@ final class BrowserViewController: UIViewController,
         ensureValidSelection(in: resolvedTarget)
         config.save()
         renderActiveTab(keepHibernatedStandby: keepHibernatedStandby)
+        if leavingSpaceId == SpaceProfile.incognitoID && resolvedTarget != SpaceProfile.incognitoID {
+            PrivacyLockManager.shared.didLeaveIncognitoSpace()
+        }
     }
 
     @discardableResult
@@ -2523,11 +2618,18 @@ final class BrowserViewController: UIViewController,
                 config.tabs[idx].isHibernated = true
                 config.save()
             }
-            let snap = TabSnapshotStore.shared.cachedImage(forTabId: tab.id, isIncognito: tab.isIncognitoSpace)
+            let maskIncog = tab.isIncognitoSpace && shouldMaskIncognitoThumbnails()
+            let snap = maskIncog ? nil : TabSnapshotStore.shared.cachedImage(forTabId: tab.id, isIncognito: tab.isIncognitoSpace)
             let dom = JBURLHelper.displayDomain(tab.urlString)
-            dehydratedStandbyView.configure(tabId: tab.id, title: tab.displayTitle, domain: dom, snapshot: snap)
+            dehydratedStandbyView.configure(
+                tabId: tab.id,
+                title: tab.displayTitle,
+                domain: dom,
+                snapshot: snap,
+                isIncognitoPrivacyMasked: maskIncog
+            )
             dehydratedStandbyView.isHidden = false
-            if snap == nil {
+            if snap == nil && !maskIncog {
                 let targetId = tab.id
                 TabSnapshotStore.shared.loadImageAsync(forTabId: targetId, isIncognito: tab.isIncognitoSpace) { [weak self] decoded in
                     self?.dehydratedStandbyView.applyAsyncSnapshot(decoded, forTabId: targetId)
@@ -3025,6 +3127,7 @@ final class BrowserViewController: UIViewController,
         captureCurrentTabScrollRatio()
         if let cur = currentTab,
            !cur.isStartPage,
+           !(cur.isIncognitoSpace && config.isIncognitoThumbnailPrivacyEnabled),
            let wv = webViews[cur.id],
            wv.window != nil,
            wv.bounds.width > 20,
@@ -3036,6 +3139,10 @@ final class BrowserViewController: UIViewController,
         config.save()
 
         let sheet = TabSwitcherSheet(spaces: config.effectiveSpaces, initialSpaceId: config.activeSpaceId)
+        self.activeTabSwitcherSheet = sheet
+        sheet.incognitoThumbnailPrivacyProvider = { [weak self] in
+            self?.config.isIncognitoThumbnailPrivacyEnabled ?? true
+        }
         sheet.spacesProvider = { [weak self] in
             self?.config.effectiveSpaces ?? SpaceProfile.defaultSpaces()
         }
@@ -3056,12 +3163,19 @@ final class BrowserViewController: UIViewController,
             let mb = self.webContentFootprintMB(forTabId: tid)
             return mb > 0 ? mb : nil
         }
-        sheet.snapshotProvider = { tab in
+        sheet.snapshotProvider = { [weak self] tab in
             guard !tab.isStartPage else { return nil }
+            if tab.isIncognitoSpace && (self?.config.isIncognitoThumbnailPrivacyEnabled ?? true) {
+                return nil
+            }
             return TabSnapshotStore.shared.cachedImage(forTabId: tab.id, isIncognito: tab.isIncognitoSpace)
         }
-        sheet.asyncSnapshotLoader = { tab, done in
+        sheet.asyncSnapshotLoader = { [weak self] tab, done in
             guard !tab.isStartPage else {
+                done(nil)
+                return
+            }
+            if tab.isIncognitoSpace && (self?.config.isIncognitoThumbnailPrivacyEnabled ?? true) {
                 done(nil)
                 return
             }
@@ -3069,6 +3183,11 @@ final class BrowserViewController: UIViewController,
         }
         sheet.sourceViewportProvider = { [weak self] in
             guard let self = self, let win = self.view.window else { return (.zero, nil) }
+            if self.config.isIncognitoThumbnailPrivacyEnabled,
+               self.currentTab?.isIncognitoSpace == true,
+               self.currentTab?.isStartPage == false {
+                return (.zero, nil)
+            }
             let frameInWin = self.webContainerView.convert(self.webContainerView.bounds, to: win)
             let targetView: UIView
             if let wv = self.currentWebView, wv.superview === self.webContainerView {
@@ -3084,6 +3203,23 @@ final class BrowserViewController: UIViewController,
         }
         sheet.onSwitchSpace = { [weak self] spaceId in
             self?.switchSpace(to: spaceId)
+        }
+        sheet.onRequestSpaceSwitch = { [weak self] targetSpaceId, completion in
+            guard let self = self else {
+                completion(false)
+                return
+            }
+            if targetSpaceId == SpaceProfile.incognitoID {
+                PrivacyLockManager.shared.requestIncognitoAccess(reason: "switcher_pill") { [weak self] granted in
+                    if granted {
+                        self?.switchSpace(to: targetSpaceId)
+                    }
+                    completion(granted)
+                }
+            } else {
+                self.switchSpace(to: targetSpaceId)
+                completion(true)
+            }
         }
         sheet.onSelectTab = { [weak self] item in
             guard let self = self else { return }
@@ -3180,6 +3316,23 @@ final class BrowserViewController: UIViewController,
         sheet.onCloneTabToSpace = { [weak self] tab, targetSpaceId in
             self?.createNewTab(in: targetSpaceId, urlString: tab.urlString, selectImmediately: true)
         }
+        sheet.onRequestCloneTabToSpace = { [weak self] tab, targetSpaceId, completion in
+            guard let self = self else {
+                completion(false)
+                return
+            }
+            if targetSpaceId == SpaceProfile.incognitoID {
+                PrivacyLockManager.shared.requestIncognitoAccess(reason: "switcher_clone") { [weak self] granted in
+                    if granted {
+                        self?.createNewTab(in: targetSpaceId, urlString: tab.urlString, selectImmediately: true)
+                    }
+                    completion(granted)
+                }
+            } else {
+                self.createNewTab(in: targetSpaceId, urlString: tab.urlString, selectImmediately: true)
+                completion(true)
+            }
+        }
         sheet.onCreateCustomSpace = { [weak self] name in
             self?.createCustomSpace(name: name, symbolName: nil)
         }
@@ -3224,8 +3377,15 @@ final class BrowserViewController: UIViewController,
             let updated = self.config.tabs[curIdx]
             if updated.id == self.currentTab?.id && !self.dehydratedStandbyView.isHidden {
                 let dom = JBURLHelper.displayDomain(updated.urlString)
-                let snap = TabSnapshotStore.shared.cachedImage(forTabId: updated.id, isIncognito: updated.isIncognitoSpace)
-                self.dehydratedStandbyView.configure(tabId: updated.id, title: updated.displayTitle, domain: dom, snapshot: snap)
+                let maskIncog = updated.isIncognitoSpace && self.shouldMaskIncognitoThumbnails()
+                let snap = maskIncog ? nil : TabSnapshotStore.shared.cachedImage(forTabId: updated.id, isIncognito: updated.isIncognitoSpace)
+                self.dehydratedStandbyView.configure(
+                    tabId: updated.id,
+                    title: updated.displayTitle,
+                    domain: dom,
+                    snapshot: snap,
+                    isIncognitoPrivacyMasked: maskIncog
+                )
             }
             onCompleted?()
 
@@ -3393,7 +3553,7 @@ final class BrowserViewController: UIViewController,
                 tint: .systemPurple,
                 title: "无痕隐私空间打开"
             ) { [weak self] in
-                self?.createNewTab(in: SpaceProfile.incognitoID, urlString: node.urlString, selectImmediately: true)
+                self?.openNewIncognitoTabFromUI(urlString: node.urlString, source: "bookmark_incognito")
             },
             JBGlassRowItem(
                 symbol: node.isFavorite ? "star.slash.fill" : "star.fill",
@@ -3534,6 +3694,8 @@ final class BrowserViewController: UIViewController,
             let transModeChanged = (prev.effectiveTranslateDisplayMode != updated.effectiveTranslateDisplayMode)
             let bgGuardDisabledNow = (prev.jetsamBgGuardEnabled && !updated.jetsamBgGuardEnabled)
             let appModeFabStyleChanged = (prev.isAppModeTabShortcutEnabled != updated.isAppModeTabShortcutEnabled)
+            let incogLockChanged = (prev.isIncognitoLockEnabled != updated.isIncognitoLockEnabled)
+            let incogThumbPrivacyChanged = (prev.isIncognitoThumbnailPrivacyEnabled != updated.isIncognitoThumbnailPrivacyEnabled)
 
             // Field-by-field merge ONLY for settings edited in BrowserSettingsView.
             // Never overwrite live runtime state: tabs, spaces, spacesMigrationV019Applied,
@@ -3542,6 +3704,9 @@ final class BrowserViewController: UIViewController,
             self.config.addressBarPosition = updated.addressBarPosition
             self.config.autoMinimizeOnScroll = updated.autoMinimizeOnScroll
             self.config.appModeShowTabShortcut = updated.appModeShowTabShortcut
+            self.config.incognitoLockEnabled = updated.incognitoLockEnabled
+            self.config.incognitoThumbnailPrivacyEnabled = updated.incognitoThumbnailPrivacyEnabled
+            self.config.backgroundPrivacyShieldMode = updated.backgroundPrivacyShieldMode
             self.config.searchEngine = updated.searchEngine
             self.config.customSearchTemplate = updated.customSearchTemplate
             self.config.defaultUAMode = updated.defaultUAMode
@@ -3573,6 +3738,15 @@ final class BrowserViewController: UIViewController,
             }
             if appModeFabStyleChanged {
                 self.updateAppModeFloatingButtonAppearance(animated: true)
+            }
+            if incogLockChanged {
+                PrivacyLockManager.shared.applyLockSettingChanged(enabled: self.config.isIncognitoLockEnabled)
+            }
+            if incogThumbPrivacyChanged && self.config.isIncognitoThumbnailPrivacyEnabled {
+                TabSnapshotStore.shared.clearIncognito()
+                if self.currentTab?.isIncognitoSpace == true && !self.dehydratedStandbyView.isHidden {
+                    self.renderActiveTab(keepHibernatedStandby: true)
+                }
             }
             if bgGuardDisabledNow {
                 self.releaseJetsamFloorAsync()

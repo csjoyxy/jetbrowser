@@ -1443,8 +1443,7 @@ extension BrowserViewController: UIContextMenuInteractionDelegate {
                     title: "新建无痕标签页",
                     image: UIImage(systemName: "eye.slash")
                 ) { [weak self] _ in
-                    self?.switchSpace(to: SpaceProfile.incognitoID)
-                    self?.createNewTab(in: SpaceProfile.incognitoID, urlString: "", selectImmediately: true)
+                    self?.openNewIncognitoTabFromUI(source: "bar_context_incognito")
                 }
             ]
             if let cur = currentTab, !cur.isStartPage {

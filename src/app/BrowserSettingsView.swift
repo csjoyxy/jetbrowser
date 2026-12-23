@@ -783,6 +783,51 @@ private struct SecurityAndLockdownSettingsView: View {
             }
 
             Section(
+                header: Text("无痕隐私保护"),
+                footer: Text("开启面容 ID 锁后，进入无痕空间、离开后再次切入或从后台返回均需验证面容 ID 或设备密码；缩略图打码不会抓取无痕页明文预览图；多任务打码会在切换后台瞬间遮蔽画面。")
+            ) {
+                Toggle(
+                    isOn: Binding(
+                        get: { model.config.isIncognitoLockEnabled },
+                        set: { newValue in
+                            guard newValue != model.config.isIncognitoLockEnabled else { return }
+                            if newValue {
+                                guard PrivacyLockManager.canEvaluateDeviceOwnerAuthentication() else {
+                                    model.statusToast = "请先在 iOS 系统设置中开启面容 ID 或锁屏密码，再启用无痕空间锁"
+                                    return
+                                }
+                                model.config.isIncognitoLockEnabled = true
+                                model.statusToast = ""
+                                model.commitChange()
+                            } else {
+                                PrivacyLockManager.shared.authenticateForDisablingLock { granted in
+                                    if granted {
+                                        model.config.isIncognitoLockEnabled = false
+                                        model.statusToast = ""
+                                        model.commitChange()
+                                    } else {
+                                        model.statusToast = "未通过身份验证，已保持无痕空间锁开启"
+                                    }
+                                }
+                            }
+                        }
+                    )
+                ) {
+                    Text("无痕空间面容 ID / 密码锁")
+                }
+
+                Toggle("无痕标签缩略图打码", isOn: $model.config.isIncognitoThumbnailPrivacyEnabled)
+                    .onChange(of: model.config.isIncognitoThumbnailPrivacyEnabled) { _ in model.commitChange() }
+
+                Picker("退后台多任务画面打码", selection: $model.config.effectiveBackgroundPrivacyShieldMode) {
+                    ForEach(BackgroundPrivacyShieldMode.allCases, id: \.self) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .onChange(of: model.config.effectiveBackgroundPrivacyShieldMode) { _ in model.commitChange() }
+            }
+
+            Section(
                 header: Text("网页「锁定模式」防护与白名单联动"),
                 footer: Text("默认对全部网站开启「锁定模式」防护（禁用高危 JIT / WebAssembly / WebGL）；仅当站点位于「安全模式白名单 App」网站库（PerSitePreferences.db）或下方例外白名单时才放行满血 JIT，且新增/移出会双向同步至安全模式数据库。")
             ) {

@@ -849,6 +849,20 @@ struct TabItem: Identifiable, Codable, Equatable {
     }
 }
 
+enum BackgroundPrivacyShieldMode: String, Codable, CaseIterable {
+    case incognitoOnly = "incognito_only"
+    case always = "always"
+    case off = "off"
+
+    var displayName: String {
+        switch self {
+        case .incognitoOnly: return "仅无痕空间"
+        case .always: return "全部空间"
+        case .off: return "关闭"
+        }
+    }
+}
+
 struct BrowserConfig: Codable {
     static let allowedDehydrateMinutes = [0, 10, 20, 30, 60]
 
@@ -893,6 +907,9 @@ struct BrowserConfig: Codable {
     var appModeFabEdge: String? = nil
     var appModeFabYRatio: Double? = nil
     var appModeShowTabShortcut: Bool? = nil
+    var incognitoLockEnabled: Bool? = nil
+    var incognitoThumbnailPrivacyEnabled: Bool? = nil
+    var backgroundPrivacyShieldMode: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case addressBarPosition
@@ -934,6 +951,9 @@ struct BrowserConfig: Codable {
         case appModeFabEdge
         case appModeFabYRatio
         case appModeShowTabShortcut
+        case incognitoLockEnabled
+        case incognitoThumbnailPrivacyEnabled
+        case backgroundPrivacyShieldMode
     }
 
     init() {}
@@ -979,6 +999,9 @@ struct BrowserConfig: Codable {
         appModeFabEdge = try? c.decodeIfPresent(String.self, forKey: .appModeFabEdge)
         appModeFabYRatio = try? c.decodeIfPresent(Double.self, forKey: .appModeFabYRatio)
         appModeShowTabShortcut = try? c.decodeIfPresent(Bool.self, forKey: .appModeShowTabShortcut)
+        incognitoLockEnabled = try? c.decodeIfPresent(Bool.self, forKey: .incognitoLockEnabled)
+        incognitoThumbnailPrivacyEnabled = try? c.decodeIfPresent(Bool.self, forKey: .incognitoThumbnailPrivacyEnabled)
+        backgroundPrivacyShieldMode = try? c.decodeIfPresent(String.self, forKey: .backgroundPrivacyShieldMode)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1022,6 +1045,9 @@ struct BrowserConfig: Codable {
         try c.encodeIfPresent(appModeFabEdge, forKey: .appModeFabEdge)
         try c.encodeIfPresent(appModeFabYRatio, forKey: .appModeFabYRatio)
         try c.encodeIfPresent(appModeShowTabShortcut, forKey: .appModeShowTabShortcut)
+        try c.encodeIfPresent(incognitoLockEnabled, forKey: .incognitoLockEnabled)
+        try c.encodeIfPresent(incognitoThumbnailPrivacyEnabled, forKey: .incognitoThumbnailPrivacyEnabled)
+        try c.encodeIfPresent(backgroundPrivacyShieldMode, forKey: .backgroundPrivacyShieldMode)
     }
 
     var effectiveAppModeFabEdge: String {
@@ -1036,6 +1062,29 @@ struct BrowserConfig: Codable {
     var isAppModeTabShortcutEnabled: Bool {
         get { appModeShowTabShortcut ?? true }
         set { appModeShowTabShortcut = newValue }
+    }
+
+    var isIncognitoLockEnabled: Bool {
+        get { incognitoLockEnabled ?? false }
+        set { incognitoLockEnabled = newValue }
+    }
+
+    var isIncognitoThumbnailPrivacyEnabled: Bool {
+        get { incognitoThumbnailPrivacyEnabled ?? true }
+        set { incognitoThumbnailPrivacyEnabled = newValue }
+    }
+
+    var effectiveBackgroundPrivacyShieldMode: BackgroundPrivacyShieldMode {
+        get {
+            guard let raw = backgroundPrivacyShieldMode,
+                  let parsed = BackgroundPrivacyShieldMode(rawValue: raw) else {
+                return .incognitoOnly
+            }
+            return parsed
+        }
+        set {
+            backgroundPrivacyShieldMode = newValue.rawValue
+        }
     }
 
     var effectiveSpaces: [SpaceProfile] {

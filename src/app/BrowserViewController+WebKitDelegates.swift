@@ -1320,6 +1320,20 @@ setTimeout(function() {
             popupOpenerTabIds[item.id] = openerTabId
         }
         let oldSpaceId = config.activeSpaceId
+        let suppressLockedIncognitoTakeover = (
+            openerSpaceId == SpaceProfile.incognitoID
+            && oldSpaceId != SpaceProfile.incognitoID
+            && PrivacyLockManager.shared.isIncognitoAccessBlockedNow
+        )
+        if suppressLockedIncognitoTakeover {
+            config.tabs.append(item)
+            config.selectedTabIdsBySpace[openerSpaceId] = item.id
+            let childWV = buildWebView(for: item, inheritedConfiguration: configuration)
+            config.save()
+            refreshAddressBarState()
+            JBLog("PRIVACY", "Suppressed silent space switch for locked incognito popup")
+            return childWV
+        }
         if openerSpaceId != oldSpaceId {
             dehydrateLeavingSpaceNonLockedTabs(leavingSpaceId: oldSpaceId, targetSpaceId: openerSpaceId)
         } else {
@@ -1503,7 +1517,7 @@ setTimeout(function() {
                         JBToastBanner.show(in: self.view, message: "已在后台新建标签", symbol: "plus.square.on.square")
                     })
                     items.append(UIAction(title: "无痕隐私打开", image: UIImage(systemName: "eye.slash")) { _ in
-                        self?.createNewTab(in: SpaceProfile.incognitoID, urlString: linkURL.absoluteString, selectImmediately: true)
+                        self?.openNewIncognitoTabFromUI(urlString: linkURL.absoluteString, source: "link_context_incognito")
                     })
                     items.append(UIAction(title: "拷贝链接地址", image: UIImage(systemName: "doc.on.doc")) { _ in
                         UIPasteboard.general.string = linkURL.absoluteString

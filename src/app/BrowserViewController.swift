@@ -470,6 +470,7 @@ final class BrowserViewController: UIViewController,
     var pendingColdCookieReplayByTabId: [String: PendingColdCookieReplay] = [:]
     var coldCookieReplayedNetPIDByTabId: [String: pid_t] = [:]
     var tabLoadGeneration: [String: UInt64] = [:]
+    var pendingSnapshotWorkItemByTabId: [String: DispatchWorkItem] = [:]
     var lastForegroundTransitionUptime: TimeInterval = 0
     var fgTransientRetryEpochByTabId: [String: UInt] = [:]
     var programmaticLoadGenByTabId: [String: UInt64] = [:]
@@ -620,6 +621,7 @@ final class BrowserViewController: UIViewController,
         view.backgroundColor = .systemBackground
         JBLogger.shared.setLevel(config.effectiveLogLevel)
         configurePrivacyLockManager()
+        TabSnapshotStore.shared.setIncognitoThumbnailPrivacyEnabled(config.isIncognitoThumbnailPrivacyEnabled)
 
         syncGlobalLockdownPolicy()
         prewarmPersistentDataStoreCookies()
@@ -1976,12 +1978,24 @@ final class BrowserViewController: UIViewController,
                wv.window != nil,
                wv.bounds.width > 20,
                wv.bounds.height > 20,
-               UIApplication.shared.applicationState == .active,
-               !TabSnapshotStore.shared.hasFreshSnapshot(forTabId: cur.id, isIncognito: cur.isIncognitoSpace, maxAge: 2.5) {
-                if let snap = TabSnapshotStore.captureDownsampledImage(from: wv) {
-                    TabSnapshotStore.shared.store(image: snap, forTabId: cur.id, isIncognito: cur.isIncognitoSpace)
-                } else if cur.keepAliveLocked {
-                    captureSnapshotForTab(id: cur.id)
+               UIApplication.shared.applicationState == .active {
+                let contentKey = snapshotContentKey(forTabId: cur.id, webView: wv)
+                if !TabSnapshotStore.shared.hasFreshSnapshot(
+                    forTabId: cur.id,
+                    isIncognito: cur.isIncognitoSpace,
+                    contentKey: contentKey,
+                    maxAge: 2.5
+                ) {
+                    if let snap = TabSnapshotStore.captureDownsampledImage(from: wv) {
+                        TabSnapshotStore.shared.store(
+                            image: snap,
+                            forTabId: cur.id,
+                            isIncognito: cur.isIncognitoSpace,
+                            contentKey: contentKey
+                        )
+                    } else if cur.keepAliveLocked {
+                        captureSnapshotForTab(id: cur.id)
+                    }
                 }
             }
         }
@@ -2150,7 +2164,29 @@ final class BrowserViewController: UIViewController,
             bgTerminatedActiveTabId = nil
         }
         cleanupUniversalLinkTracking(forTabId: id)
+        cancelPendingSnapshotCapture(forTabId: id)
         tabLoadGeneration.removeValue(forKey: id)
+    }
+
+    func cancelPendingSnapshotCapture(forTabId id: String) {
+        pendingSnapshotWorkItemByTabId.removeValue(forKey: id)?.cancel()
+    }
+
+    func cancelAllPendingSnapshotCaptures() {
+        let items = pendingSnapshotWorkItemByTabId.values
+        pendingSnapshotWorkItemByTabId.removeAll()
+        for item in items {
+            item.cancel()
+        }
+    }
+
+    func snapshotContentKey(forTabId id: String, webView: WKWebView) -> String {
+        let rawURL = webView.url?.absoluteString
+        let urlStr = (rawURL?.isEmpty == false)
+            ? (rawURL ?? "")
+            : (config.tabs.first(where: { $0.id == id })?.urlString ?? "")
+        let scrollBucket = Int((captureScrollRatio(for: webView) * 20.0).rounded())
+        return "\(urlStr)#s\(scrollBucket)"
     }
 
     func closeTab(id: String) {
@@ -2400,16 +2436,41 @@ final class BrowserViewController: UIViewController,
                 stores.append(activeStore)
             }
         }
+        var ranCount = 0
+        var skippedCount = 0
         for store in stores where store.isPersistent {
+            let liveNetPIDs = webViews.values
+                .filter { $0.configuration.websiteDataStore === store }
+                .map { Int32(JBBridgeWebViewNetworkingPID($0)) }
+            let storeKey = ObjectIdentifier(store)
+            let warmedPID = warmedStoreNetPIDs[storeKey].map { Int32($0) }
+            if JBCookiePrewarmGate.shouldSkipPrewarm(
+                isPersistent: store.isPersistent,
+                liveNetPIDs: liveNetPIDs,
+                warmedNetPID: warmedPID
+            ) {
+                skippedCount += 1
+                continue
+            }
+            ranCount += 1
             store.fetchDataRecords(ofTypes: [WKWebsiteDataTypeCookies]) { [weak self] _ in
                 store.httpCookieStore.getAllCookies { cookies in
                     DispatchQueue.main.async {
                         guard let self = self, self.effectiveCookieCount(in: cookies) > 0 else { return }
                         self.markStoreKnownToHaveCookies(store)
+                        let postLiveNetPIDs = self.webViews.values
+                            .filter { $0.configuration.websiteDataStore === store }
+                            .map { JBBridgeWebViewNetworkingPID($0) }
+                        if let firstPID = postLiveNetPIDs.first,
+                           firstPID > 0,
+                           postLiveNetPIDs.allSatisfy({ $0 == firstPID }) {
+                            self.warmedStoreNetPIDs[storeKey] = firstPID
+                        }
                     }
                 }
             }
         }
+        JBLogVerbose("COOKIE", "Prewarm ran=\(ranCount) skipped=\(skippedCount)")
     }
 
     private func retryPendingPurgeSpacesAndPruneFallbackOrphans() {
@@ -2626,6 +2687,7 @@ final class BrowserViewController: UIViewController,
 
     func destroyWebViewCollectingVictims(forTabId id: String, flushPool: Bool = false) -> [NSNumber] {
         cancelPendingAppLinkPrompt(forTabId: id)
+        cancelPendingSnapshotCapture(forTabId: id)
         kvoTokens.removeValue(forKey: id)?.forEach { $0.invalidate() }
         downloadOnlyTabIds.remove(id)
         pendingColdCookieReplayByTabId.removeValue(forKey: id)
@@ -3308,10 +3370,21 @@ final class BrowserViewController: UIViewController,
            let wv = webViews[cur.id],
            wv.window != nil,
            wv.bounds.width > 20,
-           wv.bounds.height > 20,
-           !TabSnapshotStore.shared.hasFreshSnapshot(forTabId: cur.id, isIncognito: cur.isIncognitoSpace, maxAge: 2.5),
-           let snap = TabSnapshotStore.captureDownsampledImage(from: wv) {
-            TabSnapshotStore.shared.store(image: snap, forTabId: cur.id, isIncognito: cur.isIncognitoSpace)
+           wv.bounds.height > 20 {
+            let contentKey = snapshotContentKey(forTabId: cur.id, webView: wv)
+            if !TabSnapshotStore.shared.hasFreshSnapshot(
+                forTabId: cur.id,
+                isIncognito: cur.isIncognitoSpace,
+                contentKey: contentKey,
+                maxAge: 2.5
+            ), let snap = TabSnapshotStore.captureDownsampledImage(from: wv) {
+                TabSnapshotStore.shared.store(
+                    image: snap,
+                    forTabId: cur.id,
+                    isIncognito: cur.isIncognitoSpace,
+                    contentKey: contentKey
+                )
+            }
         }
         config.save()
 
@@ -3946,8 +4019,8 @@ final class BrowserViewController: UIViewController,
             if incogLockChanged {
                 PrivacyLockManager.shared.applyLockSettingChanged(enabled: self.config.isIncognitoLockEnabled)
             }
-            if incogThumbPrivacyChanged && self.config.isIncognitoThumbnailPrivacyEnabled {
-                TabSnapshotStore.shared.clearIncognito()
+            if incogThumbPrivacyChanged {
+                TabSnapshotStore.shared.setIncognitoThumbnailPrivacyEnabled(self.config.isIncognitoThumbnailPrivacyEnabled)
                 if self.currentTab?.isIncognitoSpace == true && !self.dehydratedStandbyView.isHidden {
                     self.renderActiveTab(keepHibernatedStandby: true)
                 }

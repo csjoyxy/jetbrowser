@@ -114,6 +114,234 @@ final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
     }
 }
 
+// JB_GMXHR_CORE_START
+struct GMXHRStreamAccumulator {
+    static let defaultMaxBytes: Int = 4 * 1024 * 1024
+    static let limitExceededErrorMessage: String = "Response exceeds 4MB limit"
+
+    let maxBytes: Int
+    private(set) var buffer: Data = Data()
+    private(set) var exceededLimit: Bool = false
+    private(set) var totalBytesObserved: Int64 = 0
+
+    init(maxBytes: Int = GMXHRStreamAccumulator.defaultMaxBytes) {
+        self.maxBytes = max(0, maxBytes)
+    }
+
+    mutating func checkExpectedContentLength(_ expectedLength: Int64) -> Bool {
+        if expectedLength > Int64(maxBytes) {
+            exceededLimit = true
+            buffer.removeAll(keepingCapacity: false)
+            return false
+        }
+        return true
+    }
+
+    mutating func appendChunk(_ chunk: Data) -> Bool {
+        if exceededLimit {
+            return false
+        }
+        totalBytesObserved += Int64(chunk.count)
+        if chunk.count > maxBytes - buffer.count {
+            exceededLimit = true
+            buffer.removeAll(keepingCapacity: false)
+            return false
+        }
+        buffer.append(chunk)
+        return true
+    }
+
+    func buildResponsePayload(
+        statusCode: Int,
+        statusText: String,
+        finalURL: String,
+        responseHeaders: String,
+        errorDescription: String?,
+        timedOut: Bool
+    ) -> [String: Any] {
+        if exceededLimit {
+            return [
+                "error": Self.limitExceededErrorMessage,
+                "timedOut": false
+            ]
+        }
+        if let errDesc = errorDescription {
+            return [
+                "error": errDesc,
+                "timedOut": timedOut
+            ]
+        }
+        let text = String(data: buffer, encoding: .utf8)
+            ?? String(data: buffer, encoding: .isoLatin1)
+            ?? ""
+        return [
+            "status": statusCode,
+            "statusText": statusText,
+            "finalUrl": finalURL,
+            "responseHeaders": responseHeaders,
+            "responseText": text,
+            "response": text,
+            "readyState": 4
+        ]
+    }
+}
+// JB_GMXHR_CORE_END
+
+private final class GMXHRStreamSessionDelegate: NSObject, URLSessionDataDelegate {
+    private struct ActiveTask {
+        weak var webView: WKWebView?
+        weak var task: URLSessionDataTask?
+        let webViewId: ObjectIdentifier
+        let reqId: String
+        let originalURLString: String
+        var response: URLResponse?
+        var accumulator: GMXHRStreamAccumulator
+    }
+
+    private let lock = NSLock()
+    private var tasks: [Int: ActiveTask] = [:]
+
+    func register(
+        task: URLSessionDataTask,
+        webView: WKWebView,
+        reqId: String,
+        originalURLString: String
+    ) {
+        let active = ActiveTask(
+            webView: webView,
+            task: task,
+            webViewId: ObjectIdentifier(webView),
+            reqId: reqId,
+            originalURLString: originalURLString,
+            response: nil,
+            accumulator: GMXHRStreamAccumulator()
+        )
+        lock.lock()
+        tasks[task.taskIdentifier] = active
+        lock.unlock()
+    }
+
+    func cancelTasks(for webView: WKWebView) {
+        let targetId = ObjectIdentifier(webView)
+        var toCancel: [URLSessionDataTask] = []
+        lock.lock()
+        let keysToRemove = tasks.compactMap { (key, entry) -> Int? in
+            if entry.webViewId == targetId || entry.webView == nil {
+                return key
+            }
+            return nil
+        }
+        for key in keysToRemove {
+            if let removed = tasks.removeValue(forKey: key), let t = removed.task {
+                toCancel.append(t)
+            }
+        }
+        lock.unlock()
+        for t in toCancel {
+            t.cancel()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        let tid = dataTask.taskIdentifier
+        var allow = false
+        lock.lock()
+        if var entry = tasks[tid] {
+            if entry.webView == nil {
+                tasks.removeValue(forKey: tid)
+                allow = false
+            } else {
+                entry.response = response
+                allow = entry.accumulator.checkExpectedContentLength(response.expectedContentLength)
+                tasks[tid] = entry
+            }
+        }
+        lock.unlock()
+        completionHandler(allow ? .allow : .cancel)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive data: Data
+    ) {
+        let tid = dataTask.taskIdentifier
+        var shouldCancel = false
+        lock.lock()
+        if var entry = tasks[tid] {
+            if entry.webView == nil {
+                tasks.removeValue(forKey: tid)
+                shouldCancel = true
+            } else {
+                let ok = entry.accumulator.appendChunk(data)
+                tasks[tid] = entry
+                if !ok {
+                    shouldCancel = true
+                }
+            }
+        } else {
+            shouldCancel = true
+        }
+        lock.unlock()
+        if shouldCancel {
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        let tid = task.taskIdentifier
+        lock.lock()
+        let removed = tasks.removeValue(forKey: tid)
+        lock.unlock()
+
+        guard let entry = removed, let webView = entry.webView else {
+            return
+        }
+
+        let http = (entry.response ?? task.response) as? HTTPURLResponse
+        let code = http?.statusCode ?? 200
+        let statusText = HTTPURLResponse.localizedString(forStatusCode: code)
+        let finalURL = http?.url?.absoluteString ?? entry.originalURLString
+        var hdrLines: [String] = []
+        if let allHeaders = http?.allHeaderFields {
+            for (k, v) in allHeaders {
+                hdrLines.append("\(k): \(v)")
+            }
+        }
+        let headersText = hdrLines.joined(separator: "\r\n")
+        let nsErr = error as NSError?
+        let timedOut = (nsErr?.domain == NSURLErrorDomain && nsErr?.code == NSURLErrorTimedOut)
+        let payload = entry.accumulator.buildResponsePayload(
+            statusCode: code,
+            statusText: statusText,
+            finalURL: finalURL,
+            responseHeaders: headersText,
+            errorDescription: nsErr?.localizedDescription,
+            timedOut: timedOut
+        )
+        let reqId = entry.reqId
+        DispatchQueue.main.async { [weak webView] in
+            guard let webView = webView else { return }
+            webView.callAsyncJavaScript(
+                "if (window.__jbDeliverGMXHR) { window.__jbDeliverGMXHR(id, payload); }",
+                arguments: ["id": reqId, "payload": payload],
+                in: nil,
+                in: .page,
+                completionHandler: nil
+            )
+        }
+    }
+}
+
 final class UserscriptManager {
     static let shared = UserscriptManager()
     static let messageHandlerName = "jbUserscriptBridge"
@@ -121,17 +349,25 @@ final class UserscriptManager {
     private(set) var scripts: [UserscriptItem] = []
     private var kvStore: [String: [String: String]] = [:]
     private let bridgeSecretToken: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-    private let xhrSession: URLSession = {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 20
-        cfg.timeoutIntervalForResource = 30
-        return URLSession(configuration: cfg)
-    }()
+    private let xhrDelegate: GMXHRStreamSessionDelegate
+    private let xhrDelegateQueue: OperationQueue
+    private let xhrSession: URLSession
 
     // Active menu commands registered per WKWebView ObjectIdentifier
     private var menuCommandsByWebView: [ObjectIdentifier: [UserscriptMenuCommand]] = [:]
 
     private init() {
+        let delegate = GMXHRStreamSessionDelegate()
+        let queue = OperationQueue()
+        queue.name = "com.lili.jetbrowser.gmxhr.delegate"
+        queue.maxConcurrentOperationCount = 1
+        queue.qualityOfService = .utility
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 30
+        self.xhrDelegate = delegate
+        self.xhrDelegateQueue = queue
+        self.xhrSession = URLSession(configuration: cfg, delegate: delegate, delegateQueue: queue)
         loadKV()
         loadScripts()
     }
@@ -777,6 +1013,7 @@ final class UserscriptManager {
 
     func removeWebView(_ webView: WKWebView) {
         menuCommandsByWebView.removeValue(forKey: ObjectIdentifier(webView))
+        xhrDelegate.cancelTasks(for: webView)
     }
 
     func menuCommands(for webView: WKWebView?) -> [UserscriptMenuCommand] {
@@ -875,47 +1112,14 @@ final class UserscriptManager {
                 req.httpBody = reqBody.data(using: .utf8)
             }
 
-            xhrSession.dataTask(with: req) { [weak webView] data, resp, err in
-                guard let webView = webView else { return }
-                var responseDict: [String: Any] = [:]
-                if let err = err as NSError? {
-                    responseDict["error"] = err.localizedDescription
-                    responseDict["timedOut"] = (err.domain == NSURLErrorDomain && err.code == NSURLErrorTimedOut)
-                } else {
-                    let maxXHRBytes = 4 * 1024 * 1024
-                    if let data = data, data.count > maxXHRBytes {
-                        responseDict["error"] = "Response exceeds 4MB limit"
-                        responseDict["timedOut"] = false
-                    } else {
-                        let http = resp as? HTTPURLResponse
-                        let code = http?.statusCode ?? 200
-                        var hdrLines: [String] = []
-                        if let allHeaders = http?.allHeaderFields {
-                            for (k, v) in allHeaders {
-                                hdrLines.append("\(k): \(v)")
-                            }
-                        }
-                        let text = data.flatMap { String(data: $0, encoding: .utf8) ?? String(data: $0, encoding: .isoLatin1) } ?? ""
-                        responseDict["status"] = code
-                        responseDict["statusText"] = HTTPURLResponse.localizedString(forStatusCode: code)
-                        responseDict["finalUrl"] = http?.url?.absoluteString ?? urlStr
-                        responseDict["responseHeaders"] = hdrLines.joined(separator: "\r\n")
-                        responseDict["responseText"] = text
-                        responseDict["response"] = text
-                        responseDict["readyState"] = 4
-                    }
-                }
-
-                DispatchQueue.main.async {
-                    webView.callAsyncJavaScript(
-                        "if (window.__jbDeliverGMXHR) { window.__jbDeliverGMXHR(id, payload); }",
-                        arguments: ["id": reqId, "payload": responseDict],
-                        in: nil,
-                        in: .page,
-                        completionHandler: nil
-                    )
-                }
-            }.resume()
+            let task = xhrSession.dataTask(with: req)
+            xhrDelegate.register(
+                task: task,
+                webView: webView,
+                reqId: reqId,
+                originalURLString: urlStr
+            )
+            task.resume()
 
         default:
             break

@@ -1507,9 +1507,19 @@ setTimeout(function() {
 """
                 webView.evaluateJavaScript(js, in: nil, in: .page, completionHandler: nil)
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                self?.captureSnapshotForTab(id: tid)
+            cancelPendingSnapshotCapture(forTabId: tid)
+            let snapWork = DispatchWorkItem { [weak self, weak webView] in
+                guard let self = self else { return }
+                self.pendingSnapshotWorkItemByTabId.removeValue(forKey: tid)
+                guard let webView = webView,
+                      UIApplication.shared.applicationState == .active,
+                      self.webViews[tid] === webView else {
+                    return
+                }
+                self.captureSnapshotForTab(id: tid)
             }
+            pendingSnapshotWorkItemByTabId[tid] = snapWork
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: snapWork)
         }
         PageTranslationEngine.shared.probeAndAutoTranslateIfNeeded(
             on: webView,

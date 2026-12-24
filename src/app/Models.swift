@@ -2034,40 +2034,386 @@ final class HistoryStore {
 
 // MARK: - Ultra-Lightweight Safari Tab Preview Thumbnail Store (Disk JPEG + Bounded LRU, Incognito RAM-Only)
 
+// JB_STEP2A_SNAPSHOT_CORE_START
+enum JBSnapshotGeometry {
+    static let targetMaxPixelWidth: Double = 384.0
+    static let targetMaxPixelHeight: Double = 720.0
+
+    static func targetPixelSize(
+        origWidth: Double,
+        origHeight: Double,
+        maxPixelWidth: Double = targetMaxPixelWidth,
+        maxPixelHeight: Double = targetMaxPixelHeight
+    ) -> (width: Int, height: Int) {
+        guard origWidth > 0, origHeight > 0, maxPixelWidth > 0, maxPixelHeight > 0 else {
+            return (0, 0)
+        }
+        if origWidth <= maxPixelWidth && origHeight <= maxPixelHeight {
+            return (
+                max(20, Int(origWidth.rounded())),
+                max(20, Int(origHeight.rounded()))
+            )
+        }
+        let ratio = min(maxPixelWidth / origWidth, maxPixelHeight / origHeight)
+        return (
+            max(20, Int((origWidth * ratio).rounded())),
+            max(20, Int((origHeight * ratio).rounded()))
+        )
+    }
+
+    static func wkSnapshotWidthPoints(
+        viewWidthPoints: Double,
+        screenScale: Double,
+        maxPixelWidth: Double = targetMaxPixelWidth
+    ) -> Int {
+        let safeScale = max(1.0, screenScale)
+        let desiredPt = ceil(maxPixelWidth / safeScale)
+        return Int(max(120.0, min(viewWidthPoints, desiredPt)))
+    }
+
+    static func estimatedDecodedBytesRGBA(pixelWidth: Int, pixelHeight: Int) -> Int {
+        return max(0, pixelWidth) * max(0, pixelHeight) * 4
+    }
+}
+
+final class JBSnapshotGuardCore {
+    struct LoadToken: Equatable {
+        let tabId: String
+        let resetGen: UInt64
+        let tabGen: UInt64
+        let incogGen: UInt64
+    }
+
+    struct CaptureToken: Equatable {
+        let tabId: String
+        let isIncognito: Bool
+        let resetGen: UInt64
+        let tabGen: UInt64
+        let incogGen: UInt64
+        let captureId: UInt64
+        let contentKey: String
+    }
+
+    private let lock = NSLock()
+    private var storeResetGeneration: UInt64 = 0
+    private var incognitoGeneration: UInt64 = 0
+    private var incognitoPrivacyBlocked: Bool = true
+    private var tabGenerationById: [String: UInt64] = [:]
+    private var nextCaptureId: UInt64 = 0
+    private var inFlightCaptureByTabId: [String: (captureId: UInt64, contentKey: String, isIncognito: Bool)] = [:]
+    private var capturedMetaById: [String: (uptime: TimeInterval, contentKey: String, isIncognito: Bool)] = [:]
+
+    func isIncognitoPrivacyBlocked() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return incognitoPrivacyBlocked
+    }
+
+    @discardableResult
+    func setIncognitoPrivacyBlocked(_ blocked: Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        incognitoPrivacyBlocked = blocked
+        if blocked {
+            incognitoGeneration &+= 1
+            inFlightCaptureByTabId = inFlightCaptureByTabId.filter { !$0.value.isIncognito }
+            capturedMetaById = capturedMetaById.filter { !$0.value.isIncognito }
+            return true
+        }
+        return false
+    }
+
+    func beginLoadToken(forTabId id: String, isIncognito: Bool) -> LoadToken? {
+        lock.lock()
+        defer { lock.unlock() }
+        if isIncognito && incognitoPrivacyBlocked {
+            return nil
+        }
+        return LoadToken(
+            tabId: id,
+            resetGen: storeResetGeneration,
+            tabGen: tabGenerationById[id] ?? 0,
+            incogGen: incognitoGeneration
+        )
+    }
+
+    func canCommitLoadedImage(token: LoadToken, isIncognito: Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if isIncognito && incognitoPrivacyBlocked {
+            return false
+        }
+        return token.resetGen == storeResetGeneration
+            && token.tabGen == (tabGenerationById[token.tabId] ?? 0)
+            && (!isIncognito || token.incogGen == incognitoGeneration)
+    }
+
+    func isFresh(
+        forTabId id: String,
+        isIncognito: Bool,
+        hasCachedImage: Bool,
+        contentKey: String?,
+        maxAge: TimeInterval,
+        now: TimeInterval
+    ) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if isIncognito && incognitoPrivacyBlocked {
+            return false
+        }
+        guard hasCachedImage, let meta = capturedMetaById[id] else {
+            return false
+        }
+        if let key = contentKey, meta.contentKey != key {
+            return false
+        }
+        return (now - meta.uptime) >= 0 && (now - meta.uptime) <= maxAge
+    }
+
+    func shouldSkipCapture(
+        forTabId id: String,
+        isIncognito: Bool,
+        hasCachedImage: Bool,
+        contentKey: String,
+        maxAge: TimeInterval,
+        now: TimeInterval
+    ) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if isIncognito && incognitoPrivacyBlocked {
+            return true
+        }
+        if let inFlight = inFlightCaptureByTabId[id], inFlight.contentKey == contentKey {
+            return true
+        }
+        if hasCachedImage,
+           let meta = capturedMetaById[id],
+           meta.contentKey == contentKey,
+           (now - meta.uptime) >= 0 && (now - meta.uptime) <= maxAge {
+            return true
+        }
+        return false
+    }
+
+    func beginCaptureToken(
+        forTabId id: String,
+        isIncognito: Bool,
+        contentKey: String
+    ) -> CaptureToken? {
+        lock.lock()
+        defer { lock.unlock() }
+        if isIncognito && incognitoPrivacyBlocked {
+            return nil
+        }
+        nextCaptureId &+= 1
+        let cid = nextCaptureId
+        inFlightCaptureByTabId[id] = (captureId: cid, contentKey: contentKey, isIncognito: isIncognito)
+        return CaptureToken(
+            tabId: id,
+            isIncognito: isIncognito,
+            resetGen: storeResetGeneration,
+            tabGen: tabGenerationById[id] ?? 0,
+            incogGen: incognitoGeneration,
+            captureId: cid,
+            contentKey: contentKey
+        )
+    }
+
+    func finishCaptureToken(_ token: CaptureToken) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let cur = inFlightCaptureByTabId[token.tabId], cur.captureId == token.captureId {
+            inFlightCaptureByTabId.removeValue(forKey: token.tabId)
+        }
+    }
+
+    func commitStore(
+        forTabId id: String,
+        isIncognito: Bool,
+        contentKey: String?,
+        expectedToken: CaptureToken?,
+        now: TimeInterval
+    ) -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        if isIncognito && incognitoPrivacyBlocked {
+            return nil
+        }
+        if let token = expectedToken {
+            guard token.tabId == id,
+                  token.isIncognito == isIncognito,
+                  token.resetGen == storeResetGeneration,
+                  token.tabGen == (tabGenerationById[id] ?? 0),
+                  (!isIncognito || token.incogGen == incognitoGeneration) else {
+                return nil
+            }
+        }
+        let newGen = (tabGenerationById[id] ?? 0) &+ 1
+        tabGenerationById[id] = newGen
+        capturedMetaById[id] = (uptime: now, contentKey: contentKey ?? "", isIncognito: isIncognito)
+        return newGen
+    }
+
+    func shouldWriteDiskJPEG(forTabId id: String, writeTabGen: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return (tabGenerationById[id] ?? 0) == writeTabGen
+    }
+
+    func clearCapturedMeta(forTabId id: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        capturedMetaById.removeValue(forKey: id)
+    }
+
+    func markRemoved(tabId id: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        tabGenerationById[id] = (tabGenerationById[id] ?? 0) &+ 1
+        inFlightCaptureByTabId.removeValue(forKey: id)
+        capturedMetaById.removeValue(forKey: id)
+    }
+
+    func markClearIncognito(incognitoTabIds: [String]) {
+        lock.lock()
+        defer { lock.unlock() }
+        incognitoGeneration &+= 1
+        var idsToBump = Set(incognitoTabIds)
+        for (tid, entry) in inFlightCaptureByTabId where entry.isIncognito {
+            idsToBump.insert(tid)
+        }
+        for (tid, meta) in capturedMetaById where meta.isIncognito {
+            idsToBump.insert(tid)
+        }
+        inFlightCaptureByTabId = inFlightCaptureByTabId.filter { !$0.value.isIncognito }
+        capturedMetaById = capturedMetaById.filter { !$0.value.isIncognito }
+        for tid in idsToBump {
+            tabGenerationById[tid] = (tabGenerationById[tid] ?? 0) &+ 1
+        }
+    }
+
+    func markPurgeMemoryCache() {
+        lock.lock()
+        defer { lock.unlock() }
+        storeResetGeneration &+= 1
+        incognitoGeneration &+= 1
+        capturedMetaById.removeAll()
+    }
+
+    func pruneDeadTabGenerations(validTabIds: Set<String>) {
+        lock.lock()
+        defer { lock.unlock() }
+        let inFlightIds = Set(inFlightCaptureByTabId.keys)
+        tabGenerationById = tabGenerationById.filter { validTabIds.contains($0.key) || inFlightIds.contains($0.key) }
+        capturedMetaById = capturedMetaById.filter { validTabIds.contains($0.key) }
+    }
+}
+
+enum JBCookiePrewarmGate {
+    static func shouldSkipPrewarm(
+        isPersistent: Bool,
+        liveNetPIDs: [Int32],
+        warmedNetPID: Int32?
+    ) -> Bool {
+        guard isPersistent else { return true }
+        guard !liveNetPIDs.isEmpty else { return false }
+        if liveNetPIDs.contains(where: { $0 <= 0 }) {
+            return false
+        }
+        guard let warmed = warmedNetPID, warmed > 0 else {
+            return false
+        }
+        return liveNetPIDs.allSatisfy { $0 == warmed }
+    }
+}
+// JB_STEP2A_SNAPSHOT_CORE_END
+
 final class TabSnapshotStore {
     static let shared = TabSnapshotStore()
 
     private let lock = NSLock()
     private let ioQueue = DispatchQueue(label: "com.lili.jetbrowser.snapshots", qos: .utility)
+    private let guardCore = JBSnapshotGuardCore()
     private var memoryCache: [String: UIImage] = [:]
     private var lruOrder: [String] = []
     private var incognitoCache: [String: UIImage] = [:]
     private var incognitoLruOrder: [String] = []
-    private var capturedAtById: [String: TimeInterval] = [:]
     private let maxMemoryItems = 8
     private let maxIncognitoItems = 6
 
     private init() {}
 
-    static func captureDownsampledImage(
-        from view: UIView,
-        maxWidthPoints: CGFloat = 320,
-        maxScale: CGFloat = 1.5
-    ) -> UIImage? {
+    func setIncognitoThumbnailPrivacyEnabled(_ enabled: Bool) {
+        lock.lock()
+        let shouldClear = guardCore.setIncognitoPrivacyBlocked(enabled)
+        if shouldClear {
+            incognitoCache.removeAll()
+            incognitoLruOrder.removeAll()
+        }
+        lock.unlock()
+    }
+
+    static func captureDownsampledImage(from view: UIView) -> UIImage? {
         let bounds = view.bounds
         guard bounds.width > 20, bounds.height > 20 else { return nil }
-        let targetW = min(maxWidthPoints, bounds.width)
-        let ratio = targetW / bounds.width
-        let targetSize = CGSize(
-            width: max(20, floor(targetW)),
-            height: max(20, floor(bounds.height * ratio))
+        let screenScale = Double(max(1.0, UIScreen.main.scale))
+        let targetPx = JBSnapshotGeometry.targetPixelSize(
+            origWidth: Double(bounds.width) * screenScale,
+            origHeight: Double(bounds.height) * screenScale
         )
+        guard targetPx.width > 0, targetPx.height > 0 else { return nil }
+        let targetSize = CGSize(width: CGFloat(targetPx.width), height: CGFloat(targetPx.height))
         let format = UIGraphicsImageRendererFormat()
-        format.scale = min(UIScreen.main.scale, maxScale)
+        format.scale = 1.0
         format.opaque = true
         let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
         return renderer.image { _ in
             view.drawHierarchy(in: CGRect(origin: .zero, size: targetSize), afterScreenUpdates: false)
+        }
+    }
+
+    static func downsampleIfNeeded(_ image: UIImage) -> UIImage {
+        let origPxW: Double
+        let origPxH: Double
+        if let cg = image.cgImage {
+            origPxW = Double(cg.width)
+            origPxH = Double(cg.height)
+        } else {
+            let s = Double(max(1.0, image.scale))
+            origPxW = Double(image.size.width) * s
+            origPxH = Double(image.size.height) * s
+        }
+        guard origPxW > 0, origPxH > 0 else { return image }
+        if origPxW <= JBSnapshotGeometry.targetMaxPixelWidth,
+           origPxH <= JBSnapshotGeometry.targetMaxPixelHeight {
+            return image
+        }
+        let targetPx = JBSnapshotGeometry.targetPixelSize(origWidth: origPxW, origHeight: origPxH)
+        guard targetPx.width > 0, targetPx.height > 0 else { return image }
+
+        let imgScale = max(1.0, image.scale)
+        let thumbPointSize = CGSize(
+            width: CGFloat(targetPx.width) / imgScale,
+            height: CGFloat(targetPx.height) / imgScale
+        )
+        if let thumb = image.preparingThumbnail(of: thumbPointSize) {
+            let thumbW = Double(thumb.cgImage?.width ?? Int((thumb.size.width * thumb.scale).rounded()))
+            let thumbH = Double(thumb.cgImage?.height ?? Int((thumb.size.height * thumb.scale).rounded()))
+            if thumbW <= JBSnapshotGeometry.targetMaxPixelWidth + 2.0,
+               thumbH <= JBSnapshotGeometry.targetMaxPixelHeight + 2.0,
+               thumbW >= Double(targetPx.width) - 4.0,
+               thumbH >= Double(targetPx.height) - 4.0 {
+                return thumb
+            }
+        }
+
+        let targetSize = CGSize(width: CGFloat(targetPx.width), height: CGFloat(targetPx.height))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+        return renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
         }
     }
 
@@ -2076,19 +2422,73 @@ final class TabSnapshotStore {
         return (JBStoragePaths.snapshotsDir as NSString).appendingPathComponent("\(safe).jpg")
     }
 
-    func hasFreshSnapshot(forTabId id: String, isIncognito: Bool, maxAge: TimeInterval = 2.5) -> Bool {
+    func hasFreshSnapshot(
+        forTabId id: String,
+        isIncognito: Bool,
+        contentKey: String? = nil,
+        maxAge: TimeInterval = 2.5
+    ) -> Bool {
         let now = ProcessInfo.processInfo.systemUptime
         lock.lock()
         defer { lock.unlock() }
         let hasImg = isIncognito ? (incognitoCache[id] != nil) : (memoryCache[id] != nil)
-        guard hasImg, let ts = capturedAtById[id] else { return false }
-        return (now - ts) >= 0 && (now - ts) <= maxAge
+        return guardCore.isFresh(
+            forTabId: id,
+            isIncognito: isIncognito,
+            hasCachedImage: hasImg,
+            contentKey: contentKey,
+            maxAge: maxAge,
+            now: now
+        )
+    }
+
+    func shouldSkipCapture(
+        forTabId id: String,
+        isIncognito: Bool,
+        contentKey: String,
+        maxAge: TimeInterval = 2.5
+    ) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        defer { lock.unlock() }
+        let hasImg = isIncognito ? (incognitoCache[id] != nil) : (memoryCache[id] != nil)
+        return guardCore.shouldSkipCapture(
+            forTabId: id,
+            isIncognito: isIncognito,
+            hasCachedImage: hasImg,
+            contentKey: contentKey,
+            maxAge: maxAge,
+            now: now
+        )
+    }
+
+    func beginCaptureToken(
+        forTabId id: String,
+        isIncognito: Bool,
+        contentKey: String
+    ) -> JBSnapshotGuardCore.CaptureToken? {
+        lock.lock()
+        defer { lock.unlock() }
+        return guardCore.beginCaptureToken(
+            forTabId: id,
+            isIncognito: isIncognito,
+            contentKey: contentKey
+        )
+    }
+
+    func finishCaptureToken(_ token: JBSnapshotGuardCore.CaptureToken) {
+        lock.lock()
+        guardCore.finishCaptureToken(token)
+        lock.unlock()
     }
 
     func cachedImage(forTabId id: String, isIncognito: Bool) -> UIImage? {
         lock.lock()
         defer { lock.unlock() }
         if isIncognito {
+            if guardCore.isIncognitoPrivacyBlocked() {
+                return nil
+            }
             if let hit = incognitoCache[id] {
                 touchIncognitoLRULocked(id: id)
                 return hit
@@ -2119,6 +2519,17 @@ final class TabSnapshotStore {
             }
             return
         }
+        lock.lock()
+        let loadToken = guardCore.beginLoadToken(forTabId: id, isIncognito: isIncognito)
+        lock.unlock()
+        guard let token = loadToken else {
+            if Thread.isMainThread {
+                completion(nil)
+            } else {
+                DispatchQueue.main.async { completion(nil) }
+            }
+            return
+        }
         let path = filePath(forTabId: id)
         ioQueue.async { [weak self] in
             guard let self = self else { return }
@@ -2127,55 +2538,62 @@ final class TabSnapshotStore {
                 DispatchQueue.main.async { completion(nil) }
                 return
             }
-            let decoded = raw.preparingForDisplay() ?? raw
-            self.storeInMemoryLRU(id: id, image: decoded)
+            let sized = Self.downsampleIfNeeded(raw)
+            let decoded = sized.preparingForDisplay() ?? sized
+            self.lock.lock()
+            let allowed = self.guardCore.canCommitLoadedImage(token: token, isIncognito: isIncognito)
+            if allowed {
+                self.storeInMemoryLRULocked(id: id, image: decoded)
+            }
+            self.lock.unlock()
             DispatchQueue.main.async {
-                completion(decoded)
+                completion(allowed ? decoded : nil)
             }
         }
     }
 
-    func image(forTabId id: String, isIncognito: Bool) -> UIImage? {
-        if let hit = cachedImage(forTabId: id, isIncognito: isIncognito) {
-            return hit
+    @discardableResult
+    func store(
+        image: UIImage,
+        forTabId id: String,
+        isIncognito: Bool,
+        contentKey: String? = nil,
+        expectedToken: JBSnapshotGuardCore.CaptureToken? = nil
+    ) -> Bool {
+        if isIncognito && guardCore.isIncognitoPrivacyBlocked() {
+            return false
         }
-        if isIncognito { return nil }
-
-        let path = filePath(forTabId: id)
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-              let img = UIImage(data: data) else {
-            return nil
-        }
-        storeInMemoryLRU(id: id, image: img)
-        return img
-    }
-
-    func store(image: UIImage, forTabId id: String, isIncognito: Bool) {
+        let normalized = Self.downsampleIfNeeded(image)
         let now = ProcessInfo.processInfo.systemUptime
-        if isIncognito {
-            lock.lock()
-            if incognitoCache[id] == nil {
-                if incognitoLruOrder.count >= maxIncognitoItems, let oldest = incognitoLruOrder.first {
-                    incognitoLruOrder.removeFirst()
-                    incognitoCache.removeValue(forKey: oldest)
-                    capturedAtById.removeValue(forKey: oldest)
-                }
-                incognitoLruOrder.append(id)
-            } else {
-                touchIncognitoLRULocked(id: id)
-            }
-            incognitoCache[id] = image
-            capturedAtById[id] = now
+        lock.lock()
+        guard let writeGen = guardCore.commitStore(
+            forTabId: id,
+            isIncognito: isIncognito,
+            contentKey: contentKey,
+            expectedToken: expectedToken,
+            now: now
+        ) else {
             lock.unlock()
-            return
+            return false
         }
-        storeInMemoryLRU(id: id, image: image, capturedAt: now)
+        if isIncognito {
+            storeInIncognitoLRULocked(id: id, image: normalized)
+            lock.unlock()
+            return true
+        }
+        storeInMemoryLRULocked(id: id, image: normalized)
+        lock.unlock()
+
         let path = filePath(forTabId: id)
-        ioQueue.async {
-            if let jpeg = image.jpegData(compressionQuality: 0.72) {
+        ioQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard self.guardCore.shouldWriteDiskJPEG(forTabId: id, writeTabGen: writeGen) else { return }
+            if let jpeg = normalized.jpegData(compressionQuality: 0.72) {
+                guard self.guardCore.shouldWriteDiskJPEG(forTabId: id, writeTabGen: writeGen) else { return }
                 try? jpeg.write(to: URL(fileURLWithPath: path), options: .atomic)
             }
         }
+        return true
     }
 
     private func touchLRULocked(id: String) {
@@ -2192,23 +2610,32 @@ final class TabSnapshotStore {
         }
     }
 
-    private func storeInMemoryLRU(id: String, image: UIImage, capturedAt: TimeInterval? = nil) {
-        lock.lock()
+    private func storeInMemoryLRULocked(id: String, image: UIImage) {
         if memoryCache[id] == nil {
             if lruOrder.count >= maxMemoryItems, let oldest = lruOrder.first {
                 lruOrder.removeFirst()
                 memoryCache.removeValue(forKey: oldest)
-                capturedAtById.removeValue(forKey: oldest)
+                guardCore.clearCapturedMeta(forTabId: oldest)
             }
             lruOrder.append(id)
         } else {
             touchLRULocked(id: id)
         }
         memoryCache[id] = image
-        if let ts = capturedAt {
-            capturedAtById[id] = ts
+    }
+
+    private func storeInIncognitoLRULocked(id: String, image: UIImage) {
+        if incognitoCache[id] == nil {
+            if incognitoLruOrder.count >= maxIncognitoItems, let oldest = incognitoLruOrder.first {
+                incognitoLruOrder.removeFirst()
+                incognitoCache.removeValue(forKey: oldest)
+                guardCore.clearCapturedMeta(forTabId: oldest)
+            }
+            incognitoLruOrder.append(id)
+        } else {
+            touchIncognitoLRULocked(id: id)
         }
-        lock.unlock()
+        incognitoCache[id] = image
     }
 
     func remove(forTabId id: String) {
@@ -2217,7 +2644,7 @@ final class TabSnapshotStore {
         lruOrder.removeAll { $0 == id }
         incognitoCache.removeValue(forKey: id)
         incognitoLruOrder.removeAll { $0 == id }
-        capturedAtById.removeValue(forKey: id)
+        guardCore.markRemoved(tabId: id)
         lock.unlock()
 
         let path = filePath(forTabId: id)
@@ -2228,30 +2655,28 @@ final class TabSnapshotStore {
 
     func clearIncognito() {
         lock.lock()
-        for id in incognitoCache.keys {
-            capturedAtById.removeValue(forKey: id)
-        }
+        let incIds = Array(incognitoCache.keys)
         incognitoCache.removeAll()
         incognitoLruOrder.removeAll()
+        guardCore.markClearIncognito(incognitoTabIds: incIds)
         lock.unlock()
     }
 
     func purgeMemoryCache() {
         lock.lock()
-        for id in memoryCache.keys {
-            capturedAtById.removeValue(forKey: id)
-        }
-        for id in incognitoCache.keys {
-            capturedAtById.removeValue(forKey: id)
-        }
         memoryCache.removeAll()
         lruOrder.removeAll()
         incognitoCache.removeAll()
         incognitoLruOrder.removeAll()
+        guardCore.markPurgeMemoryCache()
         lock.unlock()
     }
 
     func pruneOrphanFiles(validTabIds: Set<String>) {
+        lock.lock()
+        guardCore.pruneDeadTabGenerations(validTabIds: validTabIds)
+        lock.unlock()
+
         let validFiles = Set(validTabIds.map { "\($0.replacingOccurrences(of: "/", with: "_")).jpg" })
         let dir = JBStoragePaths.snapshotsDir
         ioQueue.async {

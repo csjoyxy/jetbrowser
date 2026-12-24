@@ -387,7 +387,11 @@ extension BrowserViewController {
 
     // MARK: - Module 6: Lossless Tab Dehydration, Memory Warning LRU & 0%-Power Jetsam Guard
 
-    func captureSnapshotForTab(id: String, completion: (() -> Void)? = nil) {
+    func captureSnapshotForTab(
+        id: String,
+        maxFreshAge: TimeInterval = 2.5,
+        completion: (() -> Void)? = nil
+    ) {
         guard let wv = webViews[id],
               let tab = config.tabs.first(where: { $0.id == id }),
               !tab.isStartPage,
@@ -397,15 +401,63 @@ extension BrowserViewController {
             completion?()
             return
         }
+        let isIncog = tab.isIncognitoSpace
+        let contentKey = snapshotContentKey(forTabId: id, webView: wv)
+        if TabSnapshotStore.shared.shouldSkipCapture(
+            forTabId: id,
+            isIncognito: isIncog,
+            contentKey: contentKey,
+            maxAge: maxFreshAge
+        ) {
+            completion?()
+            return
+        }
+        guard let token = TabSnapshotStore.shared.beginCaptureToken(
+            forTabId: id,
+            isIncognito: isIncog,
+            contentKey: contentKey
+        ) else {
+            completion?()
+            return
+        }
+        let startLoadGen = tabLoadGeneration[id] ?? 0
         let snapCfg = WKSnapshotConfiguration()
         snapCfg.afterScreenUpdates = false
-        snapCfg.snapshotWidth = NSNumber(value: Int(min(320, max(220, wv.bounds.width))))
-        let isIncog = tab.isIncognitoSpace
-        wv.takeSnapshot(with: snapCfg) { image, _ in
-            if let img = image {
-                TabSnapshotStore.shared.store(image: img, forTabId: id, isIncognito: isIncog)
+        snapCfg.snapshotWidth = NSNumber(
+            value: JBSnapshotGeometry.wkSnapshotWidthPoints(
+                viewWidthPoints: Double(wv.bounds.width),
+                screenScale: Double(UIScreen.main.scale)
+            )
+        )
+        wv.takeSnapshot(with: snapCfg) { [weak self, weak wv] image, _ in
+            defer {
+                TabSnapshotStore.shared.finishCaptureToken(token)
+                completion?()
             }
-            completion?()
+            guard let self = self,
+                  let wv = wv,
+                  let img = image else {
+                return
+            }
+            guard self.webViews[id] === wv,
+                  (self.tabLoadGeneration[id] ?? 0) == startLoadGen else {
+                return
+            }
+            guard !(isIncog && self.config.isIncognitoThumbnailPrivacyEnabled) else {
+                return
+            }
+            if isIncog {
+                guard self.config.tabs.contains(where: { $0.id == id && $0.isIncognitoSpace }) else {
+                    return
+                }
+            }
+            TabSnapshotStore.shared.store(
+                image: img,
+                forTabId: id,
+                isIncognito: isIncog,
+                contentKey: contentKey,
+                expectedToken: token
+            )
         }
     }
 
@@ -446,10 +498,21 @@ extension BrowserViewController {
             && wv.bounds.height > 20
             && UIApplication.shared.applicationState == .active
             && !reason.contains("terminated")
-            && !(config.tabs[idx].isIncognitoSpace && config.isIncognitoThumbnailPrivacyEnabled)
-            && !TabSnapshotStore.shared.hasFreshSnapshot(forTabId: id, isIncognito: config.tabs[idx].isIncognitoSpace, maxAge: 2.5),
-           let snap = TabSnapshotStore.captureDownsampledImage(from: wv) {
-            TabSnapshotStore.shared.store(image: snap, forTabId: id, isIncognito: config.tabs[idx].isIncognitoSpace)
+            && !(config.tabs[idx].isIncognitoSpace && config.isIncognitoThumbnailPrivacyEnabled) {
+            let contentKey = snapshotContentKey(forTabId: id, webView: wv)
+            if !TabSnapshotStore.shared.hasFreshSnapshot(
+                forTabId: id,
+                isIncognito: config.tabs[idx].isIncognitoSpace,
+                contentKey: contentKey,
+                maxAge: 2.5
+            ), let snap = TabSnapshotStore.captureDownsampledImage(from: wv) {
+                TabSnapshotStore.shared.store(
+                    image: snap,
+                    forTabId: id,
+                    isIncognito: config.tabs[idx].isIncognitoSpace,
+                    contentKey: contentKey
+                )
+            }
         }
         if !downloadOnlyTabIds.contains(id) {
             let liveURL = JBURLHelper.sanitizePersistedURL(wv.url?.absoluteString)
@@ -1900,6 +1963,7 @@ extension BrowserViewController {
         }
         resetRotationZoomTracking()
 
+        cancelAllPendingSnapshotCaptures()
         if !isRapidBounce {
             captureCurrentTabScrollRatio()
             if let cur = currentTab,

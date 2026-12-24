@@ -32,14 +32,15 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
                 "BOOT",
                 "=== JetBrowser v\(JBBridgeVersion()) (build \(bootBuild), \(JBBridgeGitCommit()), pid \(getpid()), \(bootDate)) ==="
             )
+            let spi = JBBridgeProbePrivateWebKitSPIs()
+            let bf = (spi["clearBFCache"]?.boolValue == true)
+            let fc = (spi["flushCookiesComp"]?.boolValue == true)
+            let fa = (spi["flushCookiesAlt"]?.boolValue == true)
+            let wc = (spi["clearWebProcessCache"]?.boolValue == true)
+            JBLog("PROBE-SPI", "clearBFCache=\(bf) flushCookiesWithComp=\(fc) flushCookiesAlt=\(fa) clearWebProcessCache=\(wc)")
         }
         let lockdownMode = JBLockdownPolicy.bridgeOverrideMode(for: initialConfig.lockdownGlobalPolicy)
         _ = JBBridgeSyncProcessLockdownState(lockdownMode)
-
-        // Pre-warm WebKit.Networking & disk Cookies.binarycookies in parallel with UI construction
-        let defaultStore = WKWebsiteDataStore.default()
-        defaultStore.fetchDataRecords(ofTypes: [WKWebsiteDataTypeCookies]) { _ in }
-        defaultStore.httpCookieStore.getAllCookies { _ in }
 
         let rootVC = BrowserViewController()
         self.browserRootVC = rootVC

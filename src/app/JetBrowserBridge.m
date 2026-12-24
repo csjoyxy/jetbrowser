@@ -494,6 +494,22 @@ void JBBridgeTrimWebViewMemory(WKWebView *webView, BOOL clearBFCache, BOOL suspe
     }
 }
 
+NSDictionary<NSString *, NSNumber *> *JBBridgeProbePrivateWebKitSPIs(void) {
+    BOOL clearBFCache = [WKWebView instancesRespondToSelector:NSSelectorFromString(@"_clearBackForwardCache")];
+    BOOL flushCookiesComp = [WKHTTPCookieStore instancesRespondToSelector:NSSelectorFromString(@"_flushCookiesWithCompletionHandler:")];
+    BOOL flushCookiesAlt = [WKHTTPCookieStore instancesRespondToSelector:NSSelectorFromString(@"_flushCookies")];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    BOOL clearWebProcessCache = [WKProcessPool instancesRespondToSelector:NSSelectorFromString(@"_clearWebProcessCache")];
+#pragma clang diagnostic pop
+    return @{
+        @"clearBFCache": @(clearBFCache),
+        @"flushCookiesComp": @(flushCookiesComp),
+        @"flushCookiesAlt": @(flushCookiesAlt),
+        @"clearWebProcessCache": @(clearWebProcessCache)
+    };
+}
+
 void JBBridgeReapWebContentPIDsAsync(NSArray<NSNumber *> *victimPIDs,
                                      NSArray<NSNumber *> *protectedPIDs) {
     if (victimPIDs.count == 0) return;
@@ -1101,8 +1117,8 @@ static BOOL JBCopyPOSIXFileForStaging(NSString *src, NSString *dst) {
     return ok;
 }
 
-static void JBReadLockdownDomainsFromSQLite(NSString *dbPath, NSMutableSet<NSString *> *domainsOut) {
-    if (dbPath.length == 0) return;
+static BOOL JBReadLockdownDomainsFromSQLite(NSString *dbPath, NSMutableSet<NSString *> *domainsOut) {
+    if (dbPath.length == 0) return NO;
 
     sqlite3 *db = NULL;
     NSString *tempStageDir = nil;
@@ -1133,9 +1149,13 @@ static void JBReadLockdownDomainsFromSQLite(NSString *dbPath, NSMutableSet<NSStr
             if (JBCopyPOSIXFileForStaging(dbPath, stagedDB)) {
                 (void)JBCopyPOSIXFileForStaging([dbPath stringByAppendingString:@"-wal"], [stagedDB stringByAppendingString:@"-wal"]);
                 (void)JBCopyPOSIXFileForStaging([dbPath stringByAppendingString:@"-shm"], [stagedDB stringByAppendingString:@"-shm"]);
-                if (sqlite3_open_v2(stagedDB.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
+                if (sqlite3_open_v2(stagedDB.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK && db != NULL) {
                     sqlite3_busy_timeout(db, 600);
-                    canQuery = YES;
+                    sqlite3_stmt *probe2 = NULL;
+                    if (sqlite3_prepare_v2(db, "SELECT 1 FROM preference_values LIMIT 1;", -1, &probe2, NULL) == SQLITE_OK) {
+                        canQuery = YES;
+                    }
+                    if (probe2) sqlite3_finalize(probe2);
                 }
             }
         }
@@ -1174,6 +1194,7 @@ static void JBReadLockdownDomainsFromSQLite(NSString *dbPath, NSMutableSet<NSStr
     if (tempStageDir.length > 0) {
         [[NSFileManager defaultManager] removeItemAtPath:tempStageDir error:nil];
     }
+    return canQuery;
 }
 
 static NSString *JBResolveSafariPerSiteDBHintPath(void) {
@@ -1198,7 +1219,8 @@ static NSString *JBResolveSafariPerSiteDBHintPath(void) {
     return @"";
 }
 
-NSArray<NSString *> *JBBridgeLoadLockdownWhitelistedDomains(void) {
+NSDictionary<NSString *, id> *JBBridgeLoadLockdownWhitelistedDomainsWithStats(void) {
+    uint64_t t0 = JBMonotonicMillis();
     NSMutableOrderedSet<NSString *> *dbPaths = [NSMutableOrderedSet orderedSet];
     NSFileManager *fm = [NSFileManager defaultManager];
 
@@ -1224,11 +1246,28 @@ NSArray<NSString *> *JBBridgeLoadLockdownWhitelistedDomains(void) {
     [dbPaths addObject:@"/var/mobile/Library/Safari/PerSitePreferences.db"];
 
     NSMutableSet<NSString *> *domains = [NSMutableSet set];
+    NSMutableSet<NSString *> *seenDirectInodes = [NSMutableSet set];
+    NSInteger directDBs = 0;
     for (NSString *path in dbPaths) {
-        if (path.fileSystemRepresentation && access(path.fileSystemRepresentation, R_OK) == 0) {
-            JBReadLockdownDomainsFromSQLite(path, domains);
+        const char *cpath = path.fileSystemRepresentation;
+        if (cpath && access(cpath, R_OK) == 0) {
+            if (JBReadLockdownDomainsFromSQLite(path, domains)) {
+                struct stat st;
+                if (stat(cpath, &st) == 0) {
+                    NSString *inodeKey = [NSString stringWithFormat:@"%lld:%llu", (long long)st.st_dev, (unsigned long long)st.st_ino];
+                    if (![seenDirectInodes containsObject:inodeKey]) {
+                        [seenDirectInodes addObject:inodeKey];
+                        directDBs += 1;
+                    }
+                } else {
+                    directDBs += 1;
+                }
+            }
         }
     }
+
+    NSInteger domainsBeforeStage = (NSInteger)domains.count;
+    NSInteger stagedDBs = 0;
 
     // 4. Root-level container staging via jetbrowserctl --stage-safari-ldm (reads 0700 SystemGroup & MobileSafari containers)
     NSString *stageRoot = [NSString stringWithFormat:@"/var/mobile/Library/JetBrowser/.ldm_stage_%u", arc4random()];
@@ -1240,14 +1279,34 @@ NSArray<NSString *> *JBBridgeLoadLockdownWhitelistedDomains(void) {
             for (NSString *fname in stagedFiles) {
                 if ([fname hasSuffix:@".db"]) {
                     NSString *fullPath = [stageRoot stringByAppendingPathComponent:fname];
-                    JBReadLockdownDomainsFromSQLite(fullPath, domains);
+                    if (JBReadLockdownDomainsFromSQLite(fullPath, domains)) {
+                        stagedDBs += 1;
+                    }
                 }
             }
         }
         [fm removeItemAtPath:stageRoot error:nil];
     }
 
-    return [[domains allObjects] sortedArrayUsingSelector:@selector(compare:)];
+    NSInteger rootOnlyDBs = (stagedDBs > directDBs) ? (stagedDBs - directDBs) : 0;
+    NSInteger rootOnlyDomains = ((NSInteger)domains.count > domainsBeforeStage) ? ((NSInteger)domains.count - domainsBeforeStage) : 0;
+    NSInteger elapsedMs = (NSInteger)(JBMonotonicMillis() - t0);
+    NSArray<NSString *> *sorted = [[domains allObjects] sortedArrayUsingSelector:@selector(compare:)];
+
+    return @{
+        @"domains": sorted,
+        @"directDBs": @(directDBs),
+        @"stagedDBs": @(stagedDBs),
+        @"rootOnlyDBs": @(rootOnlyDBs),
+        @"rootOnlyDomains": @(rootOnlyDomains),
+        @"ms": @(elapsedMs)
+    };
+}
+
+NSArray<NSString *> *JBBridgeLoadLockdownWhitelistedDomains(void) {
+    NSDictionary<NSString *, id> *stats = JBBridgeLoadLockdownWhitelistedDomainsWithStats();
+    NSArray<NSString *> *domains = stats[@"domains"];
+    return [domains isKindOfClass:[NSArray class]] ? domains : @[];
 }
 
 static BOOL JBWriteDomainToSingleSQLiteDB(NSString *dbPath, NSString *cleanDomain, BOOL whitelisted) {

@@ -491,6 +491,9 @@ final class BrowserViewController: UIViewController,
         UserDefaults.standard.stringArray(forKey: "jb_cached_sys_lockdown_domains_v1") ?? []
     )
     var lockdownRefreshGeneration: UInt64 = 0
+    let lockdownGenLock = NSLock()
+    var mirroredLockdownRefreshGen: UInt64 = 0
+    var lockdownStaleDropCount: Int = 0
     var lockdownWhitelistedDomains: Set<String> = []
     var lastLoggedLockdownSignature: String? = nil
     var lastUserTouchTime: TimeInterval = 0
@@ -501,6 +504,38 @@ final class BrowserViewController: UIViewController,
     let bgStateLock = NSLock()
     var mirroredBgEpoch: UInt64 = 1
     var mirroredInBackground: Bool = false
+    let fgApplyGenLock = NSLock()
+    var mirroredFgApplyDispatchGen: UInt64 = 0
+    struct FgJetsamProbeCounters {
+        var w1of1Ran: Int = 0
+        var w1of1Hit: Int = 0
+        var w1Ran: Int = 0
+        var w1Hit: Int = 0
+        var w2Ran: Int = 0
+        var w2Hit: Int = 0
+        var w3Ran: Int = 0
+        var w3Hit: Int = 0
+        var idleRan: Int = 0
+        var idleHit: Int = 0
+        var otherRan: Int = 0
+        var otherHit: Int = 0
+        var dropGen: Int = 0
+        var dropBg: Int = 0
+        var totalSinceFlush: Int = 0
+    }
+    let fgJetsamProbeLock = NSLock()
+    var fgJetsamProbeCounters = FgJetsamProbeCounters()
+    struct ULProbeCounters {
+        var probes: Int = 0
+        var hits: Int = 0
+        var misses: Int = 0
+        var timeouts: Int = 0
+        var spiFalseHit: Int = 0
+        var spiUnavailHit: Int = 0
+        var sumMs: Int = 0
+        var maxMs: Int = 0
+    }
+    var ulProbeCounters = ULProbeCounters()
     var bgEpochCounter: UInt = 1 {
         didSet { syncBackgroundStateMirror() }
     }

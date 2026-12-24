@@ -386,6 +386,7 @@ window.__jbTranslateCtl.activate(\(modeLit), \(langLit), \(epoch));
             let curState = states[oid]
             stateLock.unlock()
             guard let st = curState, st.isActive, st.epoch == epoch else { return }
+            let isIncognito = !webView.configuration.websiteDataStore.isPersistent
 
             let provider = config.effectiveTranslateProvider
             let targetLang = config.effectiveTranslateTargetLang
@@ -426,7 +427,7 @@ window.__jbTranslateCtl.activate(\(modeLit), \(langLit), \(epoch));
                 provider: provider,
                 targetLang: targetLang,
                 config: config,
-                bypassCacheWrite: false
+                bypassCacheWrite: isIncognito
             ) { [weak self, weak webView] results, firstError in
                 guard let self = self, let webView = webView else { return }
                 self.stateLock.lock()

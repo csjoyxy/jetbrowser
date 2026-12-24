@@ -6,7 +6,198 @@ import UniformTypeIdentifiers
 
 // MARK: - BrowserViewController + Memory & Lockdown Governance
 
+enum LosslessTrimOutcome: Equatable {
+    case skippedCooldown
+    case noopLockedGuard
+    case executed
+}
+
+enum JBQueueStaleGate {
+    enum ForegroundApplyDecision: Equatable {
+        case execute
+        case skipBackground
+        case skipStaleGeneration
+    }
+
+    static func shouldExecuteLockdownRefresh(queuedGen: UInt64, currentGen: UInt64) -> Bool {
+        queuedGen == currentGen
+    }
+
+    static func evaluateForegroundJetsamApply(
+        queuedApplyGen: UInt64,
+        currentApplyGen: UInt64,
+        queuedBgEpoch: UInt64,
+        currentBgEpoch: UInt64,
+        inBackground: Bool
+    ) -> ForegroundApplyDecision {
+        if inBackground || queuedBgEpoch != currentBgEpoch {
+            return .skipBackground
+        }
+        if queuedApplyGen != currentApplyGen {
+            return .skipStaleGeneration
+        }
+        return .execute
+    }
+
+    static func hasJetsamBandChange(in output: String) -> Bool {
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("OK ") || line.hasPrefix("OVER_MEM ") else { continue }
+            var beforeVal: String? = nil
+            var afterVal: String? = nil
+            for part in line.split(separator: " ") {
+                if part.hasPrefix("before=") {
+                    beforeVal = String(part.dropFirst("before=".count))
+                } else if part.hasPrefix("after=") {
+                    afterVal = String(part.dropFirst("after=".count))
+                }
+            }
+            if let b = beforeVal, let a = afterVal, b != a {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func classifyLosslessTrimOutcome(
+        deep: Bool,
+        poolGCExecuted: Bool,
+        hostCacheCleaned: Bool,
+        kernelTrimScheduled: Bool
+    ) -> LosslessTrimOutcome {
+        if deep || poolGCExecuted || hostCacheCleaned || kernelTrimScheduled {
+            return .executed
+        }
+        return .noopLockedGuard
+    }
+}
+
 extension BrowserViewController {
+    private func storeLockdownRefreshGen(_ gen: UInt64) {
+        lockdownGenLock.lock()
+        mirroredLockdownRefreshGen = gen
+        lockdownGenLock.unlock()
+    }
+
+    private func snapshotLockdownRefreshGen() -> UInt64 {
+        lockdownGenLock.lock()
+        let gen = mirroredLockdownRefreshGen
+        lockdownGenLock.unlock()
+        return gen
+    }
+
+    private func recordLockdownStaleDrop() {
+        lockdownGenLock.lock()
+        lockdownStaleDropCount += 1
+        lockdownGenLock.unlock()
+    }
+
+    private func takeLockdownStaleDropCount() -> Int {
+        lockdownGenLock.lock()
+        let count = lockdownStaleDropCount
+        lockdownStaleDropCount = 0
+        lockdownGenLock.unlock()
+        return count
+    }
+
+    func bumpFgApplyDispatchGen() -> UInt64 {
+        fgApplyGenLock.lock()
+        mirroredFgApplyDispatchGen &+= 1
+        let next = mirroredFgApplyDispatchGen
+        fgApplyGenLock.unlock()
+        return next
+    }
+
+    func snapshotFgApplyDispatchGen() -> UInt64 {
+        fgApplyGenLock.lock()
+        let cur = mirroredFgApplyDispatchGen
+        fgApplyGenLock.unlock()
+        return cur
+    }
+
+    private func recordFgJetsamProbeDrop(background: Bool) {
+        var snapshotToFlush: FgJetsamProbeCounters? = nil
+        fgJetsamProbeLock.lock()
+        if background {
+            fgJetsamProbeCounters.dropBg += 1
+        } else {
+            fgJetsamProbeCounters.dropGen += 1
+        }
+        fgJetsamProbeCounters.totalSinceFlush += 1
+        if fgJetsamProbeCounters.totalSinceFlush >= 20 {
+            snapshotToFlush = fgJetsamProbeCounters
+            fgJetsamProbeCounters = FgJetsamProbeCounters()
+        }
+        fgJetsamProbeLock.unlock()
+        if let s = snapshotToFlush {
+            logFgJetsamProbeSummary(s)
+        }
+    }
+
+    private func recordFgJetsamProbeExecution(reason: String, bandChanged: Bool) {
+        var snapshotToFlush: FgJetsamProbeCounters? = nil
+        fgJetsamProbeLock.lock()
+        switch reason {
+        case "wave_1of1":
+            fgJetsamProbeCounters.w1of1Ran += 1
+            if bandChanged { fgJetsamProbeCounters.w1of1Hit += 1 }
+        case "wave_1of3":
+            fgJetsamProbeCounters.w1Ran += 1
+            if bandChanged { fgJetsamProbeCounters.w1Hit += 1 }
+        case "wave_2of3":
+            fgJetsamProbeCounters.w2Ran += 1
+            if bandChanged { fgJetsamProbeCounters.w2Hit += 1 }
+        case "wave_3of3":
+            fgJetsamProbeCounters.w3Ran += 1
+            if bandChanged { fgJetsamProbeCounters.w3Hit += 1 }
+        case "idle_tick":
+            fgJetsamProbeCounters.idleRan += 1
+            if bandChanged { fgJetsamProbeCounters.idleHit += 1 }
+        default:
+            fgJetsamProbeCounters.otherRan += 1
+            if bandChanged { fgJetsamProbeCounters.otherHit += 1 }
+        }
+        fgJetsamProbeCounters.totalSinceFlush += 1
+        if fgJetsamProbeCounters.totalSinceFlush >= 20 {
+            snapshotToFlush = fgJetsamProbeCounters
+            fgJetsamProbeCounters = FgJetsamProbeCounters()
+        }
+        fgJetsamProbeLock.unlock()
+        if let s = snapshotToFlush {
+            logFgJetsamProbeSummary(s)
+        }
+    }
+
+    func flushFgJetsamProbeSummaryIfNeeded(force: Bool = false) {
+        var snapshotToFlush: FgJetsamProbeCounters? = nil
+        fgJetsamProbeLock.lock()
+        if fgJetsamProbeCounters.totalSinceFlush > 0 && (force || fgJetsamProbeCounters.totalSinceFlush >= 20) {
+            snapshotToFlush = fgJetsamProbeCounters
+            fgJetsamProbeCounters = FgJetsamProbeCounters()
+        }
+        fgJetsamProbeLock.unlock()
+        if let s = snapshotToFlush {
+            logFgJetsamProbeSummary(s)
+        }
+    }
+
+    private func logFgJetsamProbeSummary(_ s: FgJetsamProbeCounters) {
+        JBLog(
+            "PROBE-JETSAM",
+            "w1of1=\(s.w1of1Hit)/\(s.w1of1Ran) w1=\(s.w1Hit)/\(s.w1Ran) w2=\(s.w2Hit)/\(s.w2Ran) w3=\(s.w3Hit)/\(s.w3Ran) idle=\(s.idleHit)/\(s.idleRan) dropGen=\(s.dropGen) dropBg=\(s.dropBg)"
+        )
+    }
+
+    func flushUniversalLinkProbeSummaryIfNeeded() {
+        let c = ulProbeCounters
+        guard c.probes > 0 else { return }
+        ulProbeCounters = ULProbeCounters()
+        let avgMs = c.probes > 0 ? (c.sumMs / c.probes) : 0
+        JBLog(
+            "PROBE-UL",
+            "probes=\(c.probes) hits=\(c.hits) misses=\(c.misses) timeouts=\(c.timeouts) spiFalseHit=\(c.spiFalseHit) spiUnavailHit=\(c.spiUnavailHit) avgMs=\(avgMs) maxMs=\(c.maxMs)"
+        )
+    }
     private func rebuildMergedLockdownDomains() {
         var merged = cachedSystemLockdownDomains
         for dom in config.effectiveCustomWhitelist {
@@ -34,14 +225,34 @@ extension BrowserViewController {
 
         lockdownRefreshGeneration &+= 1
         let gen = lockdownRefreshGeneration
+        storeLockdownRefreshGen(gen)
         let policySnapshot = config.lockdownGlobalPolicy
 
         BrowserViewController.lockdownIOQueue.async { [weak self] in
+            guard let self = self,
+                  JBQueueStaleGate.shouldExecuteLockdownRefresh(
+                      queuedGen: gen,
+                      currentGen: self.snapshotLockdownRefreshGen()
+                  ) else {
+                self?.recordLockdownStaleDrop()
+                return
+            }
             let sysEnabled = JBBridgeIsSystemLockdownModeEnabled()
             let bypassIgnored = JBBridgeIsLockdownBypassIgnored()
-            let syncedDomains = JBBridgeLoadLockdownWhitelistedDomains()
+            let ldmStats = JBBridgeLoadLockdownWhitelistedDomainsWithStats()
+            let syncedDomains = (ldmStats["domains"] as? [String]) ?? []
+            let directDBs = (ldmStats["directDBs"] as? NSNumber)?.intValue ?? 0
+            let stagedDBs = (ldmStats["stagedDBs"] as? NSNumber)?.intValue ?? 0
+            let rootOnlyDBs = (ldmStats["rootOnlyDBs"] as? NSNumber)?.intValue ?? 0
+            let rootOnlyDomains = (ldmStats["rootOnlyDomains"] as? NSNumber)?.intValue ?? 0
+            let ldmMs = (ldmStats["ms"] as? NSNumber)?.intValue ?? 0
             let cleanedSys = Set(syncedDomains.map { $0.lowercased() }.filter { !$0.isEmpty })
             UserDefaults.standard.set(cleanedSys.sorted(), forKey: BrowserViewController.cachedSystemLockdownDomainsKey)
+            let dropGen = self.takeLockdownStaleDropCount()
+            JBLog(
+                "PROBE-LDM",
+                "directDBs=\(directDBs) stagedDBs=\(stagedDBs) rootOnlyDBs=\(rootOnlyDBs) rootOnlyDomains=\(rootOnlyDomains) total=\(cleanedSys.count) ms=\(ldmMs) dropGen=\(dropGen)"
+            )
 
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, self.lockdownRefreshGeneration == gen else { return }
@@ -631,11 +842,34 @@ extension BrowserViewController {
         lastForegroundJetsamPIDSpecs = specs
 
         let modeLabel = globalGuard ? "global" : "locked_only"
-        BrowserViewController.jetsamCtlQueue.async {
+        let myApplyGen = bumpFgApplyDispatchGen()
+        let startBgSnap = snapshotBackgroundStateMirror()
+        BrowserViewController.jetsamCtlQueue.async { [weak self] in
+            guard let self = self else { return }
+            let curBgSnap = self.snapshotBackgroundStateMirror()
+            let decision = JBQueueStaleGate.evaluateForegroundJetsamApply(
+                queuedApplyGen: myApplyGen,
+                currentApplyGen: self.snapshotFgApplyDispatchGen(),
+                queuedBgEpoch: startBgSnap.bgEpoch,
+                currentBgEpoch: curBgSnap.bgEpoch,
+                inBackground: curBgSnap.inBackground
+            )
+            switch decision {
+            case .skipBackground:
+                self.recordFgJetsamProbeDrop(background: true)
+                return
+            case .skipStaleGeneration:
+                self.recordFgJetsamProbeDrop(background: false)
+                return
+            case .execute:
+                break
+            }
             var args = ["--apply", "\(band)", "\(maxMB)"]
             args.append(contentsOf: specs)
             var rc: Int32 = -1
             let out = JBBridgeRunJetBrowserCtl(args, &rc)
+            let bandChanged = JBQueueStaleGate.hasJetsamBandChange(in: out)
+            self.recordFgJetsamProbeExecution(reason: reason, bandChanged: bandChanged)
             let suppressUnchangedLog = (reason == "idle_tick" || reason == "wave_2of3" || reason == "wave_3of3")
             let shouldLog = !suppressUnchangedLog || BrowserViewController.hasInterestingJetsamChange(in: out, rc: rc)
             if shouldLog {
@@ -677,6 +911,7 @@ extension BrowserViewController {
 
     func releaseJetsamFloorAsync(preserveLockedTabs: Bool = true) {
         BrowserViewController.foregroundJetsamWaveGen &+= 1
+        _ = bumpFgApplyDispatchGen()
         let protected = preserveLockedTabs ? collectLockedProtectedPIDSet() : []
         var pids: [pid_t] = []
         var seen: Set<pid_t> = []
@@ -1247,10 +1482,21 @@ extension BrowserViewController {
     }
 
     func triggerAutoGentleTrimWithVerify(reason: String, targetPID: Int32, beforeFP: Int) {
-        let executed = performLosslessMemoryTrim(deep: false, reason: reason, showToast: false)
-        guard executed else {
+        let outcome = performLosslessMemoryTrimWithOutcome(deep: false, reason: reason, showToast: false)
+        switch outcome {
+        case .skippedCooldown:
             JBLog("MEMORY", "Auto gentle trim verify skipped reason=inner_cooldown trigger=\(reason) pid=\(targetPID)")
             return
+        case .noopLockedGuard:
+            lastAutoHighWaterTrimAt = Date().timeIntervalSince1970
+            autoHighWaterTrimCooldown = 180.0
+            JBLog(
+                "MEMORY",
+                "Auto gentle trim verify skipped reason=noop_locked_guard trigger=\(reason) pid=\(targetPID) before=\(beforeFP)M saved=n/a nextCooldown=180s"
+            )
+            return
+        case .executed:
+            break
         }
         lastAutoHighWaterTrimAt = Date().timeIntervalSince1970
 
@@ -1289,18 +1535,22 @@ extension BrowserViewController {
 
     @discardableResult
     func performLosslessMemoryTrim(deep: Bool, reason: String, showToast: Bool) -> Bool {
+        return performLosslessMemoryTrimWithOutcome(deep: deep, reason: reason, showToast: showToast) != .skippedCooldown
+    }
+
+    private func performLosslessMemoryTrimWithOutcome(deep: Bool, reason: String, showToast: Bool) -> LosslessTrimOutcome {
         let now = Date().timeIntervalSince1970
         let isManual = showToast || reason == "manual_cc"
         if !isManual && deep && (now - lastDeepTrimAt) < 30.0 {
             JBBridgeReleaseMallocPressure()
             JBLog("MEMORY", "Lossless trim skipped mode=deep reason=\(reason) cause=deep_cooldown_30s")
-            return false
+            return .skippedCooldown
         }
 
         let minAutoCooldown: TimeInterval = (reason == "fg_high_water" || reason == "post_load_heavy") ? 175.0 : 180.0
         let cooldownPassed = (now - lastAutoTrimAt) >= minAutoCooldown
         if !isManual && !deep && !cooldownPassed {
-            return false
+            return .skippedCooldown
         }
 
         let beforeSnap = captureLiveMemoryPressureSnapshot(includeBgMax: false)
@@ -1377,9 +1627,17 @@ extension BrowserViewController {
             kernelTrimState = "skipped_cooldown"
         }
 
+        let trimOutcome = JBQueueStaleGate.classifyLosslessTrimOutcome(
+            deep: deep,
+            poolGCExecuted: !hasOffscreenLocked,
+            hostCacheCleaned: shouldCleanHostCaches,
+            kernelTrimScheduled: (isManual || deep || cooldownPassed) && !hasOffscreenLocked
+        )
+        let effectLabel = (trimOutcome == .noopLockedGuard) ? "noop_locked_guard" : "active"
+
         JBLog(
             "MEMORY",
-            "Lossless trim mode=\(mode) reason=\(reason) beforeMB=\(beforeMB) hostBeforeMB=\(hostBeforeText) webBeforeMB=\(beforeSnap.webContentTotalMB) liveWV=\(beforeSnap.liveWVCount) lockedLive=\(beforeSnap.lockedLiveCount) targets=\(targets.count) skippedLocked=\(skippedLockedCount) hostCache=\(hostCacheStatus) poolGC=\(poolGCState) kernelTrim=\(kernelTrimState)"
+            "Lossless trim mode=\(mode) reason=\(reason) beforeMB=\(beforeMB) hostBeforeMB=\(hostBeforeText) webBeforeMB=\(beforeSnap.webContentTotalMB) liveWV=\(beforeSnap.liveWVCount) lockedLive=\(beforeSnap.lockedLiveCount) targets=\(targets.count) skippedLocked=\(skippedLockedCount) hostCache=\(hostCacheStatus) poolGC=\(poolGCState) kernelTrim=\(kernelTrimState) effect=\(effectLabel)"
         )
 
         if UIApplication.shared.applicationState != .background && reason != "enter_bg" && hasOffscreenLiveLockedTabs() {
@@ -1412,7 +1670,7 @@ extension BrowserViewController {
                 }
             }
         }
-        return true
+        return trimOutcome
     }
 
     private static let memWarningRecentNormalGraceSeconds: TimeInterval = 120.0
@@ -1552,6 +1810,7 @@ extension BrowserViewController {
             config.save()
         }
         reapVictimPIDsAsync(victimPIDs)
+        PageTranslationEngine.shared.clearCache()
         let appState = UIApplication.shared.applicationState
         let isForegroundActive = (appState == .active)
         var deepTrimExecuted = false
@@ -1610,6 +1869,7 @@ extension BrowserViewController {
         PrivacyLockManager.shared.handleDidEnterBackground()
         guard !isInBackgroundFreeze else { return }
         isInBackgroundFreeze = true
+        _ = bumpFgApplyDispatchGen()
         let now = ProcessInfo.processInfo.systemUptime
         let isRapidBounce = (lastBgFreezeAt > 0 && (now - lastBgFreezeAt) < 0.8)
         lastBgFreezeAt = now
@@ -1685,6 +1945,9 @@ extension BrowserViewController {
             postBgHostMB = res.afterMB
         }
 
+        flushFgJetsamProbeSummaryIfNeeded(force: true)
+        flushUniversalLinkProbeSummaryIfNeeded()
+
         guard globalGuard || hasLocked else {
             releaseJetsamFloorAsync(preserveLockedTabs: false)
             return
@@ -1692,6 +1955,7 @@ extension BrowserViewController {
 
         bgEpochCounter &+= 1
         BrowserViewController.foregroundJetsamWaveGen &+= 1
+        _ = bumpFgApplyDispatchGen()
         writeBgEpoch(bgEpochCounter)
         let specs = collectActivePIDSpecs(includeCurrentTab: globalGuard)
         JBBridgeSpawnDetachedBgGuard(

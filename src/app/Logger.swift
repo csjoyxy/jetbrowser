@@ -165,11 +165,12 @@ final class JBLogger {
         }
     }
 
-    func log(_ tag: String, _ message: String, verboseOnly: Bool = false) {
+    func log(_ tag: String, _ message: @autoclosure () -> String, verboseOnly: Bool = false) {
         let lv = currentLevel()
         if lv == .off || (verboseOnly && lv != .verbose) {
             return
         }
+        let resolvedMessage = message()
         let now = Date()
         queue.async {
             let activeLv = self.currentLevel()
@@ -188,7 +189,7 @@ final class JBLogger {
             }
 
             let ts = self.formatter.string(from: now)
-            let cleanMsg = message
+            let cleanMsg = resolvedMessage
                 .replacingOccurrences(of: "\r", with: " ")
                 .replacingOccurrences(of: "\n", with: " ⏎ ")
             let line = "\(ts) [\(tag)] \(cleanMsg)\n"
@@ -288,10 +289,24 @@ final class JBLogger {
 
     static func maskURL(_ url: URL?) -> String {
         guard let url = url else { return "(nil)" }
-        let scheme = url.scheme ?? "https"
+        let scheme = (url.scheme ?? "https").lowercased()
+        let raw = url.absoluteString
+        if scheme == "data" {
+            if let commaIdx = raw.firstIndex(of: ",") {
+                let header = String(raw[..<commaIdx].prefix(48))
+                return "\(header),<redacted len=\(raw.count)>"
+            }
+            return "data:<redacted len=\(raw.count)>"
+        }
+        if scheme == "blob" {
+            return "blob:<redacted len=\(raw.count)>"
+        }
         let host = url.host ?? ""
         if host.isEmpty {
-            return url.absoluteString
+            if raw.count > 120 {
+                return "\(scheme):<truncated len=\(raw.count)>"
+            }
+            return raw
         }
         let portPart: String
         if let port = url.port, port != 80 && port != 443 {
@@ -304,10 +319,10 @@ final class JBLogger {
     }
 }
 
-func JBLog(_ tag: String, _ message: String) {
-    JBLogger.shared.log(tag, message)
+func JBLog(_ tag: String, _ message: @autoclosure () -> String) {
+    JBLogger.shared.log(tag, message())
 }
 
-func JBLogVerbose(_ tag: String, _ message: String) {
-    JBLogger.shared.log(tag, message, verboseOnly: true)
+func JBLogVerbose(_ tag: String, _ message: @autoclosure () -> String) {
+    JBLogger.shared.log(tag, message(), verboseOnly: true)
 }

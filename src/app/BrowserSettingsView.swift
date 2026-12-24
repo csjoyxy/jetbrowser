@@ -57,6 +57,8 @@ final class BrowserSettingsBridgeModel: ObservableObject {
 
     private var cachedSystemDomains: Set<String> = []
     private var diagnosticsGeneration: UInt64 = 0
+    private let diagnosticsGenLock = NSLock()
+    private var mirroredDiagnosticsGen: UInt64 = 0
     private var debouncedTextCommitWorkItem: DispatchWorkItem?
 
     init(
@@ -91,14 +93,35 @@ final class BrowserSettingsBridgeModel: ObservableObject {
         return merged.sorted()
     }
 
+    private func storeDiagnosticsGen(_ gen: UInt64) {
+        diagnosticsGenLock.lock()
+        mirroredDiagnosticsGen = gen
+        diagnosticsGenLock.unlock()
+    }
+
+    private func snapshotDiagnosticsGen() -> UInt64 {
+        diagnosticsGenLock.lock()
+        let gen = mirroredDiagnosticsGen
+        diagnosticsGenLock.unlock()
+        return gen
+    }
+
     func refreshSystemDiagnostics(reloadSystemDomains: Bool = true, completion: (() -> Void)? = nil) {
         processExemptActive = (JBLockdownPolicy.normalizeGlobal(config.lockdownGlobalPolicy) == JBLockdownPolicy.exempt)
         whitelistedDomains = Self.mergedDomains(system: cachedSystemDomains, custom: config.effectiveCustomWhitelist)
 
         diagnosticsGeneration &+= 1
         let gen = diagnosticsGeneration
+        storeDiagnosticsGen(gen)
 
         BrowserViewController.lockdownIOQueue.async { [weak self] in
+            guard let self = self,
+                  JBQueueStaleGate.shouldExecuteLockdownRefresh(
+                      queuedGen: gen,
+                      currentGen: self.snapshotDiagnosticsGen()
+                  ) else {
+                return
+            }
             let sysLockdown = JBBridgeIsSystemLockdownModeEnabled()
             let bypassMarker = JBBridgeIsLockdownBypassIgnored()
             let loadedSys: Set<String>? = reloadSystemDomains

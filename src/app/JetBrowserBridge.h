@@ -39,6 +39,7 @@ FOUNDATION_EXPORT void JBBridgePurgeIsolatedDataStore(NSString *uuidString,
 FOUNDATION_EXPORT void JBBridgeTrimWebViewMemory(WKWebView * _Nullable webView,
                                                  BOOL clearBFCache,
                                                  BOOL suspendMedia);
+FOUNDATION_EXPORT NSDictionary<NSString *, NSNumber *> *JBBridgeProbePrivateWebKitSPIs(void);
 FOUNDATION_EXPORT void JBBridgeTrimSharedProcessPool(WKWebView * _Nullable anchorWebView);
 FOUNDATION_EXPORT NSInteger JBBridgeForceCloseAndReapWebView(WKWebView * _Nullable webView,
                                                              NSArray<NSNumber *> *protectedPIDs,
@@ -64,6 +65,7 @@ FOUNDATION_EXPORT NSString *JBBridgeResolveDataContainerPath(void);
 FOUNDATION_EXPORT BOOL JBBridgeIsLockdownBypassIgnored(void);
 FOUNDATION_EXPORT BOOL JBBridgeSetSelfLockdownBypassIgnored(BOOL ignored);
 FOUNDATION_EXPORT NSArray<NSString *> *JBBridgeLoadLockdownWhitelistedDomains(void);
+FOUNDATION_EXPORT NSDictionary<NSString *, id> *JBBridgeLoadLockdownWhitelistedDomainsWithStats(void);
 FOUNDATION_EXPORT BOOL JBBridgeSetDomainLockdownWhitelisted(NSString *domain, BOOL whitelisted);
 FOUNDATION_EXPORT void JBBridgeFlushWebsiteDataStoreCookies(WKWebsiteDataStore * _Nullable store);
 FOUNDATION_EXPORT BOOL JBBridgeIsSystemLockdownModeEnabled(void);

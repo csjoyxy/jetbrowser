@@ -1381,6 +1381,7 @@ final class BookmarkSyncEngine {
     private let bookmarksPath: String
     private var debounceWorkItem: DispatchWorkItem?
     private var pendingSyncCompletions: [(Result<String, Error>) -> Void] = []
+    private var syncMainWriteSecondsAccumulator: TimeInterval = 0
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 20
@@ -1721,11 +1722,20 @@ final class BookmarkSyncEngine {
         return decoded
     }
 
-    func saveSyncBase(_ base: BookmarkSyncBase) {
+    @discardableResult
+    func saveSyncBase(_ base: BookmarkSyncBase) -> Int {
+        let t0 = ProcessInfo.processInfo.systemUptime
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(base) else { return }
+        guard let data = try? encoder.encode(base) else {
+            let elapsed = ProcessInfo.processInfo.systemUptime - t0
+            syncMainWriteSecondsAccumulator += elapsed
+            return Int((elapsed * 1000.0).rounded())
+        }
         _ = BookmarkSyncEngine.writeProtectedFile(data, toPath: syncBasePath)
+        let elapsed = ProcessInfo.processInfo.systemUptime - t0
+        syncMainWriteSecondsAccumulator += elapsed
+        return Int((elapsed * 1000.0).rounded())
     }
 
     private static func makeStarterStore() -> BookmarkStoreData {
@@ -1754,11 +1764,20 @@ final class BookmarkSyncEngine {
         return BookmarkStoreData(schemaVersion: 1, nodes: list, tombstones: [], lastHTMLDigest: "")
     }
 
-    private func saveStoreToDisk() {
+    @discardableResult
+    private func saveStoreToDisk() -> Int {
+        let t0 = ProcessInfo.processInfo.systemUptime
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(store) else { return }
+        guard let data = try? encoder.encode(store) else {
+            let elapsed = ProcessInfo.processInfo.systemUptime - t0
+            syncMainWriteSecondsAccumulator += elapsed
+            return Int((elapsed * 1000.0).rounded())
+        }
         try? data.write(to: URL(fileURLWithPath: bookmarksPath), options: .atomic)
+        let elapsed = ProcessInfo.processInfo.systemUptime - t0
+        syncMainWriteSecondsAccumulator += elapsed
+        return Int((elapsed * 1000.0).rounded())
     }
 
     private func notifyBookmarksChanged(triggerAutoSync: Bool) {
@@ -3057,6 +3076,9 @@ final class BookmarkSyncEngine {
 
             DispatchQueue.main.async {
                 guard let self = self else { return }
+                self.syncMainWriteSecondsAccumulator = 0
+                let mainT0 = ProcessInfo.processInfo.systemUptime
+                let mergeT0 = mainT0
                 let now = Date().timeIntervalSince1970
                 var delta = 0
                 if let jc = jsonContent, let jData = jc.data(using: .utf8),
@@ -3087,13 +3109,27 @@ final class BookmarkSyncEngine {
                     }
                 }
 
+                let mergeWriteSec = self.syncMainWriteSecondsAccumulator
+                let mergeMs = Int((max(0.0, (ProcessInfo.processInfo.systemUptime - mergeT0) - mergeWriteSec) * 1000.0).rounded())
+                let serT0 = ProcessInfo.processInfo.systemUptime
                 let newHTML = self.exportNetscapeHTML()
                 self.store.lastHTMLDigest = BookmarkSyncEngine.sha256Hex(newHTML)
-                self.saveStoreToDisk()
+                let serPart1 = ProcessInfo.processInfo.systemUptime - serT0
+                _ = self.saveStoreToDisk()
+                let serT1 = ProcessInfo.processInfo.systemUptime
                 let newJSON = self.exportJSONData().flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
                 let totalSnapshot = self.allBookmarks.count
                 // Freeze base snapshot immediately on main thread before network PATCH
                 let pushedBase = BookmarkSyncBase.make(from: self.store.nodes, targetFingerprint: targetFP, syncedAt: now)
+                let serializeMs = Int(((serPart1 + (ProcessInfo.processInfo.systemUptime - serT1)) * 1000.0).rounded())
+                let writeMs = Int((self.syncMainWriteSecondsAccumulator * 1000.0).rounded())
+                let totalMainMs = Int(((ProcessInfo.processInfo.systemUptime - mainT0) * 1000.0).rounded())
+                let modeLabel = "gist"
+                let unchanged = false
+                JBLog(
+                    "PROBE-BM",
+                    "mode=\(modeLabel) nodes=\(self.store.nodes.count) mergeMs=\(mergeMs) serializeMs=\(serializeMs) writeMs=\(writeMs) totalMainMs=\(totalMainMs) unchanged=\(unchanged)"
+                )
 
                 let patchPayload: [String: Any] = [
                     "files": [
@@ -3179,6 +3215,9 @@ final class BookmarkSyncEngine {
 
             DispatchQueue.main.async {
                 guard let self = self else { return }
+                self.syncMainWriteSecondsAccumulator = 0
+                let mainT0 = ProcessInfo.processInfo.systemUptime
+                let mergeT0 = mainT0
                 let now = Date().timeIntervalSince1970
                 let lowerPath = cleanPath.lowercased()
                 let isRemoteUninitialized = (code == 404) || (remoteText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
@@ -3255,12 +3294,15 @@ final class BookmarkSyncEngine {
                     }
                 }
 
+                let mergeWriteSec = self.syncMainWriteSecondsAccumulator
+                let mergeMs = Int((max(0.0, (ProcessInfo.processInfo.systemUptime - mergeT0) - mergeWriteSec) * 1000.0).rounded())
                 let logLine = BookmarkSyncEngine.redactSecrets(
                     "mode=repo hasBase=\(activeBase != nil) kept=\(keptCount) added=\(addedCount) deleted=\(deletedCount) conflicts=\(conflictCount)",
                     token: syncToken
                 )
                 JBLog("SYNC", logLine)
 
+                let serT0 = ProcessInfo.processInfo.systemUptime
                 let serializedOut: String
                 if lowerPath.hasSuffix(".json") {
                     serializedOut = self.exportJSONData().flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
@@ -3275,13 +3317,31 @@ final class BookmarkSyncEngine {
 
                 // Skip PUT if remote content is already byte-identical
                 if let remoteText = remoteText, remoteText == serializedOut, existingSHA != nil {
-                    self.saveSyncBase(pushedBase)
+                    let serializeMs = Int(((ProcessInfo.processInfo.systemUptime - serT0) * 1000.0).rounded())
+                    _ = self.saveSyncBase(pushedBase)
+                    let writeMs = Int((self.syncMainWriteSecondsAccumulator * 1000.0).rounded())
+                    let totalMainMs = Int(((ProcessInfo.processInfo.systemUptime - mainT0) * 1000.0).rounded())
+                    let modeLabel = "repo"
+                    let unchanged = true
+                    JBLog(
+                        "PROBE-BM",
+                        "mode=\(modeLabel) nodes=\(self.store.nodes.count) mergeMs=\(mergeMs) serializeMs=\(serializeMs) writeMs=\(writeMs) totalMainMs=\(totalMainMs) unchanged=\(unchanged)"
+                    )
                     let total = self.allBookmarks.count
                     done(.success("仓库已最新 (\(repo)) · 共 \(total) 条书签"))
                     return
                 }
 
                 let outB64 = Data(serializedOut.utf8).base64EncodedString()
+                let serializeMs = Int(((ProcessInfo.processInfo.systemUptime - serT0) * 1000.0).rounded())
+                let writeMs = Int((self.syncMainWriteSecondsAccumulator * 1000.0).rounded())
+                let totalMainMs = Int(((ProcessInfo.processInfo.systemUptime - mainT0) * 1000.0).rounded())
+                let modeLabel = "repo"
+                let unchanged = false
+                JBLog(
+                    "PROBE-BM",
+                    "mode=\(modeLabel) nodes=\(self.store.nodes.count) mergeMs=\(mergeMs) serializeMs=\(serializeMs) writeMs=\(writeMs) totalMainMs=\(totalMainMs) unchanged=\(unchanged)"
+                )
                 var putBody: [String: Any] = [
                     "message": "chore(bookmarks): sync from JetBrowser",
                     "content": outB64,

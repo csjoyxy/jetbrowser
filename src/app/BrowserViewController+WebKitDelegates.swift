@@ -629,6 +629,27 @@ extension BrowserViewController:
                             return
                         }
                         let probeMs = Int(((ProcessInfo.processInfo.systemUptime - probeStart) * 1000.0).rounded())
+                        self.ulProbeCounters.probes += 1
+                        self.ulProbeCounters.sumMs += probeMs
+                        if probeMs > self.ulProbeCounters.maxMs {
+                            self.ulProbeCounters.maxMs = probeMs
+                        }
+                        if !matched {
+                            self.ulProbeCounters.misses += 1
+                            if detail == "timeout" {
+                                self.ulProbeCounters.timeouts += 1
+                            }
+                        } else {
+                            self.ulProbeCounters.hits += 1
+                            if spiHint == 0 {
+                                self.ulProbeCounters.spiFalseHit += 1
+                            } else if spiHint < 0 {
+                                self.ulProbeCounters.spiUnavailHit += 1
+                            }
+                        }
+                        if self.ulProbeCounters.probes >= 20 {
+                            self.flushUniversalLinkProbeSummaryIfNeeded()
+                        }
                         if !matched {
                             self.pendingAppLinkPromptCancelByTabId.removeValue(forKey: promptKey)
                             JBLogVerbose("APPLINK", "probe_miss detail=\(detail) spi=\(spiHint) ms=\(probeMs) host=\(logHost)")

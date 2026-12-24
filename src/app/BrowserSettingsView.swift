@@ -106,7 +106,7 @@ final class BrowserSettingsBridgeModel: ObservableObject {
         return gen
     }
 
-    func refreshSystemDiagnostics(reloadSystemDomains: Bool = true, completion: (() -> Void)? = nil) {
+    func refreshSystemDiagnostics(reloadSystemDomains: Bool = true, forceRefresh: Bool = true, completion: (() -> Void)? = nil) {
         processExemptActive = (JBLockdownPolicy.normalizeGlobal(config.lockdownGlobalPolicy) == JBLockdownPolicy.exempt)
         whitelistedDomains = Self.mergedDomains(system: cachedSystemDomains, custom: config.effectiveCustomWhitelist)
 
@@ -124,9 +124,27 @@ final class BrowserSettingsBridgeModel: ObservableObject {
             }
             let sysLockdown = JBBridgeIsSystemLockdownModeEnabled()
             let bypassMarker = JBBridgeIsLockdownBypassIgnored()
-            let loadedSys: Set<String>? = reloadSystemDomains
-                ? Set(JBBridgeLoadLockdownWhitelistedDomains().map { $0.lowercased() }.filter { !$0.isEmpty })
-                : nil
+            let loadedSys: Set<String>?
+            if reloadSystemDomains {
+                let ldmStats = JBBridgeLoadLockdownWhitelistedDomainsWithOptions(forceRefresh)
+                let syncedDomains = (ldmStats["domains"] as? [String]) ?? []
+                let directDBs = (ldmStats["directDBs"] as? NSNumber)?.intValue ?? 0
+                let stagedDBs = (ldmStats["stagedDBs"] as? NSNumber)?.intValue ?? 0
+                let rootOnlyDBs = (ldmStats["rootOnlyDBs"] as? NSNumber)?.intValue ?? 0
+                let rootOnlyDomains = (ldmStats["rootOnlyDomains"] as? NSNumber)?.intValue ?? 0
+                let ldmMs = (ldmStats["ms"] as? NSNumber)?.intValue ?? 0
+                let cacheHit = (ldmStats["cacheHit"] as? NSNumber)?.boolValue ?? false
+                let reason = (ldmStats["reason"] as? String) ?? "unknown"
+                let ageSec = (ldmStats["ageSec"] as? NSNumber)?.intValue ?? 0
+                let cleaned = Set(syncedDomains.map { $0.lowercased() }.filter { !$0.isEmpty })
+                JBLog(
+                    "PROBE-LDM",
+                    "source=settings cache=\(cacheHit ? "hit" : "miss") reason=\(reason) ageSec=\(ageSec) directDBs=\(directDBs) stagedDBs=\(stagedDBs) rootOnlyDBs=\(rootOnlyDBs) rootOnlyDomains=\(rootOnlyDomains) total=\(cleaned.count) ms=\(ldmMs)"
+                )
+                loadedSys = cleaned
+            } else {
+                loadedSys = nil
+            }
             if let loadedSys = loadedSys {
                 UserDefaults.standard.set(loadedSys.sorted(), forKey: BrowserViewController.cachedSystemLockdownDomainsKey)
             }

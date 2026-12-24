@@ -7,6 +7,7 @@ struct JBFailableDecodable<T: Decodable>: Decodable {
     init(from decoder: Decoder) throws {
         let container = try? decoder.singleValueContainer()
         self.value = try? container?.decode(T.self)
+        if self.value == nil { JBHealthMetrics.shared.recordDecodeSkip() }
     }
 }
 

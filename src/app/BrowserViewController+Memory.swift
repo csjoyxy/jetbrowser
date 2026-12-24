@@ -209,7 +209,7 @@ extension BrowserViewController {
         lockdownWhitelistedDomains = merged
     }
 
-    func syncGlobalLockdownPolicy(refreshSystemDomains: Bool = true) {
+    func syncGlobalLockdownPolicy(refreshSystemDomains: Bool = true, forceRefresh: Bool = false) {
         let mode = JBLockdownPolicy.bridgeOverrideMode(for: config.lockdownGlobalPolicy)
         let exempt = JBBridgeSyncProcessLockdownState(mode)
         rebuildMergedLockdownDomains()
@@ -239,19 +239,24 @@ extension BrowserViewController {
             }
             let sysEnabled = JBBridgeIsSystemLockdownModeEnabled()
             let bypassIgnored = JBBridgeIsLockdownBypassIgnored()
-            let ldmStats = JBBridgeLoadLockdownWhitelistedDomainsWithStats()
+            let ldmStats = JBBridgeLoadLockdownWhitelistedDomainsWithOptions(forceRefresh)
             let syncedDomains = (ldmStats["domains"] as? [String]) ?? []
             let directDBs = (ldmStats["directDBs"] as? NSNumber)?.intValue ?? 0
             let stagedDBs = (ldmStats["stagedDBs"] as? NSNumber)?.intValue ?? 0
             let rootOnlyDBs = (ldmStats["rootOnlyDBs"] as? NSNumber)?.intValue ?? 0
             let rootOnlyDomains = (ldmStats["rootOnlyDomains"] as? NSNumber)?.intValue ?? 0
             let ldmMs = (ldmStats["ms"] as? NSNumber)?.intValue ?? 0
+            let cacheHit = (ldmStats["cacheHit"] as? NSNumber)?.boolValue ?? false
+            let reason = (ldmStats["reason"] as? String) ?? "unknown"
+            let ageSec = (ldmStats["ageSec"] as? NSNumber)?.intValue ?? 0
             let cleanedSys = Set(syncedDomains.map { $0.lowercased() }.filter { !$0.isEmpty })
-            UserDefaults.standard.set(cleanedSys.sorted(), forKey: BrowserViewController.cachedSystemLockdownDomainsKey)
+            if !cacheHit {
+                UserDefaults.standard.set(cleanedSys.sorted(), forKey: BrowserViewController.cachedSystemLockdownDomainsKey)
+            }
             let dropGen = self.takeLockdownStaleDropCount()
             JBLog(
                 "PROBE-LDM",
-                "directDBs=\(directDBs) stagedDBs=\(stagedDBs) rootOnlyDBs=\(rootOnlyDBs) rootOnlyDomains=\(rootOnlyDomains) total=\(cleanedSys.count) ms=\(ldmMs) dropGen=\(dropGen)"
+                "cache=\(cacheHit ? "hit" : "miss") reason=\(reason) ageSec=\(ageSec) directDBs=\(directDBs) stagedDBs=\(stagedDBs) rootOnlyDBs=\(rootOnlyDBs) rootOnlyDomains=\(rootOnlyDomains) total=\(cleanedSys.count) ms=\(ldmMs) dropGen=\(dropGen)"
             )
 
             DispatchQueue.main.async { [weak self] in
@@ -375,7 +380,7 @@ extension BrowserViewController {
                     self.config.siteOverrides[checkHost] = ov.isDefault ? nil : ov
                     self.config.save()
                 }
-                self.syncGlobalLockdownPolicy(refreshSystemDomains: true)
+                self.syncGlobalLockdownPolicy(refreshSystemDomains: true, forceRefresh: true)
             }
         }
     }
@@ -1049,6 +1054,7 @@ extension BrowserViewController {
     }
 
     private func runOffscreenBFCacheGovernanceIfNeeded(now: TimeInterval, activeId: String?) {
+        guard JBBridgeSupportsClearBFCache() else { return }
         guard UIApplication.shared.applicationState == .active, !webViews.isEmpty else { return }
 
         let offscreenLockedPIDs = collectOffscreenLockedContentPIDs()
@@ -1686,6 +1692,7 @@ extension BrowserViewController {
     }
 
     @objc private func handleMemoryWarning() {
+        JBHealthMetrics.shared.recordMemoryWarning()
         let activeId = currentTab?.id
         let now = Date().timeIntervalSince1970
         let recentFallbackThresholdMB = max(900, config.maxWebContentMB + 400)
@@ -1913,6 +1920,10 @@ extension BrowserViewController {
         }
 
         let bgSnap = captureLiveMemoryPressureSnapshot(includeBgMax: true)
+        JBLifecycleTracker.shared.markDidEnterBackground(
+            totalMB: bgSnap.totalFootprintMB,
+            lockedCount: bgSnap.lockedLiveCount
+        )
         let globalGuard = config.jetsamBgGuardEnabled
         let hasLocked = hasLiveBackgroundLockedTabs()
         let bgMode = globalGuard ? "global" : (hasLocked ? "locked_only" : "off")
@@ -1947,6 +1958,15 @@ extension BrowserViewController {
 
         flushFgJetsamProbeSummaryIfNeeded(force: true)
         flushUniversalLinkProbeSummaryIfNeeded()
+        if let healthLine = JBHealthMetrics.shared.flushSummaryLine(
+            hostMB: bgSnap.hostMB,
+            webTotalMB: bgSnap.webContentTotalMB,
+            liveWV: bgSnap.liveWVCount,
+            lockedLive: bgSnap.lockedLiveCount,
+            isRapidBounce: isRapidBounce
+        ) {
+            JBLog("HEALTH", healthLine)
+        }
 
         guard globalGuard || hasLocked else {
             releaseJetsamFloorAsync(preserveLockedTabs: false)
@@ -1977,6 +1997,8 @@ extension BrowserViewController {
     @objc private func handleWillEnterForeground() {
         isInBackgroundFreeze = false
         lastForegroundTransitionUptime = ProcessInfo.processInfo.systemUptime
+        JBLifecycleTracker.shared.markWillEnterForeground()
+        JBHealthMetrics.shared.markForegroundEntered()
         // Cancel any in-flight --bg-guard waves within <= 1s
         bgEpochCounter &+= 1
         writeBgEpoch(bgEpochCounter)
@@ -2003,6 +2025,7 @@ extension BrowserViewController {
     }
 
     @objc private func handleWillTerminate() {
+        JBLifecycleTracker.shared.markWillTerminate()
         reconcileAutoLowPowerMode(immediateRestore: true, forceRestore: true)
         flushPersistentDataStoreCookies()
         BrowserConfig.flushPendingSave()

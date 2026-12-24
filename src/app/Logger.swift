@@ -85,6 +85,10 @@ enum JBStoragePaths {
         (effectiveDir() as NSString).appendingPathComponent("bg_epoch.txt")
     }
 
+    static var lifecycleStatePath: String {
+        (effectiveDir() as NSString).appendingPathComponent("lifecycle_state.json")
+    }
+
     static var snapshotsDir: String {
         let p = (effectiveDir() as NSString).appendingPathComponent("Snapshots")
         try? FileManager.default.createDirectory(atPath: p, withIntermediateDirectories: true, attributes: nil)
@@ -116,7 +120,7 @@ final class JBLogger {
 
     private let queue = DispatchQueue(label: "com.lili.jetbrowser.logger", qos: .utility)
     private let levelLock = NSLock()
-    private let maxFileBytes: UInt64 = 256 * 1024
+    private let maxFileBytes: UInt64 = 512 * 1024
     private var levelFlag: JBLogLevel = .standard
     private var enabledFlag: Bool = true
     private let formatter: DateFormatter = {
@@ -325,4 +329,398 @@ func JBLog(_ tag: String, _ message: @autoclosure () -> String) {
 
 func JBLogVerbose(_ tag: String, _ message: @autoclosure () -> String) {
     JBLogger.shared.log(tag, message(), verboseOnly: true)
+}
+
+// JB_BLACKBOX_CORE_START
+struct JBLifecycleState: Codable, Equatable {
+    var phase: String
+    var build: String
+    var pid: Int
+    var ts: TimeInterval
+    var bgTotalMB: Int
+    var bgLockedCount: Int
+
+    init(
+        phase: String,
+        build: String,
+        pid: Int,
+        ts: TimeInterval,
+        bgTotalMB: Int = 0,
+        bgLockedCount: Int = 0
+    ) {
+        self.phase = phase
+        self.build = build
+        self.pid = pid
+        self.ts = ts
+        self.bgTotalMB = bgTotalMB
+        self.bgLockedCount = bgLockedCount
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case phase, build, pid, ts, bgTotalMB, bgLockedCount
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.phase = try c.decodeIfPresent(String.self, forKey: .phase) ?? ""
+        self.build = try c.decodeIfPresent(String.self, forKey: .build) ?? "?"
+        self.pid = try c.decodeIfPresent(Int.self, forKey: .pid) ?? 0
+        self.ts = try c.decodeIfPresent(TimeInterval.self, forKey: .ts) ?? 0
+        self.bgTotalMB = try c.decodeIfPresent(Int.self, forKey: .bgTotalMB) ?? 0
+        self.bgLockedCount = try c.decodeIfPresent(Int.self, forKey: .bgLockedCount) ?? 0
+    }
+}
+
+final class JBLifecycleTracker {
+    private let statePath: String
+    private let queue = DispatchQueue(label: "com.lili.jetbrowser.lifecycle", qos: .utility)
+    private var currentBuild: String = "?"
+    private var currentPid: Int = 0
+
+    init(statePath: String) {
+        self.statePath = statePath
+    }
+
+    private func writeStateLocked(_ state: JBLifecycleState) {
+        guard let data = try? JSONEncoder().encode(state) else { return }
+        let url = URL(fileURLWithPath: statePath)
+        let dir = url.deletingLastPathComponent().path
+        if !dir.isEmpty {
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: nil)
+        }
+        do {
+            try data.write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: statePath)
+        } catch {}
+    }
+
+    func evaluatePreviousSessionAndMarkBoot(
+        currentBuild: String,
+        currentPid: Int,
+        now: TimeInterval = Date().timeIntervalSince1970
+    ) -> String {
+        return queue.sync {
+            self.currentBuild = currentBuild
+            self.currentPid = currentPid
+
+            let fm = FileManager.default
+            let result: String
+            if !fm.fileExists(atPath: statePath) {
+                result = "prevExit=first_launch curBuild=\(currentBuild)"
+            } else if let data = try? Data(contentsOf: URL(fileURLWithPath: statePath)),
+                      let prev = try? JSONDecoder().decode(JBLifecycleState.self, from: data) {
+                let ageSec = max(0, Int(now - prev.ts))
+                if prev.build != currentBuild {
+                    result = "prevExit=upgrade_or_reinstall prevBuild=\(prev.build) curBuild=\(currentBuild) prevPhase=\(prev.phase)"
+                } else if prev.phase == "terminated" {
+                    result = "prevExit=clean_terminate prevBuild=\(prev.build) ageSec=\(ageSec)"
+                } else if prev.phase == "background" {
+                    result = "prevExit=bg_reaped_or_swiped prevBuild=\(prev.build) bgAgeSec=\(ageSec) bgTotalMB=\(prev.bgTotalMB) bgLocked=\(prev.bgLockedCount)"
+                } else if prev.phase == "foreground" {
+                    result = "prevExit=abnormal_fg prevBuild=\(prev.build) fgAgeSec=\(ageSec)"
+                } else {
+                    result = "prevExit=unknown_phase prevBuild=\(prev.build) prevPhase=\(prev.phase)"
+                }
+            } else {
+                result = "prevExit=corrupt_state curBuild=\(currentBuild)"
+            }
+
+            let bootState = JBLifecycleState(
+                phase: "foreground",
+                build: currentBuild,
+                pid: currentPid,
+                ts: now,
+                bgTotalMB: 0,
+                bgLockedCount: 0
+            )
+            writeStateLocked(bootState)
+            return result
+        }
+    }
+
+    func markDidEnterBackground(
+        totalMB: Int,
+        lockedCount: Int,
+        now: TimeInterval = Date().timeIntervalSince1970
+    ) {
+        queue.sync {
+            let state = JBLifecycleState(
+                phase: "background",
+                build: self.currentBuild,
+                pid: self.currentPid,
+                ts: now,
+                bgTotalMB: totalMB,
+                bgLockedCount: lockedCount
+            )
+            self.writeStateLocked(state)
+        }
+    }
+
+    func markWillEnterForeground(now: TimeInterval = Date().timeIntervalSince1970) {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            let state = JBLifecycleState(
+                phase: "foreground",
+                build: self.currentBuild,
+                pid: self.currentPid,
+                ts: now,
+                bgTotalMB: 0,
+                bgLockedCount: 0
+            )
+            self.writeStateLocked(state)
+        }
+    }
+
+    func markWillTerminate(now: TimeInterval = Date().timeIntervalSince1970) {
+        queue.sync {
+            let state = JBLifecycleState(
+                phase: "terminated",
+                build: self.currentBuild,
+                pid: self.currentPid,
+                ts: now,
+                bgTotalMB: 0,
+                bgLockedCount: 0
+            )
+            self.writeStateLocked(state)
+        }
+    }
+
+    func waitUntilIdle() {
+        queue.sync {}
+    }
+}
+
+final class JBHealthMetrics {
+    static let shared = JBHealthMetrics()
+
+    private let lock = NSLock()
+    private var wcCrash: Int = 0
+    private var memWarn: Int = 0
+    private var navFail: Int = 0
+    private var webErr: Int = 0
+    private var decodeSkip: Int = 0
+    private var ulTimeout: Int = 0
+    private var fgStartUptime: TimeInterval
+
+    init(initialUptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        self.fgStartUptime = initialUptime
+    }
+
+    func recordWebContentCrash() {
+        lock.lock()
+        wcCrash += 1
+        lock.unlock()
+    }
+
+    func recordMemoryWarning() {
+        lock.lock()
+        memWarn += 1
+        lock.unlock()
+    }
+
+    func recordNavFail() {
+        lock.lock()
+        navFail += 1
+        lock.unlock()
+    }
+
+    func recordWebError() {
+        lock.lock()
+        webErr += 1
+        lock.unlock()
+    }
+
+    func recordDecodeSkip() {
+        lock.lock()
+        decodeSkip += 1
+        lock.unlock()
+    }
+
+    func recordULTimeout() {
+        lock.lock()
+        ulTimeout += 1
+        lock.unlock()
+    }
+
+    func markForegroundEntered(uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.lock()
+        fgStartUptime = uptime
+        lock.unlock()
+    }
+
+    func flushSummaryLine(
+        hostMB: Int,
+        webTotalMB: Int,
+        liveWV: Int,
+        lockedLive: Int,
+        isRapidBounce: Bool,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> String? {
+        lock.lock()
+        let snapWcCrash = wcCrash
+        let snapMemWarn = memWarn
+        let snapNavFail = navFail
+        let snapWebErr = webErr
+        let snapDecodeSkip = decodeSkip
+        let snapUlTimeout = ulTimeout
+        let startUptime = fgStartUptime
+        wcCrash = 0
+        memWarn = 0
+        navFail = 0
+        webErr = 0
+        decodeSkip = 0
+        ulTimeout = 0
+        fgStartUptime = nowUptime
+        lock.unlock()
+
+        let totalEvents = snapWcCrash + snapMemWarn + snapNavFail + snapWebErr + snapDecodeSkip + snapUlTimeout
+        if isRapidBounce && totalEvents == 0 {
+            return nil
+        }
+        let fgSec = max(0, Int((nowUptime - startUptime).rounded()))
+        return "fgSec=\(fgSec) wcCrash=\(snapWcCrash) memWarn=\(snapMemWarn) navFail=\(snapNavFail) webErr=\(snapWebErr) decodeSkip=\(snapDecodeSkip) ulTimeout=\(snapUlTimeout) hostMB=\(hostMB) webTotalMB=\(webTotalMB) liveWV=\(liveWV) lockedLive=\(lockedLive)"
+    }
+}
+
+enum JBStorageAuditor {
+    private static let maxScanEntries = 2000
+
+    private static func regularFileBytes(at path: String, fm: FileManager) -> UInt64 {
+        guard let attrs = try? fm.attributesOfItem(atPath: path),
+              let ftype = attrs[.type] as? FileAttributeType,
+              ftype == .typeRegular,
+              let size = (attrs[.size] as? NSNumber)?.uint64Value else {
+            return 0
+        }
+        return size
+    }
+
+    private static func bytesToKB(_ bytes: UInt64) -> UInt64 {
+        return bytes == 0 ? 0 : (bytes + 1023) / 1024
+    }
+
+    private static func formatMB(_ bytes: UInt64) -> String {
+        return String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), Double(bytes) / (1024.0 * 1024.0))
+    }
+
+    static func buildSummaryLine(baseDir: String, logPath: String, prevLogPath: String) -> String {
+        let fm = FileManager.default
+        let baseNS = baseDir as NSString
+        let cfgKB = bytesToKB(regularFileBytes(at: baseNS.appendingPathComponent("config.json"), fm: fm))
+        let bmKB = bytesToKB(regularFileBytes(at: baseNS.appendingPathComponent("bookmarks.json"), fm: fm))
+        let histKB = bytesToKB(regularFileBytes(at: baseNS.appendingPathComponent("history.json"), fm: fm))
+        let usKB = bytesToKB(regularFileBytes(at: baseNS.appendingPathComponent("userscripts.json"), fm: fm))
+        let kvKB = bytesToKB(regularFileBytes(at: baseNS.appendingPathComponent("userscript_kv.json"), fm: fm))
+        let logBytes = regularFileBytes(at: logPath, fm: fm) + regularFileBytes(at: prevLogPath, fm: fm)
+        let logKB = bytesToKB(logBytes)
+
+        let snapDir = baseNS.appendingPathComponent("Snapshots")
+        var snapN = 0
+        var snapBytes: UInt64 = 0
+        if let snapItems = try? fm.contentsOfDirectory(atPath: snapDir) {
+            for (idx, name) in snapItems.enumerated() {
+                if idx >= maxScanEntries { break }
+                let full = (snapDir as NSString).appendingPathComponent(name)
+                if let attrs = try? fm.attributesOfItem(atPath: full),
+                   let ftype = attrs[.type] as? FileAttributeType,
+                   ftype == .typeRegular {
+                    snapN += 1
+                    snapBytes += (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                }
+            }
+        }
+
+        let httpDir = baseNS.appendingPathComponent("HTTPCache")
+        var httpBytes: UInt64 = 0
+        var scannedEntries = 0
+        var dirStack: [String] = [httpDir]
+        while let dir = dirStack.popLast(), scannedEntries < maxScanEntries {
+            guard let items = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for name in items {
+                if scannedEntries >= maxScanEntries { break }
+                scannedEntries += 1
+                let full = (dir as NSString).appendingPathComponent(name)
+                if let attrs = try? fm.attributesOfItem(atPath: full),
+                   let ftype = attrs[.type] as? FileAttributeType {
+                    if ftype == .typeDirectory {
+                        dirStack.append(full)
+                    } else if ftype == .typeRegular {
+                        httpBytes += (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                    }
+                }
+            }
+        }
+
+        let snapMB = formatMB(snapBytes)
+        let httpMB = formatMB(httpBytes)
+        return "cfgKB=\(cfgKB) bmKB=\(bmKB) histKB=\(histKB) usKB=\(usKB) kvKB=\(kvKB) snapN=\(snapN) snapMB=\(snapMB) httpMB=\(httpMB) logKB=\(logKB)"
+    }
+}
+
+final class JBErrorDedupGate {
+    static let shared = JBErrorDedupGate()
+
+    private struct Entry {
+        var lastEmittedAt: TimeInterval
+        var suppressed: Int
+    }
+
+    private let lock = NSLock()
+    private let windowSec: TimeInterval
+    private let maxKeys: Int
+    private var table: [String: Entry] = [:]
+
+    init(windowSec: TimeInterval = 60.0, maxKeys: Int = 128) {
+        self.windowSec = windowSec
+        self.maxKeys = max(1, maxKeys)
+    }
+
+    var entryCount: Int {
+        lock.lock()
+        let count = table.count
+        lock.unlock()
+        return count
+    }
+
+    func evaluate(key: String, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> (emit: Bool, suppressed: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+
+        if var existing = table[key] {
+            if now >= existing.lastEmittedAt && (now - existing.lastEmittedAt) < windowSec {
+                existing.suppressed += 1
+                table[key] = existing
+                return (false, 0)
+            }
+            let priorSuppressed = existing.suppressed
+            table[key] = Entry(lastEmittedAt: now, suppressed: 0)
+            return (true, priorSuppressed)
+        }
+
+        if table.count >= maxKeys,
+           let oldestKey = table.min(by: { $0.value.lastEmittedAt < $1.value.lastEmittedAt })?.key {
+            table.removeValue(forKey: oldestKey)
+        }
+        table[key] = Entry(lastEmittedAt: now, suppressed: 0)
+        return (true, 0)
+    }
+}
+// JB_BLACKBOX_CORE_END
+
+extension JBLifecycleTracker {
+    static let shared = JBLifecycleTracker(statePath: JBStoragePaths.lifecycleStatePath)
+}
+
+extension JBStorageAuditor {
+    static func logColdStartSummaryAsync() {
+        guard JBLogger.shared.currentLevel() != .off else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let line = JBStorageAuditor.buildSummaryLine(
+                baseDir: JBStoragePaths.effectiveDir(),
+                logPath: JBLogger.logFilePath,
+                prevLogPath: JBLogger.prevLogFilePath
+            )
+            JBLog("STORAGE", line)
+        }
+    }
 }

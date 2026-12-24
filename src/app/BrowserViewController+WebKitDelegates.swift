@@ -145,6 +145,7 @@ extension BrowserViewController:
 
         if message.name == WebCompatEngine.diagnosticMessageHandlerName {
             guard let dict = message.body as? [String: Any] else { return }
+            JBHealthMetrics.shared.recordWebError()
             let rawHost = JBURLHelper.hostKey(message.webView?.url?.absoluteString)
             let isIncog = isIncognitoWebView(message.webView)
             let host = isIncog ? "<incognito>" : rawHost
@@ -638,6 +639,7 @@ extension BrowserViewController:
                             self.ulProbeCounters.misses += 1
                             if detail == "timeout" {
                                 self.ulProbeCounters.timeouts += 1
+                                JBHealthMetrics.shared.recordULTimeout()
                             }
                         } else {
                             self.ulProbeCounters.hits += 1
@@ -1606,6 +1608,16 @@ setTimeout(function() {
             let safeURL = logSafeURL(webView.url, isIncognito: isIncog)
             let safeErr = isIncog ? "<redacted>" : error.localizedDescription
             JBLogVerbose("NAV-FAIL", "stage=provisional url=\(safeURL) code=\(nsErr.code) domain=\(nsErr.domain) err=\(safeErr)")
+            JBHealthMetrics.shared.recordNavFail()
+            let stage = "provisional"
+            let rawFailURL = webView.url?.absoluteString ?? (nsErr.userInfo[NSURLErrorFailingURLStringErrorKey] as? String)
+            let safeHost = logSafeHostFromURL(rawFailURL, isIncognito: isIncog)
+            let dedupKey = "nav|\(stage)|\(nsErr.domain)|\(nsErr.code)|\(safeHost)"
+            let gate = JBErrorDedupGate.shared.evaluate(key: dedupKey)
+            if gate.emit {
+                let supSuffix = gate.suppressed > 0 ? " suppressed=\(gate.suppressed)" : ""
+                JBLog("NAV-FAIL", "stage=\(stage) domain=\(nsErr.domain) code=\(nsErr.code) host=\(safeHost)\(supSuffix)")
+            }
         }
         handleWebLoadError(webView: webView, error: nsErr, isProvisional: true)
     }
@@ -1619,6 +1631,16 @@ setTimeout(function() {
             let safeURL = logSafeURL(webView.url, isIncognito: isIncog)
             let safeErr = isIncog ? "<redacted>" : error.localizedDescription
             JBLogVerbose("NAV-FAIL", "stage=commit url=\(safeURL) code=\(nsErr.code) domain=\(nsErr.domain) err=\(safeErr)")
+            JBHealthMetrics.shared.recordNavFail()
+            let stage = "commit"
+            let rawFailURL = webView.url?.absoluteString ?? (nsErr.userInfo[NSURLErrorFailingURLStringErrorKey] as? String)
+            let safeHost = logSafeHostFromURL(rawFailURL, isIncognito: isIncog)
+            let dedupKey = "nav|\(stage)|\(nsErr.domain)|\(nsErr.code)|\(safeHost)"
+            let gate = JBErrorDedupGate.shared.evaluate(key: dedupKey)
+            if gate.emit {
+                let supSuffix = gate.suppressed > 0 ? " suppressed=\(gate.suppressed)" : ""
+                JBLog("NAV-FAIL", "stage=\(stage) domain=\(nsErr.domain) code=\(nsErr.code) host=\(safeHost)\(supSuffix)")
+            }
         }
         handleWebLoadError(webView: webView, error: nsErr, isProvisional: false)
     }
@@ -1673,6 +1695,7 @@ setTimeout(function() {
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard let (tid, _) = webViews.first(where: { $0.value === webView }) else { return }
+        JBHealthMetrics.shared.recordWebContentCrash()
         let appState = UIApplication.shared.applicationState
         let isForegroundActive = (appState == .active)
         let stateLabel: String

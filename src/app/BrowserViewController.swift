@@ -625,7 +625,7 @@ final class BrowserViewController: UIViewController,
         prewarmPersistentDataStoreCookies()
         JBBridgeRegisterLockdownConfigChangedHandler { [weak self] in
             guard let self = self else { return }
-            self.syncGlobalLockdownPolicy()
+            self.syncGlobalLockdownPolicy(refreshSystemDomains: true, forceRefresh: true)
             JBToastBanner.show(in: self.view, message: "已实时同步系统锁定模式白名单状态", symbol: "bolt.shield.fill", tint: .systemGreen)
         }
 

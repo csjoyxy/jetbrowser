@@ -484,9 +484,32 @@ static void JBInvokeVoidSelectorSafely(id target, NSString *selName) {
     }
 }
 
+static BOOL sSPISupportsClearBFCache = NO;
+static BOOL sSPISupportsFlushCookiesComp = NO;
+static BOOL sSPISupportsFlushCookiesAlt = NO;
+static BOOL sSPISupportsClearWebProcessCache = NO;
+
+static void JBInitPrivateWebKitSPICapabilitiesOnce(void) {
+    static dispatch_once_t spiOnce;
+    dispatch_once(&spiOnce, ^{
+        sSPISupportsClearBFCache = [WKWebView instancesRespondToSelector:NSSelectorFromString(@"_clearBackForwardCache")];
+        sSPISupportsFlushCookiesComp = [WKHTTPCookieStore instancesRespondToSelector:NSSelectorFromString(@"_flushCookiesWithCompletionHandler:")];
+        sSPISupportsFlushCookiesAlt = [WKHTTPCookieStore instancesRespondToSelector:NSSelectorFromString(@"_flushCookies")];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        sSPISupportsClearWebProcessCache = [WKProcessPool instancesRespondToSelector:NSSelectorFromString(@"_clearWebProcessCache")];
+#pragma clang diagnostic pop
+    });
+}
+
+BOOL JBBridgeSupportsClearBFCache(void) {
+    JBInitPrivateWebKitSPICapabilitiesOnce();
+    return sSPISupportsClearBFCache;
+}
+
 void JBBridgeTrimWebViewMemory(WKWebView *webView, BOOL clearBFCache, BOOL suspendMedia) {
     if (!webView) return;
-    if (clearBFCache) {
+    if (clearBFCache && JBBridgeSupportsClearBFCache()) {
         JBInvokeVoidSelectorSafely(webView, @"_clearBackForwardCache");
     }
     if (suspendMedia) {
@@ -495,18 +518,12 @@ void JBBridgeTrimWebViewMemory(WKWebView *webView, BOOL clearBFCache, BOOL suspe
 }
 
 NSDictionary<NSString *, NSNumber *> *JBBridgeProbePrivateWebKitSPIs(void) {
-    BOOL clearBFCache = [WKWebView instancesRespondToSelector:NSSelectorFromString(@"_clearBackForwardCache")];
-    BOOL flushCookiesComp = [WKHTTPCookieStore instancesRespondToSelector:NSSelectorFromString(@"_flushCookiesWithCompletionHandler:")];
-    BOOL flushCookiesAlt = [WKHTTPCookieStore instancesRespondToSelector:NSSelectorFromString(@"_flushCookies")];
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    BOOL clearWebProcessCache = [WKProcessPool instancesRespondToSelector:NSSelectorFromString(@"_clearWebProcessCache")];
-#pragma clang diagnostic pop
+    JBInitPrivateWebKitSPICapabilitiesOnce();
     return @{
-        @"clearBFCache": @(clearBFCache),
-        @"flushCookiesComp": @(flushCookiesComp),
-        @"flushCookiesAlt": @(flushCookiesAlt),
-        @"clearWebProcessCache": @(clearWebProcessCache)
+        @"clearBFCache": @(sSPISupportsClearBFCache),
+        @"flushCookiesComp": @(sSPISupportsFlushCookiesComp),
+        @"flushCookiesAlt": @(sSPISupportsFlushCookiesAlt),
+        @"clearWebProcessCache": @(sSPISupportsClearWebProcessCache)
     };
 }
 
@@ -547,7 +564,9 @@ NSArray<NSNumber *> *JBBridgeForceCloseWebViewReturningVictimPIDs(WKWebView *web
     pid_t ppid = JBBridgeWebViewProvisionalPID(webView);
 
     JBInvokeVoidSelectorSafely(webView, @"_suspendAllMediaPlayback");
-    JBInvokeVoidSelectorSafely(webView, @"_clearBackForwardCache");
+    if (JBBridgeSupportsClearBFCache()) {
+        JBInvokeVoidSelectorSafely(webView, @"_clearBackForwardCache");
+    }
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -1219,8 +1238,331 @@ static NSString *JBResolveSafariPerSiteDBHintPath(void) {
     return @"";
 }
 
-NSDictionary<NSString *, id> *JBBridgeLoadLockdownWhitelistedDomainsWithStats(void) {
+// JB_LDM_CACHE_CORE_START
+#define JB_LDM_CACHE_TTL_MS 600000ULL
+#define JB_LDM_MAX_WATCHED_DBS 24
+
+typedef struct {
+    int exists;
+    uint64_t dev;
+    uint64_t ino;
+    int64_t size;
+    int64_t mtime_sec;
+    int64_t mtime_nsec;
+} jb_ldm_stat_fp_t;
+
+typedef struct {
+    char db_path[1024];
+    char wal_path[1024];
+    char dir_path[1024];
+    jb_ldm_stat_fp_t db_fp;
+    jb_ldm_stat_fp_t wal_fp;
+    jb_ldm_stat_fp_t dir_fp;
+} jb_ldm_watched_db_t;
+
+static void jb_ldm_fill_fp_from_stat(const struct stat *st, jb_ldm_stat_fp_t *out) {
+    out->exists = 1;
+    out->dev = (uint64_t)st->st_dev;
+    out->ino = (uint64_t)st->st_ino;
+    out->size = (int64_t)st->st_size;
+#ifdef __APPLE__
+    out->mtime_sec = (int64_t)st->st_mtimespec.tv_sec;
+    out->mtime_nsec = (int64_t)st->st_mtimespec.tv_nsec;
+#else
+    out->mtime_sec = (int64_t)st->st_mtim.tv_sec;
+    out->mtime_nsec = (int64_t)st->st_mtim.tv_nsec;
+#endif
+}
+
+static int jb_ldm_fp_equal(const jb_ldm_stat_fp_t *a, const jb_ldm_stat_fp_t *b) {
+    if (!a || !b) return 0;
+    return a->exists == b->exists
+        && a->dev == b->dev
+        && a->ino == b->ino
+        && a->size == b->size
+        && a->mtime_sec == b->mtime_sec
+        && a->mtime_nsec == b->mtime_nsec;
+}
+
+static int jb_ldm_capture_watched(const char *db_path, jb_ldm_watched_db_t *out, int *out_errno) {
+    if (out_errno) *out_errno = 0;
+    if (!db_path || !out) {
+        if (out_errno) *out_errno = EINVAL;
+        return 0;
+    }
+    size_t len = strlen(db_path);
+    if (len == 0 || len + 5 >= sizeof(out->wal_path)) {
+        if (out_errno) *out_errno = ENAMETOOLONG;
+        return 0;
+    }
+    const char *slash = strrchr(db_path, '/');
+    if (!slash) {
+        if (out_errno) *out_errno = EINVAL;
+        return 0;
+    }
+
+    memset(out, 0, sizeof(*out));
+    memcpy(out->db_path, db_path, len + 1);
+    memcpy(out->wal_path, db_path, len);
+    memcpy(out->wal_path + len, "-wal", 5);
+    if (slash == db_path) {
+        out->dir_path[0] = '/';
+        out->dir_path[1] = '\0';
+    } else {
+        size_t dir_len = (size_t)(slash - db_path);
+        if (dir_len >= sizeof(out->dir_path)) {
+            if (out_errno) *out_errno = ENAMETOOLONG;
+            return 0;
+        }
+        memcpy(out->dir_path, db_path, dir_len);
+        out->dir_path[dir_len] = '\0';
+    }
+
+    struct stat st;
+    if (stat(out->dir_path, &st) != 0) {
+        if (out_errno) *out_errno = errno;
+        return 0;
+    }
+    jb_ldm_fill_fp_from_stat(&st, &out->dir_fp);
+
+    if (stat(out->db_path, &st) != 0) {
+        if (out_errno) *out_errno = errno;
+        return 0;
+    }
+    if (access(out->db_path, R_OK) != 0) {
+        if (out_errno) *out_errno = errno;
+        return 0;
+    }
+    jb_ldm_fill_fp_from_stat(&st, &out->db_fp);
+
+    if (stat(out->wal_path, &st) == 0) {
+        jb_ldm_fill_fp_from_stat(&st, &out->wal_fp);
+    } else if (errno == ENOENT) {
+        memset(&out->wal_fp, 0, sizeof(out->wal_fp));
+        out->wal_fp.exists = 0;
+    } else {
+        if (out_errno) *out_errno = errno;
+        return 0;
+    }
+
+    return 1;
+}
+
+typedef enum {
+    JB_LDM_CACHE_HIT = 0,
+    JB_LDM_CACHE_MISS_FORCE = 1,
+    JB_LDM_CACHE_MISS_INVALIDATED = 2,
+    JB_LDM_CACHE_MISS_COLD = 3,
+    JB_LDM_CACHE_MISS_TTL = 4,
+    JB_LDM_CACHE_MISS_EACCES = 5,
+    JB_LDM_CACHE_MISS_FINGERPRINT = 6,
+    JB_LDM_CACHE_MISS_STAT_ERR = 7
+} jb_ldm_cache_status_t;
+
+static const char *jb_ldm_cache_reason_str(jb_ldm_cache_status_t status) {
+    switch (status) {
+        case JB_LDM_CACHE_HIT: return "cache_hit";
+        case JB_LDM_CACHE_MISS_FORCE: return "force";
+        case JB_LDM_CACHE_MISS_INVALIDATED: return "invalidated";
+        case JB_LDM_CACHE_MISS_COLD: return "cold_start";
+        case JB_LDM_CACHE_MISS_TTL: return "ttl_expired";
+        case JB_LDM_CACHE_MISS_EACCES: return "eacces";
+        case JB_LDM_CACHE_MISS_FINGERPRINT: return "fingerprint_changed";
+        case JB_LDM_CACHE_MISS_STAT_ERR: return "stat_err";
+    }
+    return "stat_err";
+}
+
+static jb_ldm_cache_status_t jb_ldm_validate_cache(
+    int has_cache,
+    int was_invalidated,
+    int force_refresh,
+    uint64_t cached_at_ms,
+    uint64_t now_ms,
+    uint64_t ttl_ms,
+    const jb_ldm_watched_db_t *entries,
+    size_t count,
+    int *out_errno
+) {
+    if (out_errno) *out_errno = 0;
+    if (force_refresh) {
+        return JB_LDM_CACHE_MISS_FORCE;
+    }
+    if (!has_cache || count == 0 || !entries) {
+        return was_invalidated ? JB_LDM_CACHE_MISS_INVALIDATED : JB_LDM_CACHE_MISS_COLD;
+    }
+    if (now_ms < cached_at_ms || (now_ms - cached_at_ms) >= ttl_ms) {
+        return JB_LDM_CACHE_MISS_TTL;
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        const jb_ldm_watched_db_t *entry = &entries[i];
+        struct stat st;
+        jb_ldm_stat_fp_t cur;
+
+        if (stat(entry->dir_path, &st) != 0) {
+            int err = errno;
+            if (out_errno) *out_errno = err;
+            if (err == EACCES || err == EPERM) return JB_LDM_CACHE_MISS_EACCES;
+            return JB_LDM_CACHE_MISS_STAT_ERR;
+        }
+        memset(&cur, 0, sizeof(cur));
+        jb_ldm_fill_fp_from_stat(&st, &cur);
+        if (!jb_ldm_fp_equal(&cur, &entry->dir_fp)) {
+            return JB_LDM_CACHE_MISS_FINGERPRINT;
+        }
+
+        if (stat(entry->db_path, &st) != 0) {
+            int err = errno;
+            if (out_errno) *out_errno = err;
+            if (err == EACCES || err == EPERM) return JB_LDM_CACHE_MISS_EACCES;
+            if (err == ENOENT) return JB_LDM_CACHE_MISS_FINGERPRINT;
+            return JB_LDM_CACHE_MISS_STAT_ERR;
+        }
+        memset(&cur, 0, sizeof(cur));
+        jb_ldm_fill_fp_from_stat(&st, &cur);
+        if (!jb_ldm_fp_equal(&cur, &entry->db_fp)) {
+            return JB_LDM_CACHE_MISS_FINGERPRINT;
+        }
+
+        if (access(entry->db_path, R_OK) != 0) {
+            int err = errno;
+            if (out_errno) *out_errno = err;
+            if (err == EACCES || err == EPERM) return JB_LDM_CACHE_MISS_EACCES;
+            return JB_LDM_CACHE_MISS_STAT_ERR;
+        }
+
+        if (stat(entry->wal_path, &st) == 0) {
+            memset(&cur, 0, sizeof(cur));
+            jb_ldm_fill_fp_from_stat(&st, &cur);
+            if (!entry->wal_fp.exists || !jb_ldm_fp_equal(&cur, &entry->wal_fp)) {
+                return JB_LDM_CACHE_MISS_FINGERPRINT;
+            }
+        } else {
+            int err = errno;
+            if (err == ENOENT) {
+                if (entry->wal_fp.exists) {
+                    return JB_LDM_CACHE_MISS_FINGERPRINT;
+                }
+            } else if (err == EACCES || err == EPERM) {
+                if (out_errno) *out_errno = err;
+                return JB_LDM_CACHE_MISS_EACCES;
+            } else {
+                if (out_errno) *out_errno = err;
+                return JB_LDM_CACHE_MISS_STAT_ERR;
+            }
+        }
+    }
+
+    return JB_LDM_CACHE_HIT;
+}
+// JB_LDM_CACHE_CORE_END
+
+static NSLock *JBLockdownCacheLock(void) {
+    static NSLock *sLockdownCacheLock = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sLockdownCacheLock = [[NSLock alloc] init];
+    });
+    return sLockdownCacheLock;
+}
+
+static BOOL sLockdownCacheValid = NO;
+static BOOL sLockdownCacheInvalidated = NO;
+static uint64_t sLockdownCacheEpoch = 0;
+static uint64_t sLockdownCacheAtMs = 0;
+static NSArray<NSString *> *sLockdownCacheDomains = nil;
+static NSInteger sLockdownCacheDirectDBs = 0;
+static size_t sLockdownWatchedCount = 0;
+static jb_ldm_watched_db_t sLockdownWatchedEntries[JB_LDM_MAX_WATCHED_DBS];
+
+void JBBridgeInvalidateLockdownWhitelistCache(void) {
+    NSLock *lock = JBLockdownCacheLock();
+    [lock lock];
+    sLockdownCacheValid = NO;
+    sLockdownCacheInvalidated = YES;
+    sLockdownCacheEpoch += 1;
+    sLockdownCacheDomains = nil;
+    sLockdownCacheDirectDBs = 0;
+    sLockdownWatchedCount = 0;
+    [lock unlock];
+}
+
+NSDictionary<NSString *, id> *JBBridgeLoadLockdownWhitelistedDomainsWithOptions(BOOL forceRefresh) {
     uint64_t t0 = JBMonotonicMillis();
+    NSLock *lock = JBLockdownCacheLock();
+
+    BOOL hasCache = NO;
+    BOOL wasInvalidated = NO;
+    uint64_t startEpoch = 0;
+    uint64_t cachedAtMs = 0;
+    NSArray<NSString *> *domainsCopy = nil;
+    NSInteger cachedDirectDBs = 0;
+    size_t watchedCount = 0;
+    jb_ldm_watched_db_t *watchedCopy = NULL;
+
+    [lock lock];
+    hasCache = sLockdownCacheValid;
+    wasInvalidated = sLockdownCacheInvalidated;
+    startEpoch = sLockdownCacheEpoch;
+    cachedAtMs = sLockdownCacheAtMs;
+    domainsCopy = sLockdownCacheDomains ? [sLockdownCacheDomains copy] : nil;
+    cachedDirectDBs = sLockdownCacheDirectDBs;
+    watchedCount = sLockdownWatchedCount;
+    if (watchedCount > JB_LDM_MAX_WATCHED_DBS) {
+        watchedCount = JB_LDM_MAX_WATCHED_DBS;
+    }
+    if (watchedCount > 0) {
+        watchedCopy = (jb_ldm_watched_db_t *)calloc(watchedCount, sizeof(jb_ldm_watched_db_t));
+        if (watchedCopy) {
+            memcpy(watchedCopy, sLockdownWatchedEntries, watchedCount * sizeof(jb_ldm_watched_db_t));
+        } else {
+            watchedCount = 0;
+        }
+    }
+    [lock unlock];
+
+    int statErr = 0;
+    jb_ldm_cache_status_t status = jb_ldm_validate_cache(
+        hasCache ? 1 : 0,
+        wasInvalidated ? 1 : 0,
+        forceRefresh ? 1 : 0,
+        cachedAtMs,
+        t0,
+        JB_LDM_CACHE_TTL_MS,
+        watchedCopy,
+        watchedCount,
+        &statErr
+    );
+    free(watchedCopy);
+    watchedCopy = NULL;
+    NSString *reasonStr = [NSString stringWithUTF8String:jb_ldm_cache_reason_str(status)] ?: @"stat_err";
+
+    if (status == JB_LDM_CACHE_HIT) {
+        NSInteger elapsedMs = (NSInteger)(JBMonotonicMillis() - t0);
+        NSInteger ageSec = (t0 >= cachedAtMs) ? (NSInteger)((t0 - cachedAtMs) / 1000ULL) : 0;
+        return @{
+            @"domains": domainsCopy ?: @[],
+            @"directDBs": @(cachedDirectDBs),
+            @"stagedDBs": @(0),
+            @"rootOnlyDBs": @(0),
+            @"rootOnlyDomains": @(0),
+            @"ms": @(elapsedMs),
+            @"cacheHit": @(YES),
+            @"reason": @"cache_hit",
+            @"ageSec": @(ageSec)
+        };
+    }
+
+    if (hasCache) {
+        [lock lock];
+        if (sLockdownCacheEpoch == startEpoch) {
+            sLockdownCacheValid = NO;
+            sLockdownWatchedCount = 0;
+        }
+        [lock unlock];
+    }
+
     NSMutableOrderedSet<NSString *> *dbPaths = [NSMutableOrderedSet orderedSet];
     NSFileManager *fm = [NSFileManager defaultManager];
 
@@ -1247,20 +1589,33 @@ NSDictionary<NSString *, id> *JBBridgeLoadLockdownWhitelistedDomainsWithStats(vo
 
     NSMutableSet<NSString *> *domains = [NSMutableSet set];
     NSMutableSet<NSString *> *seenDirectInodes = [NSMutableSet set];
+    jb_ldm_watched_db_t *newWatchedEntries = (jb_ldm_watched_db_t *)calloc(JB_LDM_MAX_WATCHED_DBS, sizeof(jb_ldm_watched_db_t));
+    size_t newWatchedCount = 0;
+    BOOL captureAllOK = (newWatchedEntries != NULL);
     NSInteger directDBs = 0;
     for (NSString *path in dbPaths) {
         const char *cpath = path.fileSystemRepresentation;
         if (cpath && access(cpath, R_OK) == 0) {
+            struct stat preSt;
+            NSString *inodeKey = nil;
+            if (stat(cpath, &preSt) == 0) {
+                inodeKey = [NSString stringWithFormat:@"%lld:%llu", (long long)preSt.st_dev, (unsigned long long)preSt.st_ino];
+                if ([seenDirectInodes containsObject:inodeKey]) {
+                    continue;
+                }
+            }
+            jb_ldm_watched_db_t preWatched;
+            int capErr = 0;
+            int capOK = jb_ldm_capture_watched(cpath, &preWatched, &capErr);
             if (JBReadLockdownDomainsFromSQLite(path, domains)) {
-                struct stat st;
-                if (stat(cpath, &st) == 0) {
-                    NSString *inodeKey = [NSString stringWithFormat:@"%lld:%llu", (long long)st.st_dev, (unsigned long long)st.st_ino];
-                    if (![seenDirectInodes containsObject:inodeKey]) {
-                        [seenDirectInodes addObject:inodeKey];
-                        directDBs += 1;
-                    }
+                if (inodeKey) {
+                    [seenDirectInodes addObject:inodeKey];
+                }
+                directDBs += 1;
+                if (capOK && newWatchedEntries && newWatchedCount < JB_LDM_MAX_WATCHED_DBS) {
+                    newWatchedEntries[newWatchedCount++] = preWatched;
                 } else {
-                    directDBs += 1;
+                    captureAllOK = NO;
                 }
             }
         }
@@ -1268,6 +1623,7 @@ NSDictionary<NSString *, id> *JBBridgeLoadLockdownWhitelistedDomainsWithStats(vo
 
     NSInteger domainsBeforeStage = (NSInteger)domains.count;
     NSInteger stagedDBs = 0;
+    BOOL stageSucceeded = NO;
 
     // 4. Root-level container staging via jetbrowserctl --stage-safari-ldm (reads 0700 SystemGroup & MobileSafari containers)
     NSString *stageRoot = [NSString stringWithFormat:@"/var/mobile/Library/JetBrowser/.ldm_stage_%u", arc4random()];
@@ -1275,6 +1631,7 @@ NSDictionary<NSString *, id> *JBBridgeLoadLockdownWhitelistedDomainsWithStats(vo
         int rc = -1;
         (void)JBBridgeRunJetBrowserCtl(@[@"--stage-safari-ldm", stageRoot], &rc);
         if (rc == 0) {
+            stageSucceeded = YES;
             NSArray<NSString *> *stagedFiles = [fm contentsOfDirectoryAtPath:stageRoot error:nil];
             for (NSString *fname in stagedFiles) {
                 if ([fname hasSuffix:@".db"]) {
@@ -1293,18 +1650,40 @@ NSDictionary<NSString *, id> *JBBridgeLoadLockdownWhitelistedDomainsWithStats(vo
     NSInteger elapsedMs = (NSInteger)(JBMonotonicMillis() - t0);
     NSArray<NSString *> *sorted = [[domains allObjects] sortedArrayUsingSelector:@selector(compare:)];
 
+    if (stageSucceeded && directDBs > 0 && rootOnlyDBs == 0 && newWatchedCount > 0 && captureAllOK && newWatchedEntries) {
+        [lock lock];
+        if (sLockdownCacheEpoch == startEpoch) {
+            sLockdownCacheValid = YES;
+            sLockdownCacheInvalidated = NO;
+            sLockdownCacheAtMs = JBMonotonicMillis();
+            sLockdownCacheDomains = [sorted copy];
+            sLockdownCacheDirectDBs = directDBs;
+            sLockdownWatchedCount = newWatchedCount;
+            memcpy(sLockdownWatchedEntries, newWatchedEntries, newWatchedCount * sizeof(jb_ldm_watched_db_t));
+        }
+        [lock unlock];
+    }
+    free(newWatchedEntries);
+
     return @{
         @"domains": sorted,
         @"directDBs": @(directDBs),
         @"stagedDBs": @(stagedDBs),
         @"rootOnlyDBs": @(rootOnlyDBs),
         @"rootOnlyDomains": @(rootOnlyDomains),
-        @"ms": @(elapsedMs)
+        @"ms": @(elapsedMs),
+        @"cacheHit": @(NO),
+        @"reason": reasonStr,
+        @"ageSec": @(0)
     };
 }
 
+NSDictionary<NSString *, id> *JBBridgeLoadLockdownWhitelistedDomainsWithStats(void) {
+    return JBBridgeLoadLockdownWhitelistedDomainsWithOptions(NO);
+}
+
 NSArray<NSString *> *JBBridgeLoadLockdownWhitelistedDomains(void) {
-    NSDictionary<NSString *, id> *stats = JBBridgeLoadLockdownWhitelistedDomainsWithStats();
+    NSDictionary<NSString *, id> *stats = JBBridgeLoadLockdownWhitelistedDomainsWithOptions(NO);
     NSArray<NSString *> *domains = stats[@"domains"];
     return [domains isKindOfClass:[NSArray class]] ? domains : @[];
 }
@@ -1427,6 +1806,8 @@ BOOL JBBridgeSetDomainLockdownWhitelisted(NSString *domain, BOOL whitelisted) {
         }
     }
 
+    JBBridgeInvalidateLockdownWhitelistCache();
+
     if (ok) {
         CFNotificationCenterRef darwin = CFNotificationCenterGetDarwinNotifyCenter();
         if (darwin) {
@@ -1444,17 +1825,25 @@ BOOL JBBridgeSetDomainLockdownWhitelisted(NSString *domain, BOOL whitelisted) {
 
 void JBBridgeFlushWebsiteDataStoreCookies(WKWebsiteDataStore *store) {
     if (!store) return;
+    JBInitPrivateWebKitSPICapabilitiesOnce();
+    if (!(sSPISupportsFlushCookiesComp || sSPISupportsFlushCookiesAlt)) {
+        return;
+    }
     WKHTTPCookieStore *cookieStore = store.httpCookieStore;
     if (!cookieStore) return;
-    SEL flushCompSel = NSSelectorFromString(@"_flushCookiesWithCompletionHandler:");
-    if ([cookieStore respondsToSelector:flushCompSel]) {
-        @try {
-            void (^noop)(void) = ^{};
-            ((void (*)(id, SEL, void (^)(void)))objc_msgSend)(cookieStore, flushCompSel, noop);
-            return;
-        } @catch (__unused NSException *ex) {}
+    if (sSPISupportsFlushCookiesComp) {
+        SEL flushCompSel = NSSelectorFromString(@"_flushCookiesWithCompletionHandler:");
+        if ([cookieStore respondsToSelector:flushCompSel]) {
+            @try {
+                void (^noop)(void) = ^{};
+                ((void (*)(id, SEL, void (^)(void)))objc_msgSend)(cookieStore, flushCompSel, noop);
+                return;
+            } @catch (__unused NSException *ex) {}
+        }
     }
-    JBInvokeVoidSelectorSafely(cookieStore, @"_flushCookies");
+    if (sSPISupportsFlushCookiesAlt) {
+        JBInvokeVoidSelectorSafely(cookieStore, @"_flushCookies");
+    }
 }
 
 static BOOL sInitialRawSystemCaptivePortalMode = NO;

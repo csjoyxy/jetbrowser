@@ -876,6 +876,70 @@ enum BookmarkThreeWayMerger {
     }
 }
 
+// MARK: - Thread-Safe ISO8601 Date & Timestamp Codec
+
+// JB_BM_ISO8601_CORE_START
+enum JBBookmarkISO8601Codec {
+    private static let lock = NSLock()
+
+    private static let fractionalFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        f.timeZone = TimeZone(secondsFromGMT: 0)
+        return f
+    }()
+
+    private static let standardFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        f.timeZone = TimeZone(secondsFromGMT: 0)
+        return f
+    }()
+
+    static func parseDate(_ raw: String) -> Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let d = fractionalFormatter.date(from: raw) {
+            return d
+        }
+        return standardFormatter.date(from: raw)
+    }
+
+    static func parseTimestamp(_ raw: String?) -> TimeInterval? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        if let num = TimeInterval(raw) {
+            if num >= 10_000_000_000 {
+                let sec = num / 1000.0
+                if sec > 946_684_800 && sec < 10_000_000_000 {
+                    return sec
+                }
+            } else if num > 946_684_800 && num < 10_000_000_000 {
+                return num
+            }
+        }
+        if let date = parseDate(raw) {
+            return date.timeIntervalSince1970
+        }
+        return nil
+    }
+
+    static func format(_ date: Date) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return standardFormatter.string(from: date)
+    }
+
+    static func makeLocalFormatter() -> ISO8601DateFormatter {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        f.timeZone = TimeZone(secondsFromGMT: 0)
+        return f
+    }
+}
+// JB_BM_ISO8601_CORE_END
+
 // MARK: - XBEL 1.0 XML Codec (Floccus Desktop Default Format)
 
 private final class XBELParserDelegate: NSObject, XMLParserDelegate {
@@ -900,37 +964,8 @@ private final class XBELParserDelegate: NSObject, XMLParserDelegate {
     private var titleBuffer: String = ""
     private var usedIds: Set<String> = []
 
-    private static let isoFractionalFormatter: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f
-    }()
-
-    private static let isoFormatter: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
-        return f
-    }()
-
     static func parseTimestamp(_ raw: String?) -> TimeInterval? {
-        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
-        if let num = TimeInterval(raw) {
-            if num >= 10_000_000_000 {
-                let sec = num / 1000.0
-                if sec > 946_684_800 && sec < 10_000_000_000 {
-                    return sec
-                }
-            } else if num > 946_684_800 && num < 10_000_000_000 {
-                return num
-            }
-        }
-        if let date = isoFractionalFormatter.date(from: raw) {
-            return date.timeIntervalSince1970
-        }
-        if let date = isoFormatter.date(from: raw) {
-            return date.timeIntervalSince1970
-        }
-        return nil
+        JBBookmarkISO8601Codec.parseTimestamp(raw)
     }
 
     private func makeUniqueId(_ baseId: String) -> String {
@@ -1085,8 +1120,7 @@ enum BookmarkFormatCodec {
     }
 
     static func serializeXBEL(nodes: [BookmarkNode]) -> String {
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime]
+        let iso = JBBookmarkISO8601Codec.makeLocalFormatter()
 
         var byParent: [String: [BookmarkNode]] = [:]
         for n in nodes {
@@ -1804,6 +1838,659 @@ enum JBBookmarkSyncSettingsGuard {
 }
 // JB_BM_DEBOUNCE_CORE_END
 
+// MARK: - Background Sync Core (Payload Validation, Deterministic Diff, Pure Planner, Commit Guard)
+
+// JB_BM_SYNC_CORE_START
+enum JBGistPayloadError: Error, LocalizedError, Equatable {
+    case truncatedFile(filename: String)
+    case missingContent(filename: String)
+    case malformedJSON(filename: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .truncatedFile(let filename):
+            return "远端 Gist 文件 \(filename) 已被 GitHub 截断（truncated=true），已中止同步以防误覆盖或删除书签"
+        case .missingContent(let filename):
+            return "远端 Gist 文件 \(filename) 缺少完整 content 内容，已中止同步以防误覆盖"
+        case .malformedJSON(let filename):
+            return "远端 Gist 文件 \(filename) JSON 解析失败，已中止同步以防误覆盖"
+        }
+    }
+}
+
+struct JBGistValidatedFiles: Equatable {
+    let jsonContent: String?
+    let htmlContent: String?
+}
+
+enum JBGistPayloadValidator {
+    static let jsonFilename = "jetbrowser-bookmarks.json"
+    static let htmlFilename = "bookmarks.html"
+
+    static func isTruncatedFlag(_ rawValue: Any?) -> Bool {
+        if let b = rawValue as? Bool { return b }
+        if let n = rawValue as? NSNumber { return n.boolValue }
+        if let s = rawValue as? String {
+            let clean = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return clean == "true" || clean == "1"
+        }
+        return false
+    }
+
+    static func extractAndValidate(files: [String: Any]) -> Result<JBGistValidatedFiles, JBGistPayloadError> {
+        var jsonContent: String? = nil
+        if let jsonObj = files[jsonFilename] as? [String: Any] {
+            if isTruncatedFlag(jsonObj["truncated"]) {
+                return .failure(.truncatedFile(filename: jsonFilename))
+            }
+            guard let content = jsonObj["content"] as? String else {
+                return .failure(.missingContent(filename: jsonFilename))
+            }
+            jsonContent = content
+        }
+
+        var htmlContent: String? = nil
+        if let htmlObj = files[htmlFilename] as? [String: Any] {
+            if isTruncatedFlag(htmlObj["truncated"]) {
+                return .failure(.truncatedFile(filename: htmlFilename))
+            }
+            guard let content = htmlObj["content"] as? String else {
+                return .failure(.missingContent(filename: htmlFilename))
+            }
+            htmlContent = content
+        }
+
+        return .success(JBGistValidatedFiles(jsonContent: jsonContent, htmlContent: htmlContent))
+    }
+}
+
+enum JBBookmarkStoreDiff {
+    static func sortedTombstones(_ list: [BookmarkTombstone]) -> [BookmarkTombstone] {
+        list.sorted {
+            if $0.canonicalKey != $1.canonicalKey { return $0.canonicalKey < $1.canonicalKey }
+            if $0.id != $1.id { return $0.id < $1.id }
+            return $0.deletedAt < $1.deletedAt
+        }
+    }
+
+    static func areNodesEquivalent(_ lhs: [BookmarkNode], _ rhs: [BookmarkNode]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        if lhs == rhs { return true }
+        var lhsById: [String: BookmarkNode] = [:]
+        lhsById.reserveCapacity(lhs.count)
+        for n in lhs {
+            if lhsById[n.id] != nil { return false }
+            lhsById[n.id] = n
+        }
+        for n in rhs {
+            guard lhsById[n.id] == n else { return false }
+        }
+        return true
+    }
+
+    static func isStoreEquivalent(_ lhs: BookmarkStoreData, _ rhs: BookmarkStoreData) -> Bool {
+        guard lhs.schemaVersion == rhs.schemaVersion,
+              lhs.lastHTMLDigest == rhs.lastHTMLDigest else {
+            return false
+        }
+        guard areNodesEquivalent(lhs.nodes, rhs.nodes) else { return false }
+        return sortedTombstones(lhs.tombstones) == sortedTombstones(rhs.tombstones)
+    }
+
+    static func isSyncBaseEquivalent(_ lhs: BookmarkSyncBase?, _ rhs: BookmarkSyncBase) -> Bool {
+        guard let lhs = lhs else { return false }
+        return lhs.schemaVersion == rhs.schemaVersion &&
+               lhs.targetFingerprint == rhs.targetFingerprint &&
+               lhs.entries == rhs.entries
+    }
+}
+
+struct JBBookmarkSyncCommitGuard {
+    enum CommitDecision: Equatable {
+        case commit(applyStore: Bool, writeBase: Bool, pushRemote: Bool)
+        case discardAndRetry(retryCount: Int)
+        case discardAndDefer(retryCount: Int)
+    }
+
+    let maxConsecutiveConflictRetries: Int
+    private(set) var localMutationRevision: UInt64 = 0
+    private(set) var consecutiveConflictRetries: Int = 0
+
+    init(maxConsecutiveConflictRetries: Int = 3) {
+        self.maxConsecutiveConflictRetries = max(1, maxConsecutiveConflictRetries)
+    }
+
+    @discardableResult
+    mutating func recordLocalMutation() -> UInt64 {
+        localMutationRevision &+= 1
+        return localMutationRevision
+    }
+
+    func captureSnapshotRevision() -> UInt64 {
+        localMutationRevision
+    }
+
+    mutating func evaluateCommit(
+        snapshotRevision: UInt64,
+        storeChanged: Bool,
+        shouldWriteBase: Bool,
+        remoteUnchanged: Bool
+    ) -> CommitDecision {
+        guard localMutationRevision == snapshotRevision else {
+            consecutiveConflictRetries += 1
+            if consecutiveConflictRetries <= maxConsecutiveConflictRetries {
+                return .discardAndRetry(retryCount: consecutiveConflictRetries)
+            } else {
+                let count = consecutiveConflictRetries
+                consecutiveConflictRetries = 0
+                return .discardAndDefer(retryCount: count)
+            }
+        }
+        consecutiveConflictRetries = 0
+        return .commit(
+            applyStore: storeChanged,
+            writeBase: shouldWriteBase,
+            pushRemote: !remoteUnchanged
+        )
+    }
+
+    mutating func resetRetryCounter() {
+        consecutiveConflictRetries = 0
+    }
+}
+
+struct JBRepoSyncPlan {
+    let mergedStore: BookmarkStoreData
+    let pushedBase: BookmarkSyncBase
+    let serializedOut: String
+    let outBase64: String?
+    let encodedStoreData: Data?
+    let prebuiltReadIndex: BookmarkReadIndex?
+    let storeChanged: Bool
+    let remoteUnchanged: Bool
+    let shouldWriteSyncBase: Bool
+    let hasBase: Bool
+    let delta: Int
+    let keptCount: Int
+    let addedCount: Int
+    let deletedCount: Int
+    let conflictCount: Int
+    let totalBookmarkCount: Int
+    let bgMergeMs: Int
+    let bgSerializeMs: Int
+}
+
+struct JBGistSyncPlan {
+    let mergedStore: BookmarkStoreData
+    let pushedBase: BookmarkSyncBase
+    let newJSON: String
+    let newHTML: String
+    let encodedStoreData: Data?
+    let prebuiltReadIndex: BookmarkReadIndex?
+    let storeChanged: Bool
+    let remoteUnchanged: Bool
+    let shouldWriteSyncBase: Bool
+    let ranHTMLThreeWay: Bool
+    let hasBase: Bool
+    let htmlMergeRes: BookmarkThreeWayMergeResult?
+    let delta: Int
+    let totalBookmarkCount: Int
+    let bgMergeMs: Int
+    let bgSerializeMs: Int
+}
+
+enum JBBookmarkSyncPlanner {
+    static func encodeStoreData(_ store: BookmarkStoreData) -> Data? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try? encoder.encode(store)
+    }
+
+    static func countBookmarks(in nodes: [BookmarkNode]) -> Int {
+        nodes.reduce(0) { $0 + (($1.kind == .bookmark && !$1.urlString.isEmpty) ? 1 : 0) }
+    }
+
+    static func computeThreeWayStoreMerge(
+        localStore: BookmarkStoreData,
+        base: BookmarkSyncBase?,
+        remoteNodes: [ParsedBookmarkNode],
+        remoteCarriesFavorite: Bool,
+        now: TimeInterval
+    ) -> (mergedStore: BookmarkStoreData, result: BookmarkThreeWayMergeResult) {
+        let result = BookmarkThreeWayMerger.merge(
+            base: base,
+            localNodes: localStore.nodes,
+            remoteNodes: remoteNodes,
+            remoteCarriesFavorite: remoteCarriesFavorite,
+            now: now
+        )
+        var tombByKey: [String: BookmarkTombstone] = [:]
+        for t in localStore.tombstones {
+            if let cur = tombByKey[t.canonicalKey] {
+                if t.deletedAt > cur.deletedAt { tombByKey[t.canonicalKey] = t }
+            } else {
+                tombByKey[t.canonicalKey] = t
+            }
+        }
+        for key in result.clearedTombstoneKeys {
+            tombByKey.removeValue(forKey: key)
+        }
+        for t in result.addedTombstones {
+            if let cur = tombByKey[t.canonicalKey] {
+                if t.deletedAt > cur.deletedAt { tombByKey[t.canonicalKey] = t }
+            } else {
+                tombByKey[t.canonicalKey] = t
+            }
+        }
+        let survivingIds = Set(result.nodes.map { $0.id })
+        let finalFolderPaths = BookmarkSyncEngine.buildFolderPathMap(nodes: result.nodes)
+        let survivingKeys = Set(result.nodes.map { BookmarkSyncEngine.canonicalKey(for: $0, folderPaths: finalFolderPaths) })
+        let cutoff = now - (90.0 * 86400.0)
+        let filteredTombs = tombByKey.values.filter {
+            !survivingIds.contains($0.id) &&
+            !survivingKeys.contains($0.canonicalKey) &&
+            $0.deletedAt >= cutoff
+        }
+        let sortedTombs = JBBookmarkStoreDiff.sortedTombstones(Array(filteredTombs))
+        let mergedStore = BookmarkStoreData(
+            schemaVersion: localStore.schemaVersion,
+            nodes: result.nodes,
+            tombstones: sortedTombs,
+            lastHTMLDigest: localStore.lastHTMLDigest
+        )
+        return (mergedStore: mergedStore, result: result)
+    }
+
+    static func computeTwoWayStoreMerge(
+        localStore: BookmarkStoreData,
+        remoteNodes: [BookmarkNode],
+        remoteTombstones: [BookmarkTombstone],
+        now: TimeInterval
+    ) -> (mergedStore: BookmarkStoreData, addedOrUpdated: Int) {
+        var tombByKey: [String: BookmarkTombstone] = [:]
+        for t in (localStore.tombstones + remoteTombstones) {
+            if let cur = tombByKey[t.canonicalKey] {
+                if t.deletedAt > cur.deletedAt { tombByKey[t.canonicalKey] = t }
+            } else {
+                tombByKey[t.canonicalKey] = t
+            }
+        }
+
+        let localFolderPaths = BookmarkSyncEngine.buildFolderPathMap(nodes: localStore.nodes)
+        let remoteFolderPaths = BookmarkSyncEngine.buildFolderPathMap(nodes: remoteNodes)
+
+        var folderKeyToId: [String: String] = [:]
+        var mergedFoldersByKey: [String: BookmarkNode] = [:]
+
+        for f in localStore.nodes where f.kind == .folder {
+            let key = BookmarkSyncEngine.canonicalKey(for: f, folderPaths: localFolderPaths)
+            if let tomb = tombByKey[key], tomb.deletedAt >= f.updatedAt { continue }
+            folderKeyToId[key] = f.id
+            mergedFoldersByKey[key] = f
+        }
+
+        var addedOrUpdated = 0
+
+        for rf in remoteNodes where rf.kind == .folder {
+            let key = BookmarkSyncEngine.canonicalKey(for: rf, folderPaths: remoteFolderPaths)
+            if let tomb = tombByKey[key], tomb.deletedAt >= rf.updatedAt { continue }
+            if let existing = mergedFoldersByKey[key] {
+                if rf.updatedAt > existing.updatedAt {
+                    var updated = existing
+                    updated.title = rf.title
+                    updated.updatedAt = rf.updatedAt
+                    mergedFoldersByKey[key] = updated
+                    addedOrUpdated += 1
+                }
+            } else {
+                folderKeyToId[key] = rf.id
+                mergedFoldersByKey[key] = rf
+                addedOrUpdated += 1
+            }
+        }
+
+        var finalFolders: [BookmarkNode] = []
+        finalFolders.reserveCapacity(mergedFoldersByKey.count)
+        for fKey in mergedFoldersByKey.keys.sorted() {
+            guard var fNode = mergedFoldersByKey[fKey] else { continue }
+            let rawPath = String(fKey.dropFirst(2))
+            if let slashIdx = rawPath.lastIndex(of: "/") {
+                let parentPath = "F:" + String(rawPath[..<slashIdx])
+                fNode.parentId = folderKeyToId[parentPath]
+            } else {
+                fNode.parentId = nil
+            }
+            tombByKey.removeValue(forKey: fKey)
+            finalFolders.append(fNode)
+        }
+
+        var tombMaxDeletedAtById: [String: TimeInterval] = [:]
+        for t in tombByKey.values {
+            if let existing = tombMaxDeletedAtById[t.id] {
+                if t.deletedAt > existing { tombMaxDeletedAtById[t.id] = t.deletedAt }
+            } else {
+                tombMaxDeletedAtById[t.id] = t.deletedAt
+            }
+        }
+
+        var mergedBookmarksByKey: [String: BookmarkNode] = [:]
+        for lb in localStore.nodes where lb.kind == .bookmark {
+            let key = BookmarkSyncEngine.canonicalKey(for: lb, folderPaths: localFolderPaths)
+            if let tomb = tombByKey[key], tomb.deletedAt >= lb.updatedAt { continue }
+            if let tombDeletedAt = tombMaxDeletedAtById[lb.id], tombDeletedAt >= lb.updatedAt {
+                continue
+            }
+            mergedBookmarksByKey[key] = lb
+        }
+
+        for rb in remoteNodes where rb.kind == .bookmark && !rb.urlString.isEmpty {
+            let key = BookmarkSyncEngine.canonicalKey(for: rb, folderPaths: remoteFolderPaths)
+            if let tomb = tombByKey[key], tomb.deletedAt >= rb.updatedAt { continue }
+            if let tombDeletedAt = tombMaxDeletedAtById[rb.id], tombDeletedAt >= rb.updatedAt {
+                continue
+            }
+
+            let remoteFolderPath = rb.parentId.flatMap { remoteFolderPaths[$0] } ?? ""
+            let mappedParentId = remoteFolderPath.isEmpty ? nil : folderKeyToId["F:\(remoteFolderPath)"]
+
+            if let existing = mergedBookmarksByKey[key] {
+                if rb.updatedAt > existing.updatedAt {
+                    var updated = existing
+                    updated.title = rb.title
+                    updated.urlString = rb.urlString
+                    updated.parentId = mappedParentId
+                    updated.isFavorite = existing.isFavorite || rb.isFavorite
+                    updated.updatedAt = rb.updatedAt
+                    mergedBookmarksByKey[key] = updated
+                    addedOrUpdated += 1
+                }
+            } else {
+                var inserted = rb
+                inserted.parentId = mappedParentId
+                mergedBookmarksByKey[key] = inserted
+                addedOrUpdated += 1
+            }
+            tombByKey.removeValue(forKey: key)
+        }
+
+        var finalBookmarks = Array(mergedBookmarksByKey.values)
+        let sortNodes: (BookmarkNode, BookmarkNode) -> Bool = { a, b in
+            if a.sortIndex != b.sortIndex { return a.sortIndex < b.sortIndex }
+            if a.createdAt != b.createdAt { return a.createdAt < b.createdAt }
+            return a.id < b.id
+        }
+        finalFolders.sort(by: sortNodes)
+        finalBookmarks.sort(by: sortNodes)
+
+        let cutoff = now - (90.0 * 86400.0)
+        let keptTombs = tombByKey.values.filter { $0.deletedAt >= cutoff }
+        let sortedTombs = JBBookmarkStoreDiff.sortedTombstones(Array(keptTombs))
+
+        let mergedStore = BookmarkStoreData(
+            schemaVersion: localStore.schemaVersion,
+            nodes: finalFolders + finalBookmarks,
+            tombstones: sortedTombs,
+            lastHTMLDigest: localStore.lastHTMLDigest
+        )
+        return (mergedStore: mergedStore, addedOrUpdated: addedOrUpdated)
+    }
+
+    static func computeRepoPlan(
+        localStore: BookmarkStoreData,
+        activeBase: BookmarkSyncBase?,
+        httpCode: Int,
+        existingSHA: String?,
+        remoteText: String?,
+        cleanPath: String,
+        targetFingerprint: String,
+        now: TimeInterval
+    ) -> Result<JBRepoSyncPlan, Error> {
+        let mergeT0 = ProcessInfo.processInfo.systemUptime
+        let lowerPath = cleanPath.lowercased()
+        let isRemoteUninitialized = (httpCode == 404) || (remoteText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let effectiveBase: BookmarkSyncBase? = isRemoteUninitialized ? nil : activeBase
+
+        var workingStore = localStore
+        var delta = 0
+        var keptCount = workingStore.nodes.count
+        var addedCount = 0
+        var deletedCount = 0
+        var conflictCount = 0
+
+        if !isRemoteUninitialized, let rText = remoteText {
+            if lowerPath.hasSuffix(".json") {
+                guard let jData = rText.data(using: .utf8),
+                      let remoteStore = try? JSONDecoder().decode(BookmarkStoreData.self, from: jData) else {
+                    return .failure(NSError(
+                        domain: "JetBrowser.Sync",
+                        code: 422,
+                        userInfo: [NSLocalizedDescriptionKey: "远端 JSON 书签解析失败（已中止合并以防误删）"]
+                    ))
+                }
+                if effectiveBase != nil {
+                    let parsedJSON = remoteStore.nodes.map {
+                        ParsedBookmarkNode(node: $0, hasExplicitModifiedAt: $0.updatedAt > 0)
+                    }
+                    let merged = computeThreeWayStoreMerge(
+                        localStore: workingStore,
+                        base: effectiveBase,
+                        remoteNodes: parsedJSON,
+                        remoteCarriesFavorite: true,
+                        now: now
+                    )
+                    workingStore = merged.mergedStore
+                    delta = merged.result.changedCount
+                    keptCount = merged.result.keptCount
+                    addedCount = merged.result.addedCount
+                    deletedCount = merged.result.deletedCount
+                    conflictCount = merged.result.conflictCount
+                } else {
+                    let merged = computeTwoWayStoreMerge(
+                        localStore: workingStore,
+                        remoteNodes: remoteStore.nodes,
+                        remoteTombstones: remoteStore.tombstones,
+                        now: now
+                    )
+                    workingStore = merged.mergedStore
+                    delta = merged.addedOrUpdated
+                    keptCount = workingStore.nodes.count
+                }
+            } else if lowerPath.hasSuffix(".xbel") || lowerPath.hasSuffix(".xml") || rText.contains("<xbel") {
+                switch BookmarkFormatCodec.parseXBELStrict(rText) {
+                case .success(let parsedXBEL):
+                    let merged = computeThreeWayStoreMerge(
+                        localStore: workingStore,
+                        base: effectiveBase,
+                        remoteNodes: parsedXBEL,
+                        remoteCarriesFavorite: false,
+                        now: now
+                    )
+                    workingStore = merged.mergedStore
+                    delta = merged.result.changedCount
+                    keptCount = merged.result.keptCount
+                    addedCount = merged.result.addedCount
+                    deletedCount = merged.result.deletedCount
+                    conflictCount = merged.result.conflictCount
+                case .failure(let parseErr):
+                    return .failure(parseErr)
+                }
+            } else {
+                switch BookmarkFormatCodec.parseNetscapeHTMLStrict(rText) {
+                case .success(let parsedHTML):
+                    let merged = computeThreeWayStoreMerge(
+                        localStore: workingStore,
+                        base: effectiveBase,
+                        remoteNodes: parsedHTML,
+                        remoteCarriesFavorite: true,
+                        now: now
+                    )
+                    workingStore = merged.mergedStore
+                    delta = merged.result.changedCount
+                    keptCount = merged.result.keptCount
+                    addedCount = merged.result.addedCount
+                    deletedCount = merged.result.deletedCount
+                    conflictCount = merged.result.conflictCount
+                case .failure(let parseErr):
+                    return .failure(parseErr)
+                }
+            }
+        }
+
+        let bgMergeMs = Int(((ProcessInfo.processInfo.systemUptime - mergeT0) * 1000.0).rounded())
+        let serT0 = ProcessInfo.processInfo.systemUptime
+
+        var cachedEncodedJSON: Data? = nil
+        let serializedOut: String
+        if lowerPath.hasSuffix(".json") {
+            let encoded = encodeStoreData(workingStore)
+            cachedEncodedJSON = encoded
+            serializedOut = encoded.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        } else if lowerPath.hasSuffix(".xbel") || lowerPath.hasSuffix(".xml") {
+            serializedOut = BookmarkFormatCodec.serializeXBEL(nodes: workingStore.nodes)
+        } else {
+            serializedOut = BookmarkFormatCodec.serializeNetscapeHTML(nodes: workingStore.nodes)
+        }
+
+        let pushedBase = BookmarkSyncBase.make(
+            from: workingStore.nodes,
+            targetFingerprint: targetFingerprint,
+            syncedAt: now
+        )
+        let storeChanged = !JBBookmarkStoreDiff.isStoreEquivalent(localStore, workingStore)
+        let remoteUnchanged = (existingSHA != nil) && (remoteText == serializedOut)
+        let shouldWriteSyncBase = !JBBookmarkStoreDiff.isSyncBaseEquivalent(effectiveBase, pushedBase)
+
+        let encodedStoreData: Data? = storeChanged ? (cachedEncodedJSON ?? encodeStoreData(workingStore)) : nil
+        let prebuiltReadIndex: BookmarkReadIndex? = storeChanged ? BookmarkReadIndex.build(nodes: workingStore.nodes) : nil
+        let outBase64: String? = remoteUnchanged ? nil : Data(serializedOut.utf8).base64EncodedString()
+        let bgSerializeMs = Int(((ProcessInfo.processInfo.systemUptime - serT0) * 1000.0).rounded())
+        let totalBookmarkCount = prebuiltReadIndex?.allBookmarks.count ?? countBookmarks(in: workingStore.nodes)
+
+        return .success(JBRepoSyncPlan(
+            mergedStore: workingStore,
+            pushedBase: pushedBase,
+            serializedOut: serializedOut,
+            outBase64: outBase64,
+            encodedStoreData: encodedStoreData,
+            prebuiltReadIndex: prebuiltReadIndex,
+            storeChanged: storeChanged,
+            remoteUnchanged: remoteUnchanged,
+            shouldWriteSyncBase: shouldWriteSyncBase,
+            hasBase: effectiveBase != nil,
+            delta: delta,
+            keptCount: keptCount,
+            addedCount: addedCount,
+            deletedCount: deletedCount,
+            conflictCount: conflictCount,
+            totalBookmarkCount: totalBookmarkCount,
+            bgMergeMs: bgMergeMs,
+            bgSerializeMs: bgSerializeMs
+        ))
+    }
+
+    static func computeGistPlan(
+        localStore: BookmarkStoreData,
+        activeBase: BookmarkSyncBase?,
+        files: [String: Any],
+        targetFingerprint: String,
+        now: TimeInterval,
+        sha256: (String) -> String
+    ) -> Result<JBGistSyncPlan, Error> {
+        let validated: JBGistValidatedFiles
+        switch JBGistPayloadValidator.extractAndValidate(files: files) {
+        case .success(let v):
+            validated = v
+        case .failure(let err):
+            return .failure(err)
+        }
+
+        let mergeT0 = ProcessInfo.processInfo.systemUptime
+        var workingStore = localStore
+        var delta = 0
+        var ranHTMLThreeWay = false
+        var htmlMergeRes: BookmarkThreeWayMergeResult? = nil
+
+        if let jc = validated.jsonContent,
+           !jc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let jData = jc.data(using: .utf8),
+                  let remoteStore = try? JSONDecoder().decode(BookmarkStoreData.self, from: jData) else {
+                return .failure(JBGistPayloadError.malformedJSON(filename: JBGistPayloadValidator.jsonFilename))
+            }
+            let twoWay = computeTwoWayStoreMerge(
+                localStore: workingStore,
+                remoteNodes: remoteStore.nodes,
+                remoteTombstones: remoteStore.tombstones,
+                now: now
+            )
+            workingStore = twoWay.mergedStore
+            delta += twoWay.addedOrUpdated
+        }
+
+        if let hc = validated.htmlContent,
+           !hc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           sha256(hc) != workingStore.lastHTMLDigest {
+            switch BookmarkFormatCodec.parseNetscapeHTMLStrict(hc) {
+            case .success(let parsedHTML):
+                let threeWay = computeThreeWayStoreMerge(
+                    localStore: workingStore,
+                    base: activeBase,
+                    remoteNodes: parsedHTML,
+                    remoteCarriesFavorite: true,
+                    now: now
+                )
+                workingStore = threeWay.mergedStore
+                htmlMergeRes = threeWay.result
+                ranHTMLThreeWay = true
+                delta += threeWay.result.changedCount
+            case .failure(let parseErr):
+                return .failure(parseErr)
+            }
+        }
+
+        let bgMergeMs = Int(((ProcessInfo.processInfo.systemUptime - mergeT0) * 1000.0).rounded())
+        let serT0 = ProcessInfo.processInfo.systemUptime
+
+        let newHTML = BookmarkFormatCodec.serializeNetscapeHTML(nodes: workingStore.nodes)
+        workingStore.lastHTMLDigest = sha256(newHTML)
+        let encodedWorkingData = encodeStoreData(workingStore)
+        let newJSON = encodedWorkingData.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        let pushedBase = BookmarkSyncBase.make(
+            from: workingStore.nodes,
+            targetFingerprint: targetFingerprint,
+            syncedAt: now
+        )
+
+        let storeChanged = !JBBookmarkStoreDiff.isStoreEquivalent(localStore, workingStore)
+        let remoteUnchanged = (validated.jsonContent == newJSON) && (validated.htmlContent == newHTML)
+        let shouldWriteSyncBase = !JBBookmarkStoreDiff.isSyncBaseEquivalent(activeBase, pushedBase)
+
+        let encodedStoreData: Data? = storeChanged ? encodedWorkingData : nil
+        let prebuiltReadIndex: BookmarkReadIndex? = storeChanged ? BookmarkReadIndex.build(nodes: workingStore.nodes) : nil
+        let bgSerializeMs = Int(((ProcessInfo.processInfo.systemUptime - serT0) * 1000.0).rounded())
+        let totalBookmarkCount = prebuiltReadIndex?.allBookmarks.count ?? countBookmarks(in: workingStore.nodes)
+
+        return .success(JBGistSyncPlan(
+            mergedStore: workingStore,
+            pushedBase: pushedBase,
+            newJSON: newJSON,
+            newHTML: newHTML,
+            encodedStoreData: encodedStoreData,
+            prebuiltReadIndex: prebuiltReadIndex,
+            storeChanged: storeChanged,
+            remoteUnchanged: remoteUnchanged,
+            shouldWriteSyncBase: shouldWriteSyncBase,
+            ranHTMLThreeWay: ranHTMLThreeWay,
+            hasBase: activeBase != nil,
+            htmlMergeRes: htmlMergeRes,
+            delta: delta,
+            totalBookmarkCount: totalBookmarkCount,
+            bgMergeMs: bgMergeMs,
+            bgSerializeMs: bgSerializeMs
+        ))
+    }
+}
+// JB_BM_SYNC_CORE_END
+
 // MARK: - BookmarkSyncEngine (Local Tree + Three-Way Merge + Keychain Token + GitHub Gist/Repo + Safari SQLite Import)
 
 final class BookmarkSyncEngine {
@@ -1825,13 +2512,17 @@ final class BookmarkSyncEngine {
     private(set) var lastKeychainErrorStatus: OSStatus? = nil
     private(set) var needsFollowUpSync: Bool = false
 
+    private let syncWorkerQueue = DispatchQueue(label: "com.lili.jetbrowser.bookmark.sync.worker", qos: .utility)
+    private var syncCommitGuard = JBBookmarkSyncCommitGuard(maxConsecutiveConflictRetries: 3)
+    var localMutationRevision: UInt64 { syncCommitGuard.localMutationRevision }
+
     private let tokenStore: JBBookmarkTokenStore
     private let settingsPath: String
     private let syncBasePath: String
     private let bookmarksPath: String
     private var debounceWorkItem: DispatchWorkItem?
+    private var followUpSyncWorkItem: DispatchWorkItem?
     private var pendingSyncCompletions: [(Result<String, Error>) -> Void] = []
-    private var syncMainWriteSecondsAccumulator: TimeInterval = 0
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 20
@@ -2184,8 +2875,8 @@ final class BookmarkSyncEngine {
 
     // MARK: - Sync Base Snapshot Persistence
 
-    func loadSyncBase(expectedFingerprint: String) -> BookmarkSyncBase? {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: syncBasePath)),
+    static func loadSyncBase(fromPath path: String, expectedFingerprint: String) -> BookmarkSyncBase? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
               let decoded = try? JSONDecoder().decode(BookmarkSyncBase.self, from: data),
               decoded.schemaVersion == BookmarkSyncBase.currentSchemaVersion,
               decoded.targetFingerprint == expectedFingerprint else {
@@ -2195,19 +2886,26 @@ final class BookmarkSyncEngine {
     }
 
     @discardableResult
-    func saveSyncBase(_ base: BookmarkSyncBase) -> Int {
+    static func saveSyncBase(_ base: BookmarkSyncBase, toPath path: String) -> Int {
         let t0 = ProcessInfo.processInfo.systemUptime
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(base) else {
             let elapsed = ProcessInfo.processInfo.systemUptime - t0
-            syncMainWriteSecondsAccumulator += elapsed
             return Int((elapsed * 1000.0).rounded())
         }
-        _ = BookmarkSyncEngine.writeProtectedFile(data, toPath: syncBasePath)
+        _ = BookmarkSyncEngine.writeProtectedFile(data, toPath: path)
         let elapsed = ProcessInfo.processInfo.systemUptime - t0
-        syncMainWriteSecondsAccumulator += elapsed
         return Int((elapsed * 1000.0).rounded())
+    }
+
+    func loadSyncBase(expectedFingerprint: String) -> BookmarkSyncBase? {
+        BookmarkSyncEngine.loadSyncBase(fromPath: syncBasePath, expectedFingerprint: expectedFingerprint)
+    }
+
+    @discardableResult
+    func saveSyncBase(_ base: BookmarkSyncBase) -> Int {
+        BookmarkSyncEngine.saveSyncBase(base, toPath: syncBasePath)
     }
 
     private static func makeStarterStore() -> BookmarkStoreData {
@@ -2237,23 +2935,52 @@ final class BookmarkSyncEngine {
     }
 
     @discardableResult
+    private func saveEncodedStoreDataToDisk(_ data: Data) -> Int {
+        let t0 = ProcessInfo.processInfo.systemUptime
+        try? data.write(to: URL(fileURLWithPath: bookmarksPath), options: .atomic)
+        let elapsed = ProcessInfo.processInfo.systemUptime - t0
+        return Int((elapsed * 1000.0).rounded())
+    }
+
+    @discardableResult
     private func saveStoreToDisk() -> Int {
         let t0 = ProcessInfo.processInfo.systemUptime
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(store) else {
             let elapsed = ProcessInfo.processInfo.systemUptime - t0
-            syncMainWriteSecondsAccumulator += elapsed
             return Int((elapsed * 1000.0).rounded())
         }
         try? data.write(to: URL(fileURLWithPath: bookmarksPath), options: .atomic)
         let elapsed = ProcessInfo.processInfo.systemUptime - t0
-        syncMainWriteSecondsAccumulator += elapsed
         return Int((elapsed * 1000.0).rounded())
     }
 
-    private func notifyBookmarksChanged(triggerAutoSync: Bool) {
-        saveStoreToDisk()
+    @discardableResult
+    private func notifyBookmarksChanged(
+        triggerAutoSync: Bool,
+        isLocalMutation: Bool = true,
+        prebuiltIndex: BookmarkReadIndex? = nil,
+        preEncodedStoreData: Data? = nil,
+        skipDiskWrite: Bool = false
+    ) -> Int {
+        if isLocalMutation {
+            syncCommitGuard.recordLocalMutation()
+        }
+        // 同步重建或安装预构建索引，确保通知观察者与同步调用方永不读到旧索引
+        if let prebuilt = prebuiltIndex {
+            cachedReadIndex = prebuilt
+        } else {
+            cachedReadIndex = BookmarkReadIndex.build(nodes: store.nodes)
+        }
+        var writeMs = 0
+        if !skipDiskWrite {
+            if let encoded = preEncodedStoreData {
+                writeMs = saveEncodedStoreDataToDisk(encoded)
+            } else {
+                writeMs = saveStoreToDisk()
+            }
+        }
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .jbBookmarksDidChange, object: nil)
         }
@@ -2263,6 +2990,7 @@ final class BookmarkSyncEngine {
             }
             scheduleDebouncedSync()
         }
+        return writeMs
     }
 
     private func notifySyncStatusChanged() {
@@ -2780,152 +3508,35 @@ final class BookmarkSyncEngine {
         remoteCarriesFavorite: Bool,
         now: TimeInterval = Date().timeIntervalSince1970
     ) -> BookmarkThreeWayMergeResult {
-        let result = BookmarkThreeWayMerger.merge(
+        let merged = JBBookmarkSyncPlanner.computeThreeWayStoreMerge(
+            localStore: store,
             base: base,
-            localNodes: store.nodes,
             remoteNodes: remoteNodes,
             remoteCarriesFavorite: remoteCarriesFavorite,
             now: now
         )
-        var tombByKey: [String: BookmarkTombstone] = [:]
-        for t in store.tombstones {
-            if let cur = tombByKey[t.canonicalKey] {
-                if t.deletedAt > cur.deletedAt { tombByKey[t.canonicalKey] = t }
-            } else {
-                tombByKey[t.canonicalKey] = t
-            }
-        }
-        for key in result.clearedTombstoneKeys {
-            tombByKey.removeValue(forKey: key)
-        }
-        for t in result.addedTombstones {
-            if let cur = tombByKey[t.canonicalKey] {
-                if t.deletedAt > cur.deletedAt { tombByKey[t.canonicalKey] = t }
-            } else {
-                tombByKey[t.canonicalKey] = t
-            }
-        }
-        let survivingIds = Set(result.nodes.map { $0.id })
-        let finalFolderPaths = BookmarkSyncEngine.buildFolderPathMap(nodes: result.nodes)
-        let survivingKeys = Set(result.nodes.map { BookmarkSyncEngine.canonicalKey(for: $0, folderPaths: finalFolderPaths) })
-        let filteredTombs = tombByKey.values.filter { !survivingIds.contains($0.id) && !survivingKeys.contains($0.canonicalKey) }
-
-        store.nodes = result.nodes
-        store.tombstones = Array(filteredTombs)
-        pruneOldTombstones()
-        notifyBookmarksChanged(triggerAutoSync: false)
-        return result
+        store = merged.mergedStore
+        _ = notifyBookmarksChanged(triggerAutoSync: false, isLocalMutation: true)
+        return merged.result
     }
 
     // MARK: - Incremental Timestamp + Tombstone Two-Way Merge
 
     @discardableResult
-    func mergeRemoteData(nodes remoteNodes: [BookmarkNode], remoteTombstones: [BookmarkTombstone]) -> Int {
-        // 1. Merge Tombstone tables (keep latest deletedAt per key/id)
-        var tombByKey: [String: BookmarkTombstone] = [:]
-        for t in (store.tombstones + remoteTombstones) {
-            if let cur = tombByKey[t.canonicalKey] {
-                if t.deletedAt > cur.deletedAt { tombByKey[t.canonicalKey] = t }
-            } else {
-                tombByKey[t.canonicalKey] = t
-            }
-        }
-
-        let localFolderPaths = BookmarkSyncEngine.buildFolderPathMap(nodes: store.nodes)
-        let remoteFolderPaths = BookmarkSyncEngine.buildFolderPathMap(nodes: remoteNodes)
-
-        // Map canonical folder path -> unified local folder ID so cross-format (.xbel/.html) folders align
-        var folderKeyToId: [String: String] = [:]
-        var mergedFoldersByKey: [String: BookmarkNode] = [:]
-
-        for f in store.nodes where f.kind == .folder {
-            let key = BookmarkSyncEngine.canonicalKey(for: f, folderPaths: localFolderPaths)
-            if let tomb = tombByKey[key], tomb.deletedAt >= f.updatedAt { continue }
-            folderKeyToId[key] = f.id
-            mergedFoldersByKey[key] = f
-        }
-
-        var addedOrUpdated = 0
-
-        for rf in remoteNodes where rf.kind == .folder {
-            let key = BookmarkSyncEngine.canonicalKey(for: rf, folderPaths: remoteFolderPaths)
-            if let tomb = tombByKey[key], tomb.deletedAt >= rf.updatedAt { continue }
-            if let existing = mergedFoldersByKey[key] {
-                if rf.updatedAt > existing.updatedAt {
-                    var updated = existing
-                    updated.title = rf.title
-                    updated.updatedAt = rf.updatedAt
-                    mergedFoldersByKey[key] = updated
-                    addedOrUpdated += 1
-                }
-            } else {
-                folderKeyToId[key] = rf.id
-                mergedFoldersByKey[key] = rf
-                addedOrUpdated += 1
-            }
-        }
-
-        // Re-link folder parentIds using canonical folder path hierarchy
-        var finalNodes: [BookmarkNode] = []
-        for (fKey, var fNode) in mergedFoldersByKey {
-            let rawPath = String(fKey.dropFirst(2)) // strip "F:"
-            if let slashIdx = rawPath.lastIndex(of: "/") {
-                let parentPath = "F:" + String(rawPath[..<slashIdx])
-                fNode.parentId = folderKeyToId[parentPath]
-            } else {
-                fNode.parentId = nil
-            }
-            tombByKey.removeValue(forKey: fKey)
-            finalNodes.append(fNode)
-        }
-
-        // Merge Bookmarks by canonical (folderPath + normalizedURL) or id
-        var mergedBookmarksByKey: [String: BookmarkNode] = [:]
-        for lb in store.nodes where lb.kind == .bookmark {
-            let key = BookmarkSyncEngine.canonicalKey(for: lb, folderPaths: localFolderPaths)
-            if let tomb = tombByKey[key], tomb.deletedAt >= lb.updatedAt { continue }
-            if let tombById = tombByKey.values.first(where: { $0.id == lb.id }), tombById.deletedAt >= lb.updatedAt {
-                continue
-            }
-            mergedBookmarksByKey[key] = lb
-        }
-
-        for rb in remoteNodes where rb.kind == .bookmark && !rb.urlString.isEmpty {
-            let key = BookmarkSyncEngine.canonicalKey(for: rb, folderPaths: remoteFolderPaths)
-            if let tomb = tombByKey[key], tomb.deletedAt >= rb.updatedAt { continue }
-            if let tombById = tombByKey.values.first(where: { $0.id == rb.id }), tombById.deletedAt >= rb.updatedAt {
-                continue
-            }
-
-            let remoteFolderPath = rb.parentId.flatMap { remoteFolderPaths[$0] } ?? ""
-            let mappedParentId = remoteFolderPath.isEmpty ? nil : folderKeyToId["F:\(remoteFolderPath)"]
-
-            if let existing = mergedBookmarksByKey[key] {
-                if rb.updatedAt > existing.updatedAt {
-                    var updated = existing
-                    updated.title = rb.title
-                    updated.urlString = rb.urlString
-                    updated.parentId = mappedParentId
-                    updated.isFavorite = existing.isFavorite || rb.isFavorite
-                    updated.updatedAt = rb.updatedAt
-                    mergedBookmarksByKey[key] = updated
-                    addedOrUpdated += 1
-                }
-            } else {
-                var inserted = rb
-                inserted.parentId = mappedParentId
-                mergedBookmarksByKey[key] = inserted
-                addedOrUpdated += 1
-            }
-            tombByKey.removeValue(forKey: key)
-        }
-
-        finalNodes.append(contentsOf: mergedBookmarksByKey.values)
-        store.nodes = finalNodes
-        store.tombstones = Array(tombByKey.values)
-        pruneOldTombstones()
-        notifyBookmarksChanged(triggerAutoSync: false)
-        return addedOrUpdated
+    func mergeRemoteData(
+        nodes remoteNodes: [BookmarkNode],
+        remoteTombstones: [BookmarkTombstone],
+        triggerAutoSync: Bool = false
+    ) -> Int {
+        let merged = JBBookmarkSyncPlanner.computeTwoWayStoreMerge(
+            localStore: store,
+            remoteNodes: remoteNodes,
+            remoteTombstones: remoteTombstones,
+            now: Date().timeIntervalSince1970
+        )
+        store = merged.mergedStore
+        _ = notifyBookmarksChanged(triggerAutoSync: triggerAutoSync, isLocalMutation: true)
+        return merged.addedOrUpdated
     }
 
     // MARK: - Native Safari Bookmarks Import (APFS DataVault Staging + WebBookmarks.framework Fallback)
@@ -3126,8 +3737,7 @@ final class BookmarkSyncEngine {
     func importSystemSafariBookmarks() -> Result<Int, Error> {
         switch loadSafariBookmarkNodesOffMain() {
         case .success(let res):
-            _ = mergeRemoteData(nodes: res.nodes, remoteTombstones: [])
-            scheduleDebouncedSync()
+            _ = mergeRemoteData(nodes: res.nodes, remoteTombstones: [], triggerAutoSync: true)
             JBLog("BOOKMARK", "Imported \(res.count) Safari bookmarks [\(res.diag)]")
             return .success(res.count)
         case .failure(let err):
@@ -3139,11 +3749,11 @@ final class BookmarkSyncEngine {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             let loadRes = self.loadSafariBookmarkNodesOffMain()
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
                 switch loadRes {
                 case .success(let res):
-                    _ = self.mergeRemoteData(nodes: res.nodes, remoteTombstones: [])
-                    self.scheduleDebouncedSync()
+                    _ = self.mergeRemoteData(nodes: res.nodes, remoteTombstones: [], triggerAutoSync: true)
                     JBLog("BOOKMARK", "Imported \(res.count) Safari bookmarks [\(res.diag)]")
                     completion(.success(res.count))
                 case .failure(let err):
@@ -3160,8 +3770,7 @@ final class BookmarkSyncEngine {
         if ext == "json",
            let decoded = try? JSONDecoder().decode(BookmarkStoreData.self, from: data) {
             let count = decoded.nodes.filter { $0.kind == .bookmark }.count
-            _ = mergeRemoteData(nodes: decoded.nodes, remoteTombstones: decoded.tombstones)
-            scheduleDebouncedSync()
+            _ = mergeRemoteData(nodes: decoded.nodes, remoteTombstones: decoded.tombstones, triggerAutoSync: true)
             return .success(count)
         }
         guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
@@ -3174,8 +3783,7 @@ final class BookmarkSyncEngine {
             parsed = BookmarkFormatCodec.parseNetscapeHTML(text)
         }
         let bmCount = parsed.filter { $0.kind == .bookmark }.count
-        _ = mergeRemoteData(nodes: parsed, remoteTombstones: [])
-        scheduleDebouncedSync()
+        _ = mergeRemoteData(nodes: parsed, remoteTombstones: [], triggerAutoSync: true)
         return .success(bmCount)
     }
 
@@ -3217,33 +3825,49 @@ final class BookmarkSyncEngine {
         DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: item)
     }
 
+    private enum JBSyncRoundOutcome {
+        case completed(String)
+        case failed(Error)
+        case revisionConflictRetry(retryCount: Int)
+        case revisionConflictDefer(retryCount: Int)
+    }
+
     func syncNow(completion: ((Result<String, Error>) -> Void)?) {
-        let startOnMain = { [self] in
-            retryPendingTokenOperationsIfNeeded()
-            guard syncSettings.isConfigured else {
+        let startOnMain = { [weak self] in
+            guard let self = self else { return }
+            self.followUpSyncWorkItem?.cancel()
+            self.followUpSyncWorkItem = nil
+            self.retryPendingTokenOperationsIfNeeded()
+            guard self.syncSettings.isConfigured else {
                 let err = NSError(domain: "JetBrowser.Sync", code: 400, userInfo: [NSLocalizedDescriptionKey: "请先配置 GitHub Token 与同步目标"])
+                self.syncCommitGuard.resetRetryCounter()
+                let staleCallbacks = self.pendingSyncCompletions
+                self.pendingSyncCompletions.removeAll()
+                for cb in staleCallbacks {
+                    cb(.failure(err))
+                }
                 completion?(.failure(err))
                 return
             }
             if let completion = completion {
-                pendingSyncCompletions.append(completion)
+                self.pendingSyncCompletions.append(completion)
             }
-            if isSyncing {
-                needsFollowUpSync = true
+            if self.isSyncing {
+                self.needsFollowUpSync = true
                 return
             }
-            isSyncing = true
-            notifySyncStatusChanged()
+            self.isSyncing = true
+            self.notifySyncStatusChanged()
 
-            let currentSettings = syncSettings
+            let currentSettings = self.syncSettings
             switch currentSettings.mode {
             case .gist:
-                performGistSync(settings: currentSettings) { [weak self] result in
-                    self?.finishSync(result: result)
+                self.performGistSync(settings: currentSettings) { [weak self] outcome in
+                    self?.finishSync(outcome: outcome)
                 }
             case .repo:
-                performRepoSync(settings: currentSettings) { [weak self] result in
-                    self?.finishSync(result: result)
+                self.performRepoSync(settings: currentSettings) { [weak self] outcome in
+                    self?.finishSync(outcome: outcome)
                 }
             }
         }
@@ -3254,22 +3878,37 @@ final class BookmarkSyncEngine {
         }
     }
 
-    private func finishSync(result: Result<String, Error>) {
-        DispatchQueue.main.async {
+    private func finishSync(outcome: JBSyncRoundOutcome) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
             self.isSyncing = false
             let tok = self.syncSettings.token
-            let sanitizedResult: Result<String, Error>
-            let shouldFollowUp: Bool
-            switch result {
-            case .success(let summary):
+            switch outcome {
+            case .completed(let summary):
+                self.syncCommitGuard.resetRetryCounter()
                 let cleanSummary = BookmarkSyncEngine.redactSecrets(summary, token: tok)
                 self.syncSettings.lastSyncAt = Date().timeIntervalSince1970
                 self.syncSettings.lastSyncSummary = cleanSummary
                 JBLog("SYNC", cleanSummary)
-                sanitizedResult = .success(cleanSummary)
-                shouldFollowUp = self.needsFollowUpSync
+                let shouldFollowUp = self.needsFollowUpSync
                 self.needsFollowUpSync = false
-            case .failure(let error):
+                self.notifySyncStatusChanged()
+                let callbacks = self.pendingSyncCompletions
+                self.pendingSyncCompletions.removeAll()
+                for cb in callbacks {
+                    cb(.success(cleanSummary))
+                }
+                if shouldFollowUp {
+                    self.followUpSyncWorkItem?.cancel()
+                    let item = DispatchWorkItem { [weak self] in
+                        self?.syncNow(completion: nil)
+                    }
+                    self.followUpSyncWorkItem = item
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: item)
+                }
+            case .failed(let error):
+                self.syncCommitGuard.resetRetryCounter()
+                self.needsFollowUpSync = false
                 let cleanMsg = BookmarkSyncEngine.redactSecrets(error.localizedDescription, token: tok)
                 self.syncSettings.lastSyncSummary = "同步失败：\(cleanMsg)"
                 JBLog("SYNC", "ERR \(cleanMsg)")
@@ -3279,19 +3918,33 @@ final class BookmarkSyncEngine {
                     code: nsErr.code,
                     userInfo: [NSLocalizedDescriptionKey: cleanMsg]
                 )
-                sanitizedResult = .failure(redactedErr)
-                shouldFollowUp = false
-            }
-            self.notifySyncStatusChanged()
-            let callbacks = self.pendingSyncCompletions
-            self.pendingSyncCompletions.removeAll()
-            for cb in callbacks {
-                cb(sanitizedResult)
-            }
-            if shouldFollowUp {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                self.notifySyncStatusChanged()
+                let callbacks = self.pendingSyncCompletions
+                self.pendingSyncCompletions.removeAll()
+                for cb in callbacks {
+                    cb(.failure(redactedErr))
+                }
+            case .revisionConflictRetry(let retryCount):
+                self.needsFollowUpSync = false
+                self.syncSettings.lastSyncSummary = "检测到本地书签新改动，正在重新同步（第 \(retryCount) 次）…"
+                self.notifySyncStatusChanged()
+                self.followUpSyncWorkItem?.cancel()
+                let item = DispatchWorkItem { [weak self] in
                     self?.syncNow(completion: nil)
                 }
+                self.followUpSyncWorkItem = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: item)
+            case .revisionConflictDefer:
+                self.needsFollowUpSync = false
+                let deferMsg = "本地持续修改中，已延后自动同步"
+                self.syncSettings.lastSyncSummary = deferMsg
+                self.notifySyncStatusChanged()
+                let callbacks = self.pendingSyncCompletions
+                self.pendingSyncCompletions.removeAll()
+                for cb in callbacks {
+                    cb(.success(deferMsg))
+                }
+                self.scheduleDebouncedSync()
             }
         }
     }
@@ -3310,66 +3963,128 @@ final class BookmarkSyncEngine {
         return req
     }
 
-    private func performGistSync(settings: GitHubSyncSettings, done: @escaping (Result<String, Error>) -> Void) {
+    private func performGistSync(settings: GitHubSyncSettings, done: @escaping (JBSyncRoundOutcome) -> Void) {
         let gistId = settings.gistId.trimmingCharacters(in: .whitespacesAndNewlines)
         let syncToken = settings.token
+        let basePath = self.syncBasePath
 
         // First-time sync with empty Gist ID -> auto-create private Secret Gist
         if gistId.isEmpty {
             guard let url = URL(string: "https://api.github.com/gists") else {
-                done(.failure(NSError(domain: "JetBrowser.Sync", code: 1, userInfo: [NSLocalizedDescriptionKey: "Gist API URL 无效"])))
+                done(.failed(NSError(domain: "JetBrowser.Sync", code: 1, userInfo: [NSLocalizedDescriptionKey: "Gist API URL 无效"])))
                 return
             }
+            let snapT0 = ProcessInfo.processInfo.systemUptime
+            let snapshotStore = self.store
+            let snapshotRev = self.syncCommitGuard.captureSnapshotRevision()
+            let snapMs = Int(((ProcessInfo.processInfo.systemUptime - snapT0) * 1000.0).rounded())
             let now = Date().timeIntervalSince1970
-            let pushedNodesSnapshot = store.nodes
-            let htmlText = exportNetscapeHTML()
-            store.lastHTMLDigest = BookmarkSyncEngine.sha256Hex(htmlText)
-            saveStoreToDisk()
-            let jsonStr = exportJSONData().flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
-            let totalSnapshot = allBookmarks.count
 
-            let payload: [String: Any] = [
-                "description": "JetBrowser Bookmarks Cloud Sync (Floccus Compatible)",
-                "public": false,
-                "files": [
-                    "jetbrowser-bookmarks.json": ["content": jsonStr],
-                    "bookmarks.html": ["content": htmlText]
+            self.syncWorkerQueue.async { [weak self] in
+                let serT0 = ProcessInfo.processInfo.systemUptime
+                let htmlText = BookmarkFormatCodec.serializeNetscapeHTML(nodes: snapshotStore.nodes)
+                let htmlDigest = BookmarkSyncEngine.sha256Hex(htmlText)
+                var storeWithDigest = snapshotStore
+                storeWithDigest.lastHTMLDigest = htmlDigest
+                let encodedStoreData = JBBookmarkSyncPlanner.encodeStoreData(storeWithDigest)
+                let jsonStr = encodedStoreData.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+                let totalSnapshot = JBBookmarkSyncPlanner.countBookmarks(in: storeWithDigest.nodes)
+                let payload: [String: Any] = [
+                    "description": "JetBrowser Bookmarks Cloud Sync (Floccus Compatible)",
+                    "public": false,
+                    "files": [
+                        JBGistPayloadValidator.jsonFilename: ["content": jsonStr],
+                        JBGistPayloadValidator.htmlFilename: ["content": htmlText]
+                    ]
                 ]
-            ]
-            let req = makeGitHubRequest(url: url, method: "POST", token: syncToken, jsonBody: payload)
-            session.dataTask(with: req) { [weak self] data, resp, err in
-                if let err = err {
-                    let msg = BookmarkSyncEngine.redactSecrets(err.localizedDescription, token: syncToken)
-                    done(.failure(NSError(domain: "JetBrowser.Sync", code: (err as NSError).code, userInfo: [NSLocalizedDescriptionKey: msg])))
-                    return
-                }
-                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                guard (200...299).contains(code),
-                      let data = data,
-                      let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                      let createdId = obj["id"] as? String, !createdId.isEmpty else {
-                    let rawBody = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                    let body = BookmarkSyncEngine.redactSecrets(String(rawBody.prefix(120)), token: syncToken)
-                    done(.failure(NSError(domain: "JetBrowser.Sync", code: code, userInfo: [NSLocalizedDescriptionKey: "创建私有 Gist 失败 (HTTP \(code)) \(body)"])))
-                    return
-                }
-                DispatchQueue.main.async {
-                    if let self = self {
-                        self.syncSettings.gistId = createdId
-                        self.saveSettingsIfSafe()
-                        let fp = "gist:\(createdId)"
-                        let pushedBase = BookmarkSyncBase.make(from: pushedNodesSnapshot, targetFingerprint: fp, syncedAt: now)
-                        self.saveSyncBase(pushedBase)
+                let bgSerMs = Int(((ProcessInfo.processInfo.systemUptime - serT0) * 1000.0).rounded())
+
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    let commitT0 = ProcessInfo.processInfo.systemUptime
+                    let decision = self.syncCommitGuard.evaluateCommit(
+                        snapshotRevision: snapshotRev,
+                        storeChanged: false,
+                        shouldWriteBase: true,
+                        remoteUnchanged: false
+                    )
+                    switch decision {
+                    case .discardAndRetry(let retryCount):
+                        let mainCommitMs = Int(((ProcessInfo.processInfo.systemUptime - commitT0) * 1000.0).rounded())
+                        let totalMainMs = snapMs + mainCommitMs
+                        JBLog("SYNC", "merge_discarded_stale_revision mode=gist snapRev=\(snapshotRev) curRev=\(self.localMutationRevision) retry=\(retryCount)")
+                        JBLog(
+                            "PROBE-BM",
+                            "mode=gist nodes=\(self.store.nodes.count) bgMergeMs=0 bgSerMs=\(bgSerMs) mainApplyMs=\(mainCommitMs) writeMs=0 totalMainMs=\(totalMainMs) unchanged=false skippedStoreWrite=true skippedBaseWrite=true revConflict=true"
+                        )
+                        done(.revisionConflictRetry(retryCount: retryCount))
+                        return
+                    case .discardAndDefer(let retryCount):
+                        let mainCommitMs = Int(((ProcessInfo.processInfo.systemUptime - commitT0) * 1000.0).rounded())
+                        let totalMainMs = snapMs + mainCommitMs
+                        JBLog("SYNC", "merge_discarded_stale_revision mode=gist snapRev=\(snapshotRev) curRev=\(self.localMutationRevision) retry=\(retryCount) deferred=true")
+                        JBLog(
+                            "PROBE-BM",
+                            "mode=gist nodes=\(self.store.nodes.count) bgMergeMs=0 bgSerMs=\(bgSerMs) mainApplyMs=\(mainCommitMs) writeMs=0 totalMainMs=\(totalMainMs) unchanged=false skippedStoreWrite=true skippedBaseWrite=true revConflict=true"
+                        )
+                        done(.revisionConflictDefer(retryCount: retryCount))
+                        return
+                    case .commit:
+                        let mainCommitMs = Int(((ProcessInfo.processInfo.systemUptime - commitT0) * 1000.0).rounded())
+                        let totalMainMs = snapMs + mainCommitMs
+                        JBLog(
+                            "PROBE-BM",
+                            "mode=gist nodes=\(self.store.nodes.count) bgMergeMs=0 bgSerMs=\(bgSerMs) mainApplyMs=\(mainCommitMs) writeMs=0 totalMainMs=\(totalMainMs) unchanged=false skippedStoreWrite=true skippedBaseWrite=false revConflict=false"
+                        )
                     }
-                    done(.success("已自动创建私有 Gist (\(createdId.prefix(8))…) · 同步 \(totalSnapshot) 条书签"))
+
+                    let req = self.makeGitHubRequest(url: url, method: "POST", token: syncToken, jsonBody: payload)
+                    self.session.dataTask(with: req) { [weak self] data, resp, err in
+                        if let err = err {
+                            let msg = BookmarkSyncEngine.redactSecrets(err.localizedDescription, token: syncToken)
+                            done(.failed(NSError(domain: "JetBrowser.Sync", code: (err as NSError).code, userInfo: [NSLocalizedDescriptionKey: msg])))
+                            return
+                        }
+                        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                        guard (200...299).contains(code),
+                              let data = data,
+                              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                              let createdId = obj["id"] as? String, !createdId.isEmpty else {
+                            let rawBody = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                            let body = BookmarkSyncEngine.redactSecrets(String(rawBody.prefix(120)), token: syncToken)
+                            done(.failed(NSError(domain: "JetBrowser.Sync", code: code, userInfo: [NSLocalizedDescriptionKey: "创建私有 Gist 失败 (HTTP \(code)) \(body)"])))
+                            return
+                        }
+                        guard let self = self else { return }
+                        self.syncWorkerQueue.async { [weak self] in
+                            let fp = "gist:\(createdId)"
+                            let pushedBase = BookmarkSyncBase.make(from: snapshotStore.nodes, targetFingerprint: fp, syncedAt: now)
+                            _ = BookmarkSyncEngine.saveSyncBase(pushedBase, toPath: basePath)
+                            DispatchQueue.main.async { [weak self] in
+                                if let self = self {
+                                    self.syncSettings.gistId = createdId
+                                    self.saveSettingsIfSafe()
+                                    if self.localMutationRevision == snapshotRev && self.store.lastHTMLDigest != htmlDigest {
+                                        self.store.lastHTMLDigest = htmlDigest
+                                        if let encoded = encodedStoreData {
+                                            _ = self.saveEncodedStoreDataToDisk(encoded)
+                                        } else {
+                                            _ = self.saveStoreToDisk()
+                                        }
+                                    }
+                                }
+                                done(.completed("已自动创建私有 Gist (\(createdId.prefix(8))…) · 同步 \(totalSnapshot) 条书签"))
+                            }
+                        }
+                    }.resume()
                 }
-            }.resume()
+            }
             return
         }
 
-        // Existing Gist: pull -> incremental merge (JSON tombstone + HTML three-way) -> push updated JSON & HTML
+        // Existing Gist: pull -> validate -> background merge/serialize -> main atomic commit -> optional PATCH
         guard let getURL = URL(string: "https://api.github.com/gists/\(gistId)") else {
-            done(.failure(NSError(domain: "JetBrowser.Sync", code: 1, userInfo: [NSLocalizedDescriptionKey: "Gist ID 格式无效"])))
+            done(.failed(NSError(domain: "JetBrowser.Sync", code: 1, userInfo: [NSLocalizedDescriptionKey: "Gist ID 格式无效"])))
             return
         }
         let targetFP = BookmarkSyncEngine.targetFingerprint(for: settings)
@@ -3377,7 +4092,7 @@ final class BookmarkSyncEngine {
         session.dataTask(with: getReq) { [weak self] data, resp, err in
             if let err = err {
                 let msg = BookmarkSyncEngine.redactSecrets(err.localizedDescription, token: syncToken)
-                done(.failure(NSError(domain: "JetBrowser.Sync", code: (err as NSError).code, userInfo: [NSLocalizedDescriptionKey: msg])))
+                done(.failed(NSError(domain: "JetBrowser.Sync", code: (err as NSError).code, userInfo: [NSLocalizedDescriptionKey: msg])))
                 return
             }
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -3385,100 +4100,150 @@ final class BookmarkSyncEngine {
                   let data = data,
                   let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                   let files = obj["files"] as? [String: Any] else {
-                done(.failure(NSError(domain: "JetBrowser.Sync", code: code, userInfo: [NSLocalizedDescriptionKey: "读取 Gist 失败 (HTTP \(code))"])))
+                done(.failed(NSError(domain: "JetBrowser.Sync", code: code, userInfo: [NSLocalizedDescriptionKey: "读取 Gist 失败 (HTTP \(code))"])))
                 return
             }
 
-            let jsonContent = (files["jetbrowser-bookmarks.json"] as? [String: Any])?["content"] as? String
-            let htmlContent = (files["bookmarks.html"] as? [String: Any])?["content"] as? String
+            // Fail-closed immediately if any Gist file is truncated or missing content
+            if case .failure(let payloadErr) = JBGistPayloadValidator.extractAndValidate(files: files) {
+                done(.failed(payloadErr))
+                return
+            }
 
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
-                self.syncMainWriteSecondsAccumulator = 0
-                let mainT0 = ProcessInfo.processInfo.systemUptime
-                let mergeT0 = mainT0
+                let snapT0 = ProcessInfo.processInfo.systemUptime
+                let snapshotStore = self.store
+                let snapshotRev = self.syncCommitGuard.captureSnapshotRevision()
+                let snapMs = Int(((ProcessInfo.processInfo.systemUptime - snapT0) * 1000.0).rounded())
                 let now = Date().timeIntervalSince1970
-                var delta = 0
-                if let jc = jsonContent, let jData = jc.data(using: .utf8),
-                   let remoteStore = try? JSONDecoder().decode(BookmarkStoreData.self, from: jData) {
-                    delta += self.mergeRemoteData(nodes: remoteStore.nodes, remoteTombstones: remoteStore.tombstones)
-                }
-                if let hc = htmlContent,
-                   !hc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                   BookmarkSyncEngine.sha256Hex(hc) != self.store.lastHTMLDigest {
-                    switch BookmarkFormatCodec.parseNetscapeHTMLStrict(hc) {
-                    case .success(let parsedHTML):
-                        let activeBase = self.loadSyncBase(expectedFingerprint: targetFP)
-                        let mergeRes = self.applyThreeWayMerge(
-                            base: activeBase,
-                            remoteNodes: parsedHTML,
-                            remoteCarriesFavorite: true,
-                            now: now
-                        )
-                        delta += mergeRes.changedCount
-                        let logLine = BookmarkSyncEngine.redactSecrets(
-                            "mode=gist_html hasBase=\(activeBase != nil) kept=\(mergeRes.keptCount) added=\(mergeRes.addedCount) deleted=\(mergeRes.deletedCount) conflicts=\(mergeRes.conflictCount)",
-                            token: syncToken
-                        )
-                        JBLog("SYNC", logLine)
-                    case .failure(let parseErr):
-                        done(.failure(parseErr))
-                        return
-                    }
-                }
 
-                let mergeWriteSec = self.syncMainWriteSecondsAccumulator
-                let mergeMs = Int((max(0.0, (ProcessInfo.processInfo.systemUptime - mergeT0) - mergeWriteSec) * 1000.0).rounded())
-                let serT0 = ProcessInfo.processInfo.systemUptime
-                let newHTML = self.exportNetscapeHTML()
-                self.store.lastHTMLDigest = BookmarkSyncEngine.sha256Hex(newHTML)
-                let serPart1 = ProcessInfo.processInfo.systemUptime - serT0
-                _ = self.saveStoreToDisk()
-                let serT1 = ProcessInfo.processInfo.systemUptime
-                let newJSON = self.exportJSONData().flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
-                let totalSnapshot = self.allBookmarks.count
-                // Freeze base snapshot immediately on main thread before network PATCH
-                let pushedBase = BookmarkSyncBase.make(from: self.store.nodes, targetFingerprint: targetFP, syncedAt: now)
-                let serializeMs = Int(((serPart1 + (ProcessInfo.processInfo.systemUptime - serT1)) * 1000.0).rounded())
-                let writeMs = Int((self.syncMainWriteSecondsAccumulator * 1000.0).rounded())
-                let totalMainMs = Int(((ProcessInfo.processInfo.systemUptime - mainT0) * 1000.0).rounded())
-                let modeLabel = "gist"
-                let unchanged = false
-                JBLog(
-                    "PROBE-BM",
-                    "mode=\(modeLabel) nodes=\(self.store.nodes.count) mergeMs=\(mergeMs) serializeMs=\(serializeMs) writeMs=\(writeMs) totalMainMs=\(totalMainMs) unchanged=\(unchanged)"
-                )
+                self.syncWorkerQueue.async { [weak self] in
+                    let activeBase = BookmarkSyncEngine.loadSyncBase(fromPath: basePath, expectedFingerprint: targetFP)
+                    let planResult = JBBookmarkSyncPlanner.computeGistPlan(
+                        localStore: snapshotStore,
+                        activeBase: activeBase,
+                        files: files,
+                        targetFingerprint: targetFP,
+                        now: now,
+                        sha256: BookmarkSyncEngine.sha256Hex
+                    )
+                    switch planResult {
+                    case .failure(let planErr):
+                        done(.failed(planErr))
+                        return
+                    case .success(let plan):
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self = self else { return }
+                            let commitT0 = ProcessInfo.processInfo.systemUptime
+                            let decision = self.syncCommitGuard.evaluateCommit(
+                                snapshotRevision: snapshotRev,
+                                storeChanged: plan.storeChanged,
+                                shouldWriteBase: plan.shouldWriteSyncBase,
+                                remoteUnchanged: plan.remoteUnchanged
+                            )
+                            switch decision {
+                            case .discardAndRetry(let retryCount):
+                                let mainCommitTotalMs = Int(((ProcessInfo.processInfo.systemUptime - commitT0) * 1000.0).rounded())
+                                let totalMainMs = snapMs + mainCommitTotalMs
+                                JBLog("SYNC", "merge_discarded_stale_revision mode=gist snapRev=\(snapshotRev) curRev=\(self.localMutationRevision) retry=\(retryCount)")
+                                JBLog(
+                                    "PROBE-BM",
+                                    "mode=gist nodes=\(self.store.nodes.count) bgMergeMs=\(plan.bgMergeMs) bgSerMs=\(plan.bgSerializeMs) mainApplyMs=\(mainCommitTotalMs) writeMs=0 totalMainMs=\(totalMainMs) unchanged=false skippedStoreWrite=true skippedBaseWrite=true revConflict=true"
+                                )
+                                done(.revisionConflictRetry(retryCount: retryCount))
+                                return
+                            case .discardAndDefer(let retryCount):
+                                let mainCommitTotalMs = Int(((ProcessInfo.processInfo.systemUptime - commitT0) * 1000.0).rounded())
+                                let totalMainMs = snapMs + mainCommitTotalMs
+                                JBLog("SYNC", "merge_discarded_stale_revision mode=gist snapRev=\(snapshotRev) curRev=\(self.localMutationRevision) retry=\(retryCount) deferred=true")
+                                JBLog(
+                                    "PROBE-BM",
+                                    "mode=gist nodes=\(self.store.nodes.count) bgMergeMs=\(plan.bgMergeMs) bgSerMs=\(plan.bgSerializeMs) mainApplyMs=\(mainCommitTotalMs) writeMs=0 totalMainMs=\(totalMainMs) unchanged=false skippedStoreWrite=true skippedBaseWrite=true revConflict=true"
+                                )
+                                done(.revisionConflictDefer(retryCount: retryCount))
+                                return
+                            case .commit(let applyStore, let writeBase, let pushRemote):
+                                var writeMs = 0
+                                if applyStore {
+                                    self.store = plan.mergedStore
+                                    writeMs = self.notifyBookmarksChanged(
+                                        triggerAutoSync: false,
+                                        isLocalMutation: false,
+                                        prebuiltIndex: plan.prebuiltReadIndex,
+                                        preEncodedStoreData: plan.encodedStoreData,
+                                        skipDiskWrite: false
+                                    )
+                                }
+                                if plan.ranHTMLThreeWay, let mergeRes = plan.htmlMergeRes {
+                                    let logLine = BookmarkSyncEngine.redactSecrets(
+                                        "mode=gist_html hasBase=\(plan.hasBase) kept=\(mergeRes.keptCount) added=\(mergeRes.addedCount) deleted=\(mergeRes.deletedCount) conflicts=\(mergeRes.conflictCount)",
+                                        token: syncToken
+                                    )
+                                    JBLog("SYNC", logLine)
+                                }
+                                let mainCommitTotalMs = Int(((ProcessInfo.processInfo.systemUptime - commitT0) * 1000.0).rounded())
+                                let mainApplyMs = max(0, mainCommitTotalMs - writeMs)
+                                let totalMainMs = snapMs + mainCommitTotalMs
+                                let unchanged = (!plan.storeChanged && plan.remoteUnchanged)
+                                JBLog(
+                                    "PROBE-BM",
+                                    "mode=gist nodes=\(self.store.nodes.count) bgMergeMs=\(plan.bgMergeMs) bgSerMs=\(plan.bgSerializeMs) mainApplyMs=\(mainApplyMs) writeMs=\(writeMs) totalMainMs=\(totalMainMs) unchanged=\(unchanged) skippedStoreWrite=\(!applyStore) skippedBaseWrite=\(!writeBase) revConflict=false"
+                                )
 
-                let patchPayload: [String: Any] = [
-                    "files": [
-                        "jetbrowser-bookmarks.json": ["content": newJSON],
-                        "bookmarks.html": ["content": newHTML]
-                    ]
-                ]
-                let patchReq = self.makeGitHubRequest(url: getURL, method: "PATCH", token: syncToken, jsonBody: patchPayload)
-                self.session.dataTask(with: patchReq) { [weak self] pData, pResp, pErr in
-                    if let pErr = pErr {
-                        let msg = BookmarkSyncEngine.redactSecrets(pErr.localizedDescription, token: syncToken)
-                        done(.failure(NSError(domain: "JetBrowser.Sync", code: (pErr as NSError).code, userInfo: [NSLocalizedDescriptionKey: msg])))
-                        return
+                                if !pushRemote {
+                                    let summary = "Gist 已最新 · 共 \(plan.totalBookmarkCount) 条书签"
+                                    if writeBase {
+                                        self.syncWorkerQueue.async {
+                                            _ = BookmarkSyncEngine.saveSyncBase(plan.pushedBase, toPath: basePath)
+                                            done(.completed(summary))
+                                        }
+                                    } else {
+                                        done(.completed(summary))
+                                    }
+                                    return
+                                }
+
+                                let patchPayload: [String: Any] = [
+                                    "files": [
+                                        JBGistPayloadValidator.jsonFilename: ["content": plan.newJSON],
+                                        JBGistPayloadValidator.htmlFilename: ["content": plan.newHTML]
+                                    ]
+                                ]
+                                let patchReq = self.makeGitHubRequest(url: getURL, method: "PATCH", token: syncToken, jsonBody: patchPayload)
+                                self.session.dataTask(with: patchReq) { [weak self] pData, pResp, pErr in
+                                    if let pErr = pErr {
+                                        let msg = BookmarkSyncEngine.redactSecrets(pErr.localizedDescription, token: syncToken)
+                                        done(.failed(NSError(domain: "JetBrowser.Sync", code: (pErr as NSError).code, userInfo: [NSLocalizedDescriptionKey: msg])))
+                                        return
+                                    }
+                                    let pCode = (pResp as? HTTPURLResponse)?.statusCode ?? 0
+                                    guard (200...299).contains(pCode) else {
+                                        let rawMsg = pData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                                        let msg = BookmarkSyncEngine.redactSecrets(String(rawMsg.prefix(100)), token: syncToken)
+                                        done(.failed(NSError(domain: "JetBrowser.Sync", code: pCode, userInfo: [NSLocalizedDescriptionKey: "推送 Gist 失败 (HTTP \(pCode)) \(msg)"])))
+                                        return
+                                    }
+                                    let summary = "Gist 双向同步完成 · 共 \(plan.totalBookmarkCount) 条书签（更新 \(plan.delta) 项）"
+                                    if writeBase {
+                                        guard let self = self else { return }
+                                        self.syncWorkerQueue.async {
+                                            _ = BookmarkSyncEngine.saveSyncBase(plan.pushedBase, toPath: basePath)
+                                            done(.completed(summary))
+                                        }
+                                    } else {
+                                        done(.completed(summary))
+                                    }
+                                }.resume()
+                            }
+                        }
                     }
-                    let pCode = (pResp as? HTTPURLResponse)?.statusCode ?? 0
-                    guard (200...299).contains(pCode) else {
-                        let rawMsg = pData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                        let msg = BookmarkSyncEngine.redactSecrets(String(rawMsg.prefix(100)), token: syncToken)
-                        done(.failure(NSError(domain: "JetBrowser.Sync", code: pCode, userInfo: [NSLocalizedDescriptionKey: "推送 Gist 失败 (HTTP \(pCode)) \(msg)"])))
-                        return
-                    }
-                    DispatchQueue.main.async {
-                        self?.saveSyncBase(pushedBase)
-                        done(.success("Gist 双向同步完成 · 共 \(totalSnapshot) 条书签（更新 \(delta) 项）"))
-                    }
-                }.resume()
+                }
             }
         }.resume()
     }
 
-    private func performRepoSync(settings: GitHubSyncSettings, done: @escaping (Result<String, Error>) -> Void) {
+    private func performRepoSync(settings: GitHubSyncSettings, done: @escaping (JBSyncRoundOutcome) -> Void) {
         let syncToken = settings.token
         let repo = settings.repoFullName.trimmingCharacters(in: .whitespacesAndNewlines)
         let branch = settings.branch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -3493,10 +4258,11 @@ final class BookmarkSyncEngine {
             .joined(separator: "/")
         let encodedBranch = branch.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? branch
         let targetFP = BookmarkSyncEngine.targetFingerprint(for: settings)
+        let basePath = self.syncBasePath
 
         guard let getURL = URL(string: "https://api.github.com/repos/\(repo)/contents/\(encodedPath)?ref=\(encodedBranch)"),
               let putURL = URL(string: "https://api.github.com/repos/\(repo)/contents/\(encodedPath)") else {
-            done(.failure(NSError(domain: "JetBrowser.Sync", code: 1, userInfo: [NSLocalizedDescriptionKey: "仓库名或文件路径格式无效"])))
+            done(.failed(NSError(domain: "JetBrowser.Sync", code: 1, userInfo: [NSLocalizedDescriptionKey: "仓库名或文件路径格式无效"])))
             return
         }
 
@@ -3504,7 +4270,7 @@ final class BookmarkSyncEngine {
         session.dataTask(with: getReq) { [weak self] data, resp, err in
             if let err = err {
                 let msg = BookmarkSyncEngine.redactSecrets(err.localizedDescription, token: syncToken)
-                done(.failure(NSError(domain: "JetBrowser.Sync", code: (err as NSError).code, userInfo: [NSLocalizedDescriptionKey: msg])))
+                done(.failed(NSError(domain: "JetBrowser.Sync", code: (err as NSError).code, userInfo: [NSLocalizedDescriptionKey: msg])))
                 return
             }
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -3514,7 +4280,15 @@ final class BookmarkSyncEngine {
             if (200...299).contains(code) {
                 guard let data = data,
                       let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-                    done(.failure(NSError(domain: "JetBrowser.Sync", code: code, userInfo: [NSLocalizedDescriptionKey: "读取仓库书签文件响应异常（非合法文件对象，已中止以防误覆写）"])))
+                    done(.failed(NSError(domain: "JetBrowser.Sync", code: code, userInfo: [NSLocalizedDescriptionKey: "读取仓库书签文件响应异常（非合法文件对象，已中止以防误覆写）"])))
+                    return
+                }
+                if JBGistPayloadValidator.isTruncatedFlag(obj["truncated"]) {
+                    done(.failed(NSError(
+                        domain: "JetBrowser.Sync",
+                        code: 422,
+                        userInfo: [NSLocalizedDescriptionKey: "远端仓库书签文件 \(cleanPath) 已被 GitHub 截断（truncated=true），已中止同步以防误覆写"]
+                    )))
                     return
                 }
                 existingSHA = obj["sha"] as? String
@@ -3523,172 +4297,149 @@ final class BookmarkSyncEngine {
                    let decodedText = String(data: decodedData, encoding: .utf8) {
                     remoteText = decodedText
                 } else {
-                    done(.failure(NSError(domain: "JetBrowser.Sync", code: 422, userInfo: [NSLocalizedDescriptionKey: "远端书签文件内容无法解码（可能超过 1MB、路径为目录或非 UTF-8，已中止以防误覆写）"])))
+                    done(.failed(NSError(domain: "JetBrowser.Sync", code: 422, userInfo: [NSLocalizedDescriptionKey: "远端书签文件内容无法解码（可能超过 1MB、路径为目录或非 UTF-8，已中止以防误覆写）"])))
                     return
                 }
             } else if code != 404 {
-                done(.failure(NSError(domain: "JetBrowser.Sync", code: code, userInfo: [NSLocalizedDescriptionKey: "读取仓库书签文件失败 (HTTP \(code))"])))
+                done(.failed(NSError(domain: "JetBrowser.Sync", code: code, userInfo: [NSLocalizedDescriptionKey: "读取仓库书签文件失败 (HTTP \(code))"])))
                 return
             }
 
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
-                self.syncMainWriteSecondsAccumulator = 0
-                let mainT0 = ProcessInfo.processInfo.systemUptime
-                let mergeT0 = mainT0
+                let snapT0 = ProcessInfo.processInfo.systemUptime
+                let snapshotStore = self.store
+                let snapshotRev = self.syncCommitGuard.captureSnapshotRevision()
+                let snapMs = Int(((ProcessInfo.processInfo.systemUptime - snapT0) * 1000.0).rounded())
                 let now = Date().timeIntervalSince1970
-                let lowerPath = cleanPath.lowercased()
                 let isRemoteUninitialized = (code == 404) || (remoteText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-                let activeBase: BookmarkSyncBase? = isRemoteUninitialized ? nil : self.loadSyncBase(expectedFingerprint: targetFP)
 
-                var delta = 0
-                var keptCount = self.store.nodes.count
-                var addedCount = 0
-                var deletedCount = 0
-                var conflictCount = 0
-
-                if !isRemoteUninitialized, let rText = remoteText {
-                    if lowerPath.hasSuffix(".json") {
-                        guard let jData = rText.data(using: .utf8),
-                              let remoteStore = try? JSONDecoder().decode(BookmarkStoreData.self, from: jData) else {
-                            done(.failure(NSError(domain: "JetBrowser.Sync", code: 422, userInfo: [NSLocalizedDescriptionKey: "远端 JSON 书签解析失败（已中止合并以防误删）"])))
-                            return
-                        }
-                        if activeBase != nil {
-                            let parsedJSON = remoteStore.nodes.map {
-                                ParsedBookmarkNode(node: $0, hasExplicitModifiedAt: $0.updatedAt > 0)
-                            }
-                            let res = self.applyThreeWayMerge(
-                                base: activeBase,
-                                remoteNodes: parsedJSON,
-                                remoteCarriesFavorite: true,
-                                now: now
-                            )
-                            delta = res.changedCount
-                            keptCount = res.keptCount
-                            addedCount = res.addedCount
-                            deletedCount = res.deletedCount
-                            conflictCount = res.conflictCount
-                        } else {
-                            delta = self.mergeRemoteData(nodes: remoteStore.nodes, remoteTombstones: remoteStore.tombstones)
-                            keptCount = self.store.nodes.count
-                        }
-                    } else if lowerPath.hasSuffix(".xbel") || lowerPath.hasSuffix(".xml") || rText.contains("<xbel") {
-                        switch BookmarkFormatCodec.parseXBELStrict(rText) {
-                        case .success(let parsedXBEL):
-                            let res = self.applyThreeWayMerge(
-                                base: activeBase,
-                                remoteNodes: parsedXBEL,
-                                remoteCarriesFavorite: false,
-                                now: now
-                            )
-                            delta = res.changedCount
-                            keptCount = res.keptCount
-                            addedCount = res.addedCount
-                            deletedCount = res.deletedCount
-                            conflictCount = res.conflictCount
-                        case .failure(let parseErr):
-                            done(.failure(parseErr))
-                            return
-                        }
-                    } else {
-                        switch BookmarkFormatCodec.parseNetscapeHTMLStrict(rText) {
-                        case .success(let parsedHTML):
-                            let res = self.applyThreeWayMerge(
-                                base: activeBase,
-                                remoteNodes: parsedHTML,
-                                remoteCarriesFavorite: true,
-                                now: now
-                            )
-                            delta = res.changedCount
-                            keptCount = res.keptCount
-                            addedCount = res.addedCount
-                            deletedCount = res.deletedCount
-                            conflictCount = res.conflictCount
-                        case .failure(let parseErr):
-                            done(.failure(parseErr))
-                            return
-                        }
-                    }
-                }
-
-                let mergeWriteSec = self.syncMainWriteSecondsAccumulator
-                let mergeMs = Int((max(0.0, (ProcessInfo.processInfo.systemUptime - mergeT0) - mergeWriteSec) * 1000.0).rounded())
-                let logLine = BookmarkSyncEngine.redactSecrets(
-                    "mode=repo hasBase=\(activeBase != nil) kept=\(keptCount) added=\(addedCount) deleted=\(deletedCount) conflicts=\(conflictCount)",
-                    token: syncToken
-                )
-                JBLog("SYNC", logLine)
-
-                let serT0 = ProcessInfo.processInfo.systemUptime
-                let serializedOut: String
-                if lowerPath.hasSuffix(".json") {
-                    serializedOut = self.exportJSONData().flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
-                } else if lowerPath.hasSuffix(".xbel") || lowerPath.hasSuffix(".xml") {
-                    serializedOut = self.exportXBEL()
-                } else {
-                    serializedOut = self.exportNetscapeHTML()
-                }
-
-                // Freeze immutable base snapshot on the same main-thread tick as serializedOut
-                let pushedBase = BookmarkSyncBase.make(from: self.store.nodes, targetFingerprint: targetFP, syncedAt: now)
-
-                // Skip PUT if remote content is already byte-identical
-                if let remoteText = remoteText, remoteText == serializedOut, existingSHA != nil {
-                    let serializeMs = Int(((ProcessInfo.processInfo.systemUptime - serT0) * 1000.0).rounded())
-                    _ = self.saveSyncBase(pushedBase)
-                    let writeMs = Int((self.syncMainWriteSecondsAccumulator * 1000.0).rounded())
-                    let totalMainMs = Int(((ProcessInfo.processInfo.systemUptime - mainT0) * 1000.0).rounded())
-                    let modeLabel = "repo"
-                    let unchanged = true
-                    JBLog(
-                        "PROBE-BM",
-                        "mode=\(modeLabel) nodes=\(self.store.nodes.count) mergeMs=\(mergeMs) serializeMs=\(serializeMs) writeMs=\(writeMs) totalMainMs=\(totalMainMs) unchanged=\(unchanged)"
+                self.syncWorkerQueue.async { [weak self] in
+                    let activeBase: BookmarkSyncBase? = isRemoteUninitialized
+                        ? nil
+                        : BookmarkSyncEngine.loadSyncBase(fromPath: basePath, expectedFingerprint: targetFP)
+                    let planResult = JBBookmarkSyncPlanner.computeRepoPlan(
+                        localStore: snapshotStore,
+                        activeBase: activeBase,
+                        httpCode: code,
+                        existingSHA: existingSHA,
+                        remoteText: remoteText,
+                        cleanPath: cleanPath,
+                        targetFingerprint: targetFP,
+                        now: now
                     )
-                    let total = self.allBookmarks.count
-                    done(.success("仓库已最新 (\(repo)) · 共 \(total) 条书签"))
-                    return
-                }
-
-                let outB64 = Data(serializedOut.utf8).base64EncodedString()
-                let serializeMs = Int(((ProcessInfo.processInfo.systemUptime - serT0) * 1000.0).rounded())
-                let writeMs = Int((self.syncMainWriteSecondsAccumulator * 1000.0).rounded())
-                let totalMainMs = Int(((ProcessInfo.processInfo.systemUptime - mainT0) * 1000.0).rounded())
-                let modeLabel = "repo"
-                let unchanged = false
-                JBLog(
-                    "PROBE-BM",
-                    "mode=\(modeLabel) nodes=\(self.store.nodes.count) mergeMs=\(mergeMs) serializeMs=\(serializeMs) writeMs=\(writeMs) totalMainMs=\(totalMainMs) unchanged=\(unchanged)"
-                )
-                var putBody: [String: Any] = [
-                    "message": "chore(bookmarks): sync from JetBrowser",
-                    "content": outB64,
-                    "branch": branch
-                ]
-                if let sha = existingSHA {
-                    putBody["sha"] = sha
-                }
-
-                let totalSnapshot = self.allBookmarks.count
-                let putReq = self.makeGitHubRequest(url: putURL, method: "PUT", token: syncToken, jsonBody: putBody)
-                self.session.dataTask(with: putReq) { [weak self] pData, pResp, pErr in
-                    if let pErr = pErr {
-                        let msg = BookmarkSyncEngine.redactSecrets(pErr.localizedDescription, token: syncToken)
-                        done(.failure(NSError(domain: "JetBrowser.Sync", code: (pErr as NSError).code, userInfo: [NSLocalizedDescriptionKey: msg])))
+                    switch planResult {
+                    case .failure(let planErr):
+                        done(.failed(planErr))
                         return
+                    case .success(let plan):
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self = self else { return }
+                            let commitT0 = ProcessInfo.processInfo.systemUptime
+                            let decision = self.syncCommitGuard.evaluateCommit(
+                                snapshotRevision: snapshotRev,
+                                storeChanged: plan.storeChanged,
+                                shouldWriteBase: plan.shouldWriteSyncBase,
+                                remoteUnchanged: plan.remoteUnchanged
+                            )
+                            switch decision {
+                            case .discardAndRetry(let retryCount):
+                                let mainCommitTotalMs = Int(((ProcessInfo.processInfo.systemUptime - commitT0) * 1000.0).rounded())
+                                let totalMainMs = snapMs + mainCommitTotalMs
+                                JBLog("SYNC", "merge_discarded_stale_revision mode=repo snapRev=\(snapshotRev) curRev=\(self.localMutationRevision) retry=\(retryCount)")
+                                JBLog(
+                                    "PROBE-BM",
+                                    "mode=repo nodes=\(self.store.nodes.count) bgMergeMs=\(plan.bgMergeMs) bgSerMs=\(plan.bgSerializeMs) mainApplyMs=\(mainCommitTotalMs) writeMs=0 totalMainMs=\(totalMainMs) unchanged=false skippedStoreWrite=true skippedBaseWrite=true revConflict=true"
+                                )
+                                done(.revisionConflictRetry(retryCount: retryCount))
+                                return
+                            case .discardAndDefer(let retryCount):
+                                let mainCommitTotalMs = Int(((ProcessInfo.processInfo.systemUptime - commitT0) * 1000.0).rounded())
+                                let totalMainMs = snapMs + mainCommitTotalMs
+                                JBLog("SYNC", "merge_discarded_stale_revision mode=repo snapRev=\(snapshotRev) curRev=\(self.localMutationRevision) retry=\(retryCount) deferred=true")
+                                JBLog(
+                                    "PROBE-BM",
+                                    "mode=repo nodes=\(self.store.nodes.count) bgMergeMs=\(plan.bgMergeMs) bgSerMs=\(plan.bgSerializeMs) mainApplyMs=\(mainCommitTotalMs) writeMs=0 totalMainMs=\(totalMainMs) unchanged=false skippedStoreWrite=true skippedBaseWrite=true revConflict=true"
+                                )
+                                done(.revisionConflictDefer(retryCount: retryCount))
+                                return
+                            case .commit(let applyStore, let writeBase, let pushRemote):
+                                var writeMs = 0
+                                if applyStore {
+                                    self.store = plan.mergedStore
+                                    writeMs = self.notifyBookmarksChanged(
+                                        triggerAutoSync: false,
+                                        isLocalMutation: false,
+                                        prebuiltIndex: plan.prebuiltReadIndex,
+                                        preEncodedStoreData: plan.encodedStoreData,
+                                        skipDiskWrite: false
+                                    )
+                                }
+                                let logLine = BookmarkSyncEngine.redactSecrets(
+                                    "mode=repo hasBase=\(plan.hasBase) kept=\(plan.keptCount) added=\(plan.addedCount) deleted=\(plan.deletedCount) conflicts=\(plan.conflictCount)",
+                                    token: syncToken
+                                )
+                                JBLog("SYNC", logLine)
+                                let mainCommitTotalMs = Int(((ProcessInfo.processInfo.systemUptime - commitT0) * 1000.0).rounded())
+                                let mainApplyMs = max(0, mainCommitTotalMs - writeMs)
+                                let totalMainMs = snapMs + mainCommitTotalMs
+                                let unchanged = (!plan.storeChanged && plan.remoteUnchanged)
+                                JBLog(
+                                    "PROBE-BM",
+                                    "mode=repo nodes=\(self.store.nodes.count) bgMergeMs=\(plan.bgMergeMs) bgSerMs=\(plan.bgSerializeMs) mainApplyMs=\(mainApplyMs) writeMs=\(writeMs) totalMainMs=\(totalMainMs) unchanged=\(unchanged) skippedStoreWrite=\(!applyStore) skippedBaseWrite=\(!writeBase) revConflict=false"
+                                )
+
+                                if !pushRemote {
+                                    let summary = "仓库已最新 (\(repo)) · 共 \(plan.totalBookmarkCount) 条书签"
+                                    if writeBase {
+                                        self.syncWorkerQueue.async {
+                                            _ = BookmarkSyncEngine.saveSyncBase(plan.pushedBase, toPath: basePath)
+                                            done(.completed(summary))
+                                        }
+                                    } else {
+                                        done(.completed(summary))
+                                    }
+                                    return
+                                }
+
+                                let outB64 = plan.outBase64 ?? Data(plan.serializedOut.utf8).base64EncodedString()
+                                var putBody: [String: Any] = [
+                                    "message": "chore(bookmarks): sync from JetBrowser",
+                                    "content": outB64,
+                                    "branch": branch
+                                ]
+                                if let sha = existingSHA {
+                                    putBody["sha"] = sha
+                                }
+                                let putReq = self.makeGitHubRequest(url: putURL, method: "PUT", token: syncToken, jsonBody: putBody)
+                                self.session.dataTask(with: putReq) { [weak self] pData, pResp, pErr in
+                                    if let pErr = pErr {
+                                        let msg = BookmarkSyncEngine.redactSecrets(pErr.localizedDescription, token: syncToken)
+                                        done(.failed(NSError(domain: "JetBrowser.Sync", code: (pErr as NSError).code, userInfo: [NSLocalizedDescriptionKey: msg])))
+                                        return
+                                    }
+                                    let pCode = (pResp as? HTTPURLResponse)?.statusCode ?? 0
+                                    guard (200...299).contains(pCode) else {
+                                        let rawMsg = pData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                                        let msg = BookmarkSyncEngine.redactSecrets(String(rawMsg.prefix(100)), token: syncToken)
+                                        done(.failed(NSError(domain: "JetBrowser.Sync", code: pCode, userInfo: [NSLocalizedDescriptionKey: "写入仓库书签失败 (HTTP \(pCode)) \(msg)"])))
+                                        return
+                                    }
+                                    let summary = "仓库双向同步成功 (\(cleanPath)) · 共 \(plan.totalBookmarkCount) 条（合并 \(plan.delta) 项）"
+                                    if writeBase {
+                                        guard let self = self else { return }
+                                        self.syncWorkerQueue.async {
+                                            _ = BookmarkSyncEngine.saveSyncBase(plan.pushedBase, toPath: basePath)
+                                            done(.completed(summary))
+                                        }
+                                    } else {
+                                        done(.completed(summary))
+                                    }
+                                }.resume()
+                            }
+                        }
                     }
-                    let pCode = (pResp as? HTTPURLResponse)?.statusCode ?? 0
-                    guard (200...299).contains(pCode) else {
-                        let rawMsg = pData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                        let msg = BookmarkSyncEngine.redactSecrets(String(rawMsg.prefix(100)), token: syncToken)
-                        done(.failure(NSError(domain: "JetBrowser.Sync", code: pCode, userInfo: [NSLocalizedDescriptionKey: "写入仓库书签失败 (HTTP \(pCode)) \(msg)"])))
-                        return
-                    }
-                    DispatchQueue.main.async {
-                        self?.saveSyncBase(pushedBase)
-                        done(.success("仓库双向同步成功 (\(cleanPath)) · 共 \(totalSnapshot) 条（合并 \(delta) 项）"))
-                    }
-                }.resume()
+                }
             }
         }.resume()
     }

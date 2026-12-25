@@ -1,5 +1,73 @@
 import UIKit
 
+// JB_STARTPAGE_GATE_CORE_START
+struct JBStartPageBookmarkRenderGate {
+    enum RevealAction: Equatable {
+        case deferInitialLoad
+        case reloadNow
+        case skipUnchanged
+    }
+
+    private(set) var hasLoadedOnce: Bool = false
+    private(set) var pendingDeferredLoad: Bool = false
+    private(set) var needsReload: Bool = true
+    private(set) var lastBookmarkVersion: UInt64 = 0
+    private(set) var lastSyncStatusVersion: UInt64 = 0
+
+    mutating func onDataNotification(isVisible: Bool) -> Bool {
+        needsReload = true
+        return isVisible
+    }
+
+    mutating func onReveal(
+        deferInitialLoad: Bool,
+        bookmarkVersion: UInt64?,
+        syncStatusVersion: UInt64?
+    ) -> RevealAction {
+        if !hasLoadedOnce && deferInitialLoad {
+            needsReload = true
+            if pendingDeferredLoad {
+                return .skipUnchanged
+            }
+            pendingDeferredLoad = true
+            return .deferInitialLoad
+        }
+        if let bv = bookmarkVersion, let sv = syncStatusVersion,
+           hasLoadedOnce, !needsReload,
+           lastBookmarkVersion == bv, lastSyncStatusVersion == sv {
+            return .skipUnchanged
+        }
+        return .reloadNow
+    }
+
+    mutating func onDeferredLoadFired(isVisible: Bool) -> Bool {
+        pendingDeferredLoad = false
+        guard isVisible else {
+            needsReload = true
+            return false
+        }
+        return true
+    }
+
+    mutating func shouldExecuteReload(bookmarkVersion: UInt64, syncStatusVersion: UInt64) -> Bool {
+        if hasLoadedOnce, !needsReload,
+           lastBookmarkVersion == bookmarkVersion,
+           lastSyncStatusVersion == syncStatusVersion {
+            return false
+        }
+        return true
+    }
+
+    mutating func markRendered(bookmarkVersion: UInt64, syncStatusVersion: UInt64) {
+        hasLoadedOnce = true
+        pendingDeferredLoad = false
+        needsReload = false
+        lastBookmarkVersion = bookmarkVersion
+        lastSyncStatusVersion = syncStatusVersion
+    }
+}
+// JB_STARTPAGE_GATE_CORE_END
+
 final class StartPageView: UIView {
     var onOpenURLString: ((String) -> Void)?
     var onTapSearchBar: (() -> Void)?
@@ -33,13 +101,13 @@ final class StartPageView: UIView {
     private let syncStatusLabel = UILabel()
 
     private var currentSpace: SpaceProfile = SpaceProfile.standardDefault()
+    private var bookmarkRenderGate = JBStartPageBookmarkRenderGate()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         translatesAutoresizingMaskIntoConstraints = false
         backgroundColor = .systemGroupedBackground
         buildHierarchy()
-        reloadBookmarks()
         refreshDefaultBrowserBanner()
 
         NotificationCenter.default.addObserver(
@@ -408,11 +476,40 @@ final class StartPageView: UIView {
     }
 
     @objc private func handleDataChanged() {
+        let visible = !isHidden && window != nil
+        guard bookmarkRenderGate.onDataNotification(isVisible: visible) else { return }
         reloadBookmarks()
+    }
+
+    func reloadBookmarksIfNeeded(deferInitialLoad: Bool = false) {
+        let versions: (UInt64, UInt64)? = bookmarkRenderGate.hasLoadedOnce
+            ? (BookmarkSyncEngine.shared.bookmarkDataVersion, BookmarkSyncEngine.shared.syncStatusVersion)
+            : nil
+        switch bookmarkRenderGate.onReveal(
+            deferInitialLoad: deferInitialLoad,
+            bookmarkVersion: versions?.0,
+            syncStatusVersion: versions?.1
+        ) {
+        case .skipUnchanged:
+            return
+        case .reloadNow:
+            reloadBookmarks()
+        case .deferInitialLoad:
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                guard self.bookmarkRenderGate.onDeferredLoadFired(isVisible: !self.isHidden) else { return }
+                self.reloadBookmarks()
+            }
+        }
     }
 
     func reloadBookmarks() {
         let engine = BookmarkSyncEngine.shared
+        let bmVer = engine.bookmarkDataVersion
+        let syncVer = engine.syncStatusVersion
+        guard bookmarkRenderGate.shouldExecuteReload(bookmarkVersion: bmVer, syncStatusVersion: syncVer) else {
+            return
+        }
 
         // Rebuild 4-column Favorites grid
         for sub in favGridStack.arrangedSubviews {
@@ -476,6 +573,7 @@ final class StartPageView: UIView {
                 recentListStack.addArrangedSubview(makeRecentRow(bm))
             }
         }
+        bookmarkRenderGate.markRendered(bookmarkVersion: bmVer, syncStatusVersion: syncVer)
     }
 
     private func makeFavoriteTile(_ node: BookmarkNode) -> UIView {
@@ -593,7 +691,7 @@ final class StartPageView: UIView {
         guard gr.state == .began,
               let view = gr.view,
               let nodeId = view.accessibilityIdentifier,
-              let node = BookmarkSyncEngine.shared.store.nodes.first(where: { $0.id == nodeId }) else { return }
+              let node = BookmarkSyncEngine.shared.node(byId: nodeId) else { return }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         onLongPressBookmark?(node, view)
     }

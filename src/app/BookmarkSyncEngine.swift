@@ -1361,12 +1361,462 @@ enum BookmarkFormatCodec {
     }
 }
 
+// JB_BM_INDEX_CORE_START
+struct BookmarkSearchEntry {
+    let node: BookmarkNode
+    let titleLower: String
+    let urlLower: String
+    let folderPathLower: String
+}
+
+struct BookmarkReadIndex {
+    let nodeById: [String: BookmarkNode]
+    let firstBookmarkByNormURL: [String: BookmarkNode]
+    let childrenByParent: [String?: [BookmarkNode]]
+    let favorites: [BookmarkNode]
+    let allBookmarks: [BookmarkNode]
+    let allFolders: [BookmarkNode]
+    let folderDisplayPathById: [String: String]
+    let descendantCountsByFolderId: [String: (folders: Int, bookmarks: Int)]
+    let folderOptions: [BookmarkFolderOption]
+    let searchEntries: [BookmarkSearchEntry]
+
+    static func normalizeLookupURL(_ raw: String) -> String {
+        raw.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+    }
+
+    static func build(nodes: [BookmarkNode]) -> BookmarkReadIndex {
+        var nodeById: [String: BookmarkNode] = [:]
+        nodeById.reserveCapacity(nodes.count)
+        var firstBookmarkByNormURL: [String: BookmarkNode] = [:]
+        var childrenByParent: [String?: [BookmarkNode]] = [:]
+        var favorites: [BookmarkNode] = []
+        var allBookmarks: [BookmarkNode] = []
+        var allFolders: [BookmarkNode] = []
+        var rawChildrenByParent: [String: [BookmarkNode]] = [:]
+        var seenFolderIds: Set<String> = []
+        var duplicateFolderIds: Set<String> = []
+        var foldersByParent: [String?: [BookmarkNode]] = [:]
+        var directBookmarksByParent: [String?: Int] = [:]
+        var totalBookmarksAll = 0
+
+        for n in nodes {
+            if nodeById[n.id] == nil {
+                nodeById[n.id] = n
+            }
+            childrenByParent[n.parentId, default: []].append(n)
+            if let pid = n.parentId, !pid.isEmpty {
+                rawChildrenByParent[pid, default: []].append(n)
+            }
+            let optParentKey: String? = (n.parentId?.isEmpty == false) ? n.parentId : nil
+            if n.kind == .folder {
+                allFolders.append(n)
+                foldersByParent[optParentKey, default: []].append(n)
+                if !seenFolderIds.insert(n.id).inserted {
+                    duplicateFolderIds.insert(n.id)
+                }
+            } else if !n.urlString.isEmpty {
+                allBookmarks.append(n)
+                if n.isFavorite {
+                    favorites.append(n)
+                }
+                let norm = normalizeLookupURL(n.urlString)
+                if firstBookmarkByNormURL[norm] == nil {
+                    firstBookmarkByNormURL[norm] = n
+                }
+                directBookmarksByParent[optParentKey, default: 0] += 1
+                totalBookmarksAll += 1
+            }
+        }
+
+        for key in childrenByParent.keys {
+            childrenByParent[key]?.sort {
+                if $0.kind != $1.kind {
+                    return $0.kind == .folder
+                }
+                if $0.sortIndex != $1.sortIndex {
+                    return $0.sortIndex < $1.sortIndex
+                }
+                return $0.createdAt < $1.createdAt
+            }
+        }
+
+        favorites.sort {
+            if $0.sortIndex != $1.sortIndex { return $0.sortIndex < $1.sortIndex }
+            return $0.updatedAt > $1.updatedAt
+        }
+
+        allBookmarks.sort { $0.updatedAt > $1.updatedAt }
+        allFolders.sort { $0.sortIndex < $1.sortIndex }
+
+        var folderDisplayPathById: [String: String] = [:]
+        folderDisplayPathById.reserveCapacity(allFolders.count)
+        for (_, node) in nodeById where node.kind == .folder {
+            var segments: [String] = []
+            var visited: Set<String> = []
+            var cur: String? = node.id
+            var depth = 0
+            while let id = cur, depth < 16, visited.insert(id).inserted {
+                guard let folder = nodeById[id], folder.kind == .folder else { break }
+                let clean = folder.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                segments.append(clean.isEmpty ? "文件夹" : clean)
+                cur = folder.parentId
+                depth += 1
+            }
+            if !segments.isEmpty {
+                folderDisplayPathById[node.id] = segments.reversed().joined(separator: " / ")
+            }
+        }
+
+        func bfsDescendantCounts(_ folderId: String) -> (folders: Int, bookmarks: Int) {
+            var visitedFolders: Set<String> = [folderId]
+            var queue: [String] = [folderId]
+            var head = 0
+            var folderCount = 0
+            var bookmarkCount = 0
+            while head < queue.count {
+                let cur = queue[head]
+                head += 1
+                guard let kids = rawChildrenByParent[cur] else { continue }
+                for kid in kids {
+                    if kid.kind == .folder {
+                        if visitedFolders.insert(kid.id).inserted {
+                            folderCount += 1
+                            queue.append(kid.id)
+                        }
+                    } else if !kid.urlString.isEmpty {
+                        bookmarkCount += 1
+                    }
+                }
+            }
+            return (folders: folderCount, bookmarks: bookmarkCount)
+        }
+
+        var descendantCountsByFolderId: [String: (folders: Int, bookmarks: Int)] = [:]
+        descendantCountsByFolderId.reserveCapacity(seenFolderIds.count + rawChildrenByParent.count)
+        var cyclicFolders: Set<String> = []
+        var visitingCounts: Set<String> = []
+
+        func dfsDescendantCounts(_ fid: String) -> (folders: Int, bookmarks: Int, hasAnomaly: Bool) {
+            if cyclicFolders.contains(fid) {
+                return (0, 0, true)
+            }
+            if let cached = descendantCountsByFolderId[fid] {
+                return (cached.folders, cached.bookmarks, false)
+            }
+            if visitingCounts.contains(fid) {
+                cyclicFolders.insert(fid)
+                return (0, 0, true)
+            }
+            visitingCounts.insert(fid)
+            defer { visitingCounts.remove(fid) }
+
+            var fCount = 0
+            var bCount = 0
+            var hasAnomaly = duplicateFolderIds.contains(fid)
+            var seenChildFolderIds: Set<String> = []
+            if let kids = rawChildrenByParent[fid] {
+                for kid in kids {
+                    if kid.kind == .folder {
+                        if kid.id == fid || !seenChildFolderIds.insert(kid.id).inserted || duplicateFolderIds.contains(kid.id) {
+                            hasAnomaly = true
+                            continue
+                        }
+                        let sub = dfsDescendantCounts(kid.id)
+                        if sub.hasAnomaly {
+                            hasAnomaly = true
+                        } else {
+                            fCount += 1 + sub.folders
+                            bCount += sub.bookmarks
+                        }
+                    } else if !kid.urlString.isEmpty {
+                        bCount += 1
+                    }
+                }
+            }
+            if hasAnomaly {
+                cyclicFolders.insert(fid)
+                return (0, 0, true)
+            }
+            descendantCountsByFolderId[fid] = (folders: fCount, bookmarks: bCount)
+            return (fCount, bCount, false)
+        }
+
+        for fid in seenFolderIds {
+            _ = dfsDescendantCounts(fid)
+        }
+        for pid in rawChildrenByParent.keys {
+            _ = dfsDescendantCounts(pid)
+        }
+        for fid in cyclicFolders {
+            descendantCountsByFolderId[fid] = bfsDescendantCounts(fid)
+        }
+
+        for key in foldersByParent.keys {
+            foldersByParent[key]?.sort {
+                if $0.sortIndex != $1.sortIndex { return $0.sortIndex < $1.sortIndex }
+                if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
+                return $0.id < $1.id
+            }
+        }
+
+        var totalMemo: [String: Int] = [:]
+        var counting: Set<String> = []
+        func totalBookmarksInFolder(_ fid: String, depth: Int) -> Int {
+            if let cached = totalMemo[fid] { return cached }
+            guard depth <= 16, counting.insert(fid).inserted else { return 0 }
+            defer { counting.remove(fid) }
+            var sum = directBookmarksByParent[fid, default: 0]
+            if let subFolders = foldersByParent[fid] {
+                for sf in subFolders {
+                    sum += totalBookmarksInFolder(sf.id, depth: depth + 1)
+                }
+            }
+            totalMemo[fid] = sum
+            return sum
+        }
+
+        let rootDirect = directBookmarksByParent[nil, default: 0]
+        var folderOptions: [BookmarkFolderOption] = [
+            BookmarkFolderOption(
+                folderId: nil,
+                title: "根目录",
+                fullPathDisplay: "根目录",
+                depth: 0,
+                directBookmarkCount: rootDirect,
+                totalDescendantCount: totalBookmarksAll
+            )
+        ]
+
+        var visitedOptions: Set<String> = []
+        func dfsOptions(parentKey: String?, parentPath: String, depth: Int) {
+            guard depth <= 16, let kids = foldersByParent[parentKey] else { return }
+            for folder in kids {
+                guard visitedOptions.insert(folder.id).inserted else { continue }
+                let cleanTitle = folder.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let displayTitle = cleanTitle.isEmpty ? "文件夹" : cleanTitle
+                let fullPath = parentPath.isEmpty ? displayTitle : "\(parentPath) / \(displayTitle)"
+                let direct = directBookmarksByParent[folder.id, default: 0]
+                let total = totalBookmarksInFolder(folder.id, depth: 0)
+                folderOptions.append(BookmarkFolderOption(
+                    folderId: folder.id,
+                    title: displayTitle,
+                    fullPathDisplay: fullPath,
+                    depth: depth,
+                    directBookmarkCount: direct,
+                    totalDescendantCount: total
+                ))
+                dfsOptions(parentKey: folder.id, parentPath: fullPath, depth: depth + 1)
+            }
+        }
+        dfsOptions(parentKey: nil, parentPath: "", depth: 1)
+
+        var searchEntries: [BookmarkSearchEntry] = []
+        searchEntries.reserveCapacity(allBookmarks.count)
+        for bm in allBookmarks {
+            let displayPath: String
+            if let pid = bm.parentId, !pid.isEmpty {
+                displayPath = folderDisplayPathById[pid] ?? "根目录"
+            } else {
+                displayPath = "根目录"
+            }
+            searchEntries.append(BookmarkSearchEntry(
+                node: bm,
+                titleLower: bm.title.lowercased(),
+                urlLower: bm.urlString.lowercased(),
+                folderPathLower: displayPath.lowercased()
+            ))
+        }
+
+        return BookmarkReadIndex(
+            nodeById: nodeById,
+            firstBookmarkByNormURL: firstBookmarkByNormURL,
+            childrenByParent: childrenByParent,
+            favorites: favorites,
+            allBookmarks: allBookmarks,
+            allFolders: allFolders,
+            folderDisplayPathById: folderDisplayPathById,
+            descendantCountsByFolderId: descendantCountsByFolderId,
+            folderOptions: folderOptions,
+            searchEntries: searchEntries
+        )
+    }
+
+    func node(byId id: String) -> BookmarkNode? {
+        nodeById[id]
+    }
+
+    func findBookmark(byNormalizedURL norm: String) -> BookmarkNode? {
+        guard !norm.isEmpty else { return nil }
+        return firstBookmarkByNormURL[norm]
+    }
+
+    func children(of parentId: String?) -> [BookmarkNode] {
+        childrenByParent[parentId] ?? []
+    }
+
+    func folderDisplayPath(forParentId parentId: String?) -> String {
+        guard let startId = parentId, !startId.isEmpty else { return "根目录" }
+        return folderDisplayPathById[startId] ?? "根目录"
+    }
+
+    func descendantCounts(ofFolderId folderId: String) -> (folders: Int, bookmarks: Int) {
+        descendantCountsByFolderId[folderId] ?? (folders: 0, bookmarks: 0)
+    }
+
+    private static func utf8Contains(_ haystack: String, needleUTF8: [UInt8], fallbackQuery: String) -> Bool {
+        let nLen = needleUTF8.count
+        if nLen == 0 { return true }
+        let first = needleUTF8[0]
+        if let matched = haystack.utf8.withContiguousStorageIfAvailable({ buf -> Bool in
+            let hLen = buf.count
+            if nLen > hLen { return false }
+            let limit = hLen - nLen
+            var i = 0
+            while i <= limit {
+                if buf[i] == first {
+                    var j = 1
+                    while j < nLen && buf[i + j] == needleUTF8[j] {
+                        j += 1
+                    }
+                    if j == nLen { return true }
+                }
+                i += 1
+            }
+            return false
+        }) {
+            return matched
+        }
+        return haystack.contains(fallbackQuery)
+    }
+
+    func search(_ query: String, limit: Int = 8) -> [BookmarkNode] {
+        guard limit > 0 else { return [] }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return Array(allBookmarks.prefix(limit)) }
+        let qBytes = Array(q.utf8)
+        var out: [BookmarkNode] = []
+        out.reserveCapacity(min(limit, searchEntries.count))
+        for entry in searchEntries {
+            if BookmarkReadIndex.utf8Contains(entry.titleLower, needleUTF8: qBytes, fallbackQuery: q)
+                || BookmarkReadIndex.utf8Contains(entry.urlLower, needleUTF8: qBytes, fallbackQuery: q) {
+                out.append(entry.node)
+                if out.count >= limit { break }
+            }
+        }
+        return out
+    }
+
+    func searchBookmarks(_ query: String) -> [BookmarkNode] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return allBookmarks }
+        let qBytes = Array(q.utf8)
+        var out: [BookmarkNode] = []
+        for entry in searchEntries {
+            if BookmarkReadIndex.utf8Contains(entry.titleLower, needleUTF8: qBytes, fallbackQuery: q)
+                || BookmarkReadIndex.utf8Contains(entry.urlLower, needleUTF8: qBytes, fallbackQuery: q)
+                || BookmarkReadIndex.utf8Contains(entry.folderPathLower, needleUTF8: qBytes, fallbackQuery: q) {
+                out.append(entry.node)
+            }
+        }
+        return out
+    }
+}
+// JB_BM_INDEX_CORE_END
+
+// JB_BM_DEBOUNCE_CORE_START
+final class JBActionDebouncer {
+    private let queue: DispatchQueue
+    private var workItem: DispatchWorkItem?
+    private var pendingAction: (() -> Void)?
+    private var generation: UInt64 = 0
+
+    init(queue: DispatchQueue = .main) {
+        self.queue = queue
+    }
+
+    var hasPending: Bool {
+        pendingAction != nil
+    }
+
+    func schedule(delay: TimeInterval, action: @escaping () -> Void) {
+        workItem?.cancel()
+        generation &+= 1
+        let myGen = generation
+        pendingAction = action
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self, self.generation == myGen else { return }
+            let act = self.pendingAction
+            self.pendingAction = nil
+            self.workItem = nil
+            act?()
+        }
+        workItem = item
+        queue.asyncAfter(deadline: .now() + max(0, delay), execute: item)
+    }
+
+    func flushIfNeeded() {
+        guard let action = pendingAction else { return }
+        generation &+= 1
+        workItem?.cancel()
+        workItem = nil
+        pendingAction = nil
+        action()
+    }
+
+    func cancel() {
+        generation &+= 1
+        workItem?.cancel()
+        workItem = nil
+        pendingAction = nil
+    }
+
+    deinit {
+        cancel()
+    }
+}
+
+enum JBBookmarkSyncSettingsGuard {
+    static func isSameEditableFields(_ lhs: GitHubSyncSettings, _ rhs: GitHubSyncSettings) -> Bool {
+        return lhs.enabled == rhs.enabled
+            && lhs.mode == rhs.mode
+            && lhs.token == rhs.token
+            && lhs.gistId == rhs.gistId
+            && lhs.repoFullName == rhs.repoFullName
+            && lhs.branch == rhs.branch
+            && lhs.filePath == rhs.filePath
+            && lhs.autoSyncEnabled == rhs.autoSyncEnabled
+    }
+
+    static func mergeExternalRefresh(
+        editing: GitHubSyncSettings,
+        latestEngine: GitHubSyncSettings,
+        hasPendingLocalEdit: Bool
+    ) -> GitHubSyncSettings {
+        guard hasPendingLocalEdit else {
+            return latestEngine
+        }
+        var merged = editing
+        merged.lastSyncAt = latestEngine.lastSyncAt
+        merged.lastSyncSummary = latestEngine.lastSyncSummary
+        return merged
+    }
+}
+// JB_BM_DEBOUNCE_CORE_END
+
 // MARK: - BookmarkSyncEngine (Local Tree + Three-Way Merge + Keychain Token + GitHub Gist/Repo + Safari SQLite Import)
 
 final class BookmarkSyncEngine {
     static let shared = BookmarkSyncEngine()
 
-    private(set) var store: BookmarkStoreData
+    private(set) var store: BookmarkStoreData {
+        didSet {
+            invalidateReadIndex()
+        }
+    }
+    private var cachedReadIndex: BookmarkReadIndex? = nil
+    private(set) var bookmarkDataVersion: UInt64 = 1
+    private(set) var syncStatusVersion: UInt64 = 1
     private(set) var syncSettings: GitHubSyncSettings
     private(set) var isSyncing: Bool = false
     private(set) var tokenMigrationPending: Bool = false
@@ -1457,6 +1907,7 @@ final class BookmarkSyncEngine {
         syncBasePath: String = JBStoragePaths.bookmarkSyncBasePath,
         bookmarksPath: String = JBStoragePaths.bookmarksPath
     ) {
+        let initT0 = ProcessInfo.processInfo.systemUptime
         self.tokenStore = tokenStore
         self.settingsPath = settingsPath
         self.syncBasePath = syncBasePath
@@ -1480,6 +1931,27 @@ final class BookmarkSyncEngine {
         }
         pruneOldTombstones()
         loadAndMigrateSettingsOnInit()
+        let loadMs = Int(((ProcessInfo.processInfo.systemUptime - initT0) * 1000.0).rounded())
+        let folderCount = store.nodes.reduce(0) { $0 + ($1.kind == .folder ? 1 : 0) }
+        let bookmarkCount = store.nodes.reduce(0) { $0 + ($1.kind == .bookmark && !$1.urlString.isEmpty ? 1 : 0) }
+        JBLog("BOOKMARK", "Store ready nodes=\(store.nodes.count) folders=\(folderCount) bookmarks=\(bookmarkCount) loadMs=\(loadMs)")
+    }
+
+    private func invalidateReadIndex() {
+        cachedReadIndex = nil
+        bookmarkDataVersion &+= 1
+    }
+
+    private var readIndex: BookmarkReadIndex {
+        if let cached = cachedReadIndex {
+            return cached
+        }
+        let t0 = ProcessInfo.processInfo.systemUptime
+        let built = BookmarkReadIndex.build(nodes: store.nodes)
+        let ms = Int(((ProcessInfo.processInfo.systemUptime - t0) * 1000.0).rounded())
+        cachedReadIndex = built
+        JBLogVerbose("BOOKMARK", "ReadIndex built nodes=\(store.nodes.count) ms=\(ms)")
+        return built
     }
 
     // MARK: - Keychain Token Migration & Safe Persistence
@@ -1794,6 +2266,7 @@ final class BookmarkSyncEngine {
     }
 
     private func notifySyncStatusChanged() {
+        syncStatusVersion &+= 1
         saveSettingsIfSafe()
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .jbBookmarkSyncStatusDidChange, object: nil)
@@ -1850,208 +2323,49 @@ final class BookmarkSyncEngine {
     // MARK: - Query & CRUD Operations
 
     var favorites: [BookmarkNode] {
-        store.nodes
-            .filter { $0.kind == .bookmark && $0.isFavorite && !$0.urlString.isEmpty }
-            .sorted {
-                if $0.sortIndex != $1.sortIndex { return $0.sortIndex < $1.sortIndex }
-                return $0.updatedAt > $1.updatedAt
-            }
+        readIndex.favorites
     }
 
     var allBookmarks: [BookmarkNode] {
-        store.nodes
-            .filter { $0.kind == .bookmark && !$0.urlString.isEmpty }
-            .sorted { $0.updatedAt > $1.updatedAt }
+        readIndex.allBookmarks
     }
 
     var allFolders: [BookmarkNode] {
-        store.nodes
-            .filter { $0.kind == .folder }
-            .sorted { $0.sortIndex < $1.sortIndex }
+        readIndex.allFolders
     }
 
     func children(of parentId: String?) -> [BookmarkNode] {
-        store.nodes
-            .filter { $0.parentId == parentId }
-            .sorted {
-                if $0.kind != $1.kind {
-                    return $0.kind == .folder
-                }
-                if $0.sortIndex != $1.sortIndex {
-                    return $0.sortIndex < $1.sortIndex
-                }
-                return $0.createdAt < $1.createdAt
-            }
+        readIndex.children(of: parentId)
     }
 
     func findBookmark(byURL urlString: String?) -> BookmarkNode? {
         let clean = JBURLHelper.sanitizePersistedURL(urlString)
         guard !clean.isEmpty else { return nil }
-        let norm = clean.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
-        return store.nodes.first {
-            $0.kind == .bookmark &&
-            $0.urlString.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased() == norm
-        }
+        return readIndex.findBookmark(byNormalizedURL: BookmarkReadIndex.normalizeLookupURL(clean))
     }
 
     func node(byId id: String) -> BookmarkNode? {
-        store.nodes.first { $0.id == id }
+        readIndex.node(byId: id)
     }
 
     func folderDisplayPath(forParentId parentId: String?) -> String {
-        guard let startId = parentId, !startId.isEmpty else { return "根目录" }
-        let byId = Dictionary(store.nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        var segments: [String] = []
-        var visited: Set<String> = []
-        var cur: String? = startId
-        var depth = 0
-        while let id = cur, depth < 16, visited.insert(id).inserted {
-            guard let folder = byId[id], folder.kind == .folder else { break }
-            let clean = folder.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            segments.append(clean.isEmpty ? "文件夹" : clean)
-            cur = folder.parentId
-            depth += 1
-        }
-        if segments.isEmpty { return "根目录" }
-        return segments.reversed().joined(separator: " / ")
+        readIndex.folderDisplayPath(forParentId: parentId)
     }
 
     func descendantCounts(ofFolderId folderId: String) -> (folders: Int, bookmarks: Int) {
-        var childrenByParent: [String: [BookmarkNode]] = [:]
-        for n in store.nodes {
-            if let pid = n.parentId, !pid.isEmpty {
-                childrenByParent[pid, default: []].append(n)
-            }
-        }
-        var visitedFolders: Set<String> = [folderId]
-        var queue: [String] = [folderId]
-        var head = 0
-        var folderCount = 0
-        var bookmarkCount = 0
-        while head < queue.count {
-            let cur = queue[head]
-            head += 1
-            guard let kids = childrenByParent[cur] else { continue }
-            for kid in kids {
-                if kid.kind == .folder {
-                    if visitedFolders.insert(kid.id).inserted {
-                        folderCount += 1
-                        queue.append(kid.id)
-                    }
-                } else if !kid.urlString.isEmpty {
-                    bookmarkCount += 1
-                }
-            }
-        }
-        return (folders: folderCount, bookmarks: bookmarkCount)
+        readIndex.descendantCounts(ofFolderId: folderId)
     }
 
     func folderOptionsSnapshot() -> [BookmarkFolderOption] {
-        var foldersByParent: [String: [BookmarkNode]] = [:]
-        var directBookmarksByParent: [String: Int] = [:]
-        var totalBookmarksAll = 0
-
-        for n in store.nodes {
-            let key = (n.parentId?.isEmpty == false) ? n.parentId! : "__ROOT__"
-            if n.kind == .folder {
-                foldersByParent[key, default: []].append(n)
-            } else if !n.urlString.isEmpty {
-                directBookmarksByParent[key, default: 0] += 1
-                totalBookmarksAll += 1
-            }
-        }
-
-        for key in foldersByParent.keys {
-            foldersByParent[key]?.sort {
-                if $0.sortIndex != $1.sortIndex { return $0.sortIndex < $1.sortIndex }
-                if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
-                return $0.id < $1.id
-            }
-        }
-
-        var totalMemo: [String: Int] = [:]
-        var counting: Set<String> = []
-        func totalBookmarksInFolder(_ fid: String, depth: Int) -> Int {
-            if let cached = totalMemo[fid] { return cached }
-            guard depth <= 16, counting.insert(fid).inserted else { return 0 }
-            defer { counting.remove(fid) }
-            var sum = directBookmarksByParent[fid, default: 0]
-            if let subFolders = foldersByParent[fid] {
-                for sf in subFolders {
-                    sum += totalBookmarksInFolder(sf.id, depth: depth + 1)
-                }
-            }
-            totalMemo[fid] = sum
-            return sum
-        }
-
-        let rootDirect = directBookmarksByParent["__ROOT__", default: 0]
-        var result: [BookmarkFolderOption] = [
-            BookmarkFolderOption(
-                folderId: nil,
-                title: "根目录",
-                fullPathDisplay: "根目录",
-                depth: 0,
-                directBookmarkCount: rootDirect,
-                totalDescendantCount: totalBookmarksAll
-            )
-        ]
-
-        var visited: Set<String> = []
-        func dfs(parentKey: String, parentPath: String, depth: Int) {
-            guard depth <= 16, let kids = foldersByParent[parentKey] else { return }
-            for folder in kids {
-                guard visited.insert(folder.id).inserted else { continue }
-                let cleanTitle = folder.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                let displayTitle = cleanTitle.isEmpty ? "文件夹" : cleanTitle
-                let fullPath = parentPath.isEmpty ? displayTitle : "\(parentPath) / \(displayTitle)"
-                let direct = directBookmarksByParent[folder.id, default: 0]
-                let total = totalBookmarksInFolder(folder.id, depth: 0)
-                result.append(BookmarkFolderOption(
-                    folderId: folder.id,
-                    title: displayTitle,
-                    fullPathDisplay: fullPath,
-                    depth: depth,
-                    directBookmarkCount: direct,
-                    totalDescendantCount: total
-                ))
-                dfs(parentKey: folder.id, parentPath: fullPath, depth: depth + 1)
-            }
-        }
-        dfs(parentKey: "__ROOT__", parentPath: "", depth: 1)
-        return result
+        readIndex.folderOptions
     }
 
     func search(_ query: String, limit: Int = 8) -> [BookmarkNode] {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return Array(allBookmarks.prefix(limit)) }
-        return Array(
-            allBookmarks.filter {
-                $0.title.lowercased().contains(q) || $0.urlString.lowercased().contains(q)
-            }.prefix(limit)
-        )
+        readIndex.search(query, limit: limit)
     }
 
     func searchBookmarks(_ query: String) -> [BookmarkNode] {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let bookmarks = allBookmarks
-        guard !q.isEmpty else { return bookmarks }
-        var pathCache: [String: String] = [:]
-        return bookmarks.filter { bm in
-            if bm.title.lowercased().contains(q) || bm.urlString.lowercased().contains(q) {
-                return true
-            }
-            let cacheKey = bm.parentId ?? "__ROOT__"
-            let pathLower: String
-            if let cached = pathCache[cacheKey] {
-                pathLower = cached
-            } else {
-                let computed = folderDisplayPath(forParentId: bm.parentId).lowercased()
-                pathCache[cacheKey] = computed
-                pathLower = computed
-            }
-            return pathLower.contains(q)
-        }
+        readIndex.searchBookmarks(query)
     }
 
     @discardableResult
@@ -2881,11 +3195,15 @@ final class BookmarkSyncEngine {
 
     // MARK: - GitHub Gist & Repository Cloud Sync (Pure URLSession)
 
-    func triggerLaunchSilentSyncIfNeeded() {
+    func triggerLaunchSilentSyncIfNeeded(delay: TimeInterval = 1.5) {
         retryPendingTokenOperationsIfNeeded()
         guard syncSettings.enabled, syncSettings.autoSyncEnabled, syncSettings.isConfigured else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            self?.syncNow(completion: nil)
+        if delay <= 0 {
+            syncNow(completion: nil)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.syncNow(completion: nil)
+            }
         }
     }
 

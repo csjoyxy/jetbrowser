@@ -2163,6 +2163,10 @@ extension BrowserViewController {
         syncGlobalLockdownPolicy()
         startForegroundIdleTimer()
         restoreBgTerminatedActiveTabIfNeeded()
+        if !hasTriggeredLaunchSilentBookmarkSync {
+            hasTriggeredLaunchSilentBookmarkSync = true
+            BookmarkSyncEngine.shared.triggerLaunchSilentSyncIfNeeded(delay: 0.5)
+        }
         if currentTab?.isStartPage == true {
             startPageView.refreshClipboardHint()
             startPageView.refreshDefaultBrowserBanner()

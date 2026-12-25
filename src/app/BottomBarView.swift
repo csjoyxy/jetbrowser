@@ -896,6 +896,7 @@ final class AddressOmnibarOverlay: UIView, UITextFieldDelegate, UITableViewDataS
 
     private var currentEngine: SearchEngine = .google
     private var suggestions: [SuggestionItem] = []
+    private let suggestionDebouncer = JBActionDebouncer()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -915,6 +916,7 @@ final class AddressOmnibarOverlay: UIView, UITextFieldDelegate, UITableViewDataS
     }
 
     deinit {
+        suggestionDebouncer.cancel()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -975,8 +977,10 @@ final class AddressOmnibarOverlay: UIView, UITextFieldDelegate, UITableViewDataS
         tokenStack.addArrangedSubview(engineButton)
 
         let pasteChip = makeQuickTokenButton(title: "粘贴直达", symbol: "doc.on.clipboard") { [weak self] in
+            guard let self = self else { return }
+            self.suggestionDebouncer.cancel()
             if let str = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty {
-                self?.onSubmitInput?(str)
+                self.onSubmitInput?(str)
             }
         }
         tokenStack.addArrangedSubview(pasteChip)
@@ -1117,6 +1121,7 @@ final class AddressOmnibarOverlay: UIView, UITextFieldDelegate, UITableViewDataS
         isHidden = false
         onVisibilityChanged?(true)
         alpha = 0
+        suggestionDebouncer.cancel()
         reloadSuggestions(for: initialURL)
         UIView.animate(withDuration: 0.18) {
             self.alpha = 1
@@ -1130,6 +1135,7 @@ final class AddressOmnibarOverlay: UIView, UITextFieldDelegate, UITableViewDataS
     }
 
     func dismissOmnibar() {
+        suggestionDebouncer.cancel()
         textField.resignFirstResponder()
         UIView.animate(withDuration: 0.16, animations: {
             self.alpha = 0
@@ -1144,11 +1150,21 @@ final class AddressOmnibarOverlay: UIView, UITextFieldDelegate, UITableViewDataS
 
     private func insertToken(_ token: String) {
         textField.insertText(token)
+        suggestionDebouncer.cancel()
         reloadSuggestions(for: textField.text ?? "")
     }
 
     @objc private func textDidChange() {
-        reloadSuggestions(for: textField.text ?? "")
+        let raw = textField.text ?? ""
+        if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            suggestionDebouncer.cancel()
+            reloadSuggestions(for: "")
+            return
+        }
+        suggestionDebouncer.schedule(delay: 0.08) { [weak self] in
+            guard let self = self, !self.isHidden else { return }
+            self.reloadSuggestions(for: self.textField.text ?? "")
+        }
     }
 
     private func reloadSuggestions(for query: String) {
@@ -1190,6 +1206,7 @@ final class AddressOmnibarOverlay: UIView, UITextFieldDelegate, UITableViewDataS
     }
 
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        suggestionDebouncer.cancel()
         let raw = (textField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return false }
         onSubmitInput?(raw)
@@ -1221,6 +1238,7 @@ final class AddressOmnibarOverlay: UIView, UITextFieldDelegate, UITableViewDataS
     }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        suggestionDebouncer.cancel()
         tableView.deselectRow(at: indexPath, animated: true)
         let item = suggestions[indexPath.row]
         onSubmitInput?(item.urlOrQuery)

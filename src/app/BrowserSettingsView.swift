@@ -1879,11 +1879,24 @@ struct BookmarkFolderPickerView: View {
     }
 }
 
+private final class BookmarkHubDebouncers: ObservableObject {
+    let searchDebouncer = JBActionDebouncer()
+    let settingsDebouncer = JBActionDebouncer()
+    var pendingSettingsSnapshot: GitHubSyncSettings? = nil
+
+    deinit {
+        searchDebouncer.cancel()
+        settingsDebouncer.cancel()
+    }
+}
+
 struct BookmarkHubSheetView: View {
     var onOpenURL: (String) -> Void
     var onRequestImportLocalFile: () -> Void
     var onRequestExportFile: (String, String) -> Void
     var onDismiss: () -> Void
+
+    @StateObject private var debouncers = BookmarkHubDebouncers()
 
     @State private var currentFolderId: String? = nil
     @State private var folderTrail: [(id: String?, title: String)] = [(nil, "根目录")]
@@ -2060,42 +2073,42 @@ struct BookmarkHubSheetView: View {
                     footer: Text("Gist 模式若留空 Gist ID，首次同步将自动创建私有 Secret Gist 并同时写入 jetbrowser-bookmarks.json 与标准 bookmarks.html；仓库模式支持 .xbel（Floccus 默认）与 .html 双向增量合并。")
                 ) {
                     Toggle("启用 GitHub 云同步", isOn: $syncSettings.enabled)
-                        .onChange(of: syncSettings.enabled) { _ in persistSyncSettings() }
+                        .onChange(of: syncSettings.enabled) { _ in persistDiscreteSyncSettingChange() }
 
                     Picker("同步通道", selection: $syncSettings.mode) {
                         ForEach(GitHubSyncMode.allCases, id: \.self) { m in
                             Text(m.displayName).tag(m)
                         }
                     }
-                    .onChange(of: syncSettings.mode) { _ in persistSyncSettings() }
+                    .onChange(of: syncSettings.mode) { _ in persistDiscreteSyncSettingChange() }
 
                     SecureField("GitHub Token (需 gist 或 repo 权限)", text: $syncSettings.token)
                         .autocapitalization(.none)
                         .disableAutocorrection(true)
-                        .onChange(of: syncSettings.token) { _ in persistSyncSettings() }
+                        .onChange(of: syncSettings.token) { _ in scheduleDebouncedSyncSettingsPersist() }
 
                     if syncSettings.mode == .gist {
                         TextField("Gist ID（留空则首次自动创建私有 Gist）", text: $syncSettings.gistId)
                             .autocapitalization(.none)
                             .disableAutocorrection(true)
-                            .onChange(of: syncSettings.gistId) { _ in persistSyncSettings() }
+                            .onChange(of: syncSettings.gistId) { _ in scheduleDebouncedSyncSettingsPersist() }
                     } else {
                         TextField("仓库名 (owner/repo)", text: $syncSettings.repoFullName)
                             .autocapitalization(.none)
                             .disableAutocorrection(true)
-                            .onChange(of: syncSettings.repoFullName) { _ in persistSyncSettings() }
+                            .onChange(of: syncSettings.repoFullName) { _ in scheduleDebouncedSyncSettingsPersist() }
                         TextField("分支 (默认 main)", text: $syncSettings.branch)
                             .autocapitalization(.none)
                             .disableAutocorrection(true)
-                            .onChange(of: syncSettings.branch) { _ in persistSyncSettings() }
+                            .onChange(of: syncSettings.branch) { _ in scheduleDebouncedSyncSettingsPersist() }
                         TextField("文件路径 (如 bookmarks.xbel 或 bookmarks.html)", text: $syncSettings.filePath)
                             .autocapitalization(.none)
                             .disableAutocorrection(true)
-                            .onChange(of: syncSettings.filePath) { _ in persistSyncSettings() }
+                            .onChange(of: syncSettings.filePath) { _ in scheduleDebouncedSyncSettingsPersist() }
                     }
 
                     Toggle("启动静默拉取 & 改动 5 秒自动推送", isOn: $syncSettings.autoSyncEnabled)
-                        .onChange(of: syncSettings.autoSyncEnabled) { _ in persistSyncSettings() }
+                        .onChange(of: syncSettings.autoSyncEnabled) { _ in persistDiscreteSyncSettingChange() }
 
                     HStack {
                         Text("同步状态")
@@ -2149,17 +2162,27 @@ struct BookmarkHubSheetView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成", action: onDismiss)
+                    Button("完成") {
+                        flushPendingSyncSettingsPersist(force: false)
+                        onDismiss()
+                    }
                 }
             }
             .onAppear {
                 refreshList()
             }
+            .onDisappear {
+                debouncers.searchDebouncer.cancel()
+                flushPendingSyncSettingsPersist(force: false)
+            }
             .onChange(of: searchQuery) { _ in
-                refreshSearchResults()
+                scheduleSearchRefresh()
             }
             .onReceive(NotificationCenter.default.publisher(for: .jbBookmarksDidChange)) { _ in
                 refreshList()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+                flushPendingSyncSettingsPersist(force: false)
             }
         }
         .navigationViewStyle(.stack)
@@ -2313,6 +2336,19 @@ struct BookmarkHubSheetView: View {
         currentFolderId = validTrail.last?.id ?? nil
     }
 
+    private func scheduleSearchRefresh() {
+        let expectedQuery = trimmedSearchQuery
+        if expectedQuery.isEmpty {
+            debouncers.searchDebouncer.cancel()
+            searchResults = []
+            return
+        }
+        debouncers.searchDebouncer.schedule(delay: 0.12) {
+            guard self.trimmedSearchQuery == expectedQuery else { return }
+            self.searchResults = BookmarkSyncEngine.shared.searchBookmarks(expectedQuery)
+        }
+    }
+
     private func refreshSearchResults() {
         if isSearchingBookmarks {
             searchResults = BookmarkSyncEngine.shared.searchBookmarks(trimmedSearchQuery)
@@ -2322,11 +2358,17 @@ struct BookmarkHubSheetView: View {
     }
 
     private func refreshList() {
+        debouncers.searchDebouncer.cancel()
         BookmarkSyncEngine.shared.retryPendingTokenOperationsIfNeeded()
         reconcileFolderTrail()
         items = BookmarkSyncEngine.shared.children(of: currentFolderId)
         refreshSearchResults()
-        syncSettings = BookmarkSyncEngine.shared.syncSettings
+        let hasPendingEdit = debouncers.settingsDebouncer.hasPending || debouncers.pendingSettingsSnapshot != nil
+        syncSettings = JBBookmarkSyncSettingsGuard.mergeExternalRefresh(
+            editing: syncSettings,
+            latestEngine: BookmarkSyncEngine.shared.syncSettings,
+            hasPendingLocalEdit: hasPendingEdit
+        )
         isSyncing = BookmarkSyncEngine.shared.isSyncing
         updateKeychainNotice()
     }
@@ -2356,23 +2398,54 @@ struct BookmarkHubSheetView: View {
         refreshList()
     }
 
-    private func persistSyncSettings() {
-        BookmarkSyncEngine.shared.updateSyncSettings(syncSettings)
+    private func scheduleDebouncedSyncSettingsPersist() {
+        if JBBookmarkSyncSettingsGuard.isSameEditableFields(syncSettings, BookmarkSyncEngine.shared.syncSettings) {
+            debouncers.settingsDebouncer.cancel()
+            debouncers.pendingSettingsSnapshot = nil
+            return
+        }
+        debouncers.pendingSettingsSnapshot = syncSettings
+        debouncers.settingsDebouncer.schedule(delay: 0.6) {
+            self.flushPendingSyncSettingsPersist(force: false)
+        }
+    }
+
+    private func persistDiscreteSyncSettingChange() {
+        debouncers.pendingSettingsSnapshot = syncSettings
+        flushPendingSyncSettingsPersist(force: true)
+    }
+
+    private func flushPendingSyncSettingsPersist(force: Bool) {
+        let hadPending = debouncers.settingsDebouncer.hasPending || debouncers.pendingSettingsSnapshot != nil
+        let snapshot = debouncers.pendingSettingsSnapshot ?? syncSettings
+        debouncers.pendingSettingsSnapshot = nil
+        debouncers.settingsDebouncer.cancel()
+        guard force || hadPending else { return }
+        if force || !JBBookmarkSyncSettingsGuard.isSameEditableFields(snapshot, BookmarkSyncEngine.shared.syncSettings) {
+            BookmarkSyncEngine.shared.updateSyncSettings(snapshot)
+            syncSettings.lastSyncSummary = BookmarkSyncEngine.shared.syncSettings.lastSyncSummary
+            syncSettings.lastSyncAt = BookmarkSyncEngine.shared.syncSettings.lastSyncAt
+        }
         updateKeychainNotice()
     }
 
     private func triggerManualSync() {
-        persistSyncSettings()
+        debouncers.pendingSettingsSnapshot = syncSettings
+        flushPendingSyncSettingsPersist(force: true)
         isSyncing = true
         BookmarkSyncEngine.shared.syncNow { result in
-            isSyncing = false
-            syncSettings = BookmarkSyncEngine.shared.syncSettings
-            refreshList()
+            self.isSyncing = false
+            self.syncSettings = JBBookmarkSyncSettingsGuard.mergeExternalRefresh(
+                editing: self.syncSettings,
+                latestEngine: BookmarkSyncEngine.shared.syncSettings,
+                hasPendingLocalEdit: self.debouncers.settingsDebouncer.hasPending || self.debouncers.pendingSettingsSnapshot != nil
+            )
+            self.refreshList()
             switch result {
             case .success(let msg):
-                bannerMessage = msg
+                self.bannerMessage = msg
             case .failure(let err):
-                bannerMessage = "同步失败：\(err.localizedDescription)"
+                self.bannerMessage = "同步失败：\(err.localizedDescription)"
             }
         }
     }

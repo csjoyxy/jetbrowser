@@ -544,6 +544,7 @@ final class BrowserViewController: UIViewController,
     var isInBackgroundFreeze: Bool = false {
         didSet { syncBackgroundStateMirror() }
     }
+    var hasTriggeredLaunchSilentBookmarkSync: Bool = false
     var lastBgFreezeAt: TimeInterval = 0
     var lastNavLogKey: String = ""
     var lastNavLogAt: TimeInterval = 0
@@ -661,7 +662,15 @@ final class BrowserViewController: UIViewController,
         renderActiveTab(keepHibernatedStandby: true)
         startForegroundIdleTimer()
 
-        BookmarkSyncEngine.shared.triggerLaunchSilentSyncIfNeeded()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self = self,
+                  !self.isInBackgroundFreeze,
+                  !self.hasTriggeredLaunchSilentBookmarkSync else {
+                return
+            }
+            self.hasTriggeredLaunchSilentBookmarkSync = true
+            BookmarkSyncEngine.shared.triggerLaunchSilentSyncIfNeeded(delay: 0)
+        }
         pruneStaleHTMLPreviewDirs()
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             guard let self = self else { return }
@@ -1139,6 +1148,7 @@ final class BrowserViewController: UIViewController,
 
         dehydratedStandbyView.isHidden = true
         view.addSubview(dehydratedStandbyView)
+        startPageView.isHidden = true
         view.addSubview(startPageView)
         view.addSubview(errorOverlay)
         view.addSubview(addressBar)
@@ -2830,7 +2840,7 @@ final class BrowserViewController: UIViewController,
             isAddressBarManuallyLockedMinimized = false
             setAddressBarMinimized(false, animated: false)
             startPageView.updateSpace(config.activeSpaceProfile)
-            startPageView.reloadBookmarks()
+            startPageView.reloadBookmarksIfNeeded(deferInitialLoad: true)
             refreshAddressBarState()
             if hasLiveBackgroundLockedTabs() {
                 applyForegroundJetsamProtectionSoon()

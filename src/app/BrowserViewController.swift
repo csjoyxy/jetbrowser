@@ -495,6 +495,7 @@ final class BrowserViewController: UIViewController,
     let lockdownGenLock = NSLock()
     var mirroredLockdownRefreshGen: UInt64 = 0
     var lockdownStaleDropCount: Int = 0
+    var lockdownBgDropCount: Int = 0
     var lockdownWhitelistedDomains: Set<String> = []
     var lastLoggedLockdownSignature: String? = nil
     var lastUserTouchTime: TimeInterval = 0

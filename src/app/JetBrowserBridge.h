@@ -69,6 +69,7 @@ FOUNDATION_EXPORT NSArray<NSString *> *JBBridgeLoadLockdownWhitelistedDomains(vo
 FOUNDATION_EXPORT NSDictionary<NSString *, id> *JBBridgeLoadLockdownWhitelistedDomainsWithStats(void);
 FOUNDATION_EXPORT NSDictionary<NSString *, id> *JBBridgeLoadLockdownWhitelistedDomainsWithOptions(BOOL forceRefresh);
 FOUNDATION_EXPORT void JBBridgeInvalidateLockdownWhitelistCache(void);
+FOUNDATION_EXPORT void JBBridgeSetLockdownBackgroundFrozen(BOOL frozen);
 FOUNDATION_EXPORT BOOL JBBridgeSetDomainLockdownWhitelisted(NSString *domain, BOOL whitelisted);
 FOUNDATION_EXPORT void JBBridgeFlushWebsiteDataStoreCookies(WKWebsiteDataStore * _Nullable store);
 FOUNDATION_EXPORT BOOL JBBridgeIsSystemLockdownModeEnabled(void);

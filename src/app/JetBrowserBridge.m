@@ -17,6 +17,7 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <errno.h>
+#include <stdatomic.h>
 #include <malloc/malloc.h>
 #include <mach/mach.h>
 
@@ -113,8 +114,21 @@ static void JBDrainPipeFD(int fd, NSMutableData *outData) {
     }
 }
 
-NSString *JBBridgeRunJetBrowserCtl(NSArray<NSString *> *args, int *exitCodeOut) {
+static BOOL JBIsLockdownScanCancelled(uint64_t expectedCancelGen);
+
+static NSString *JBRunJetBrowserCtlInternal(
+    NSArray<NSString *> *args,
+    int *exitCodeOut,
+    BOOL watchLockdownCancel,
+    uint64_t expectedCancelGen,
+    BOOL *cancelledOut
+) {
     if (exitCodeOut) *exitCodeOut = -1;
+    if (cancelledOut) *cancelledOut = NO;
+    if (watchLockdownCancel && JBIsLockdownScanCancelled(expectedCancelGen)) {
+        if (cancelledOut) *cancelledOut = YES;
+        return @"";
+    }
     NSString *binPath = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"jetbrowserctl"];
     const char *cbin = binPath.fileSystemRepresentation;
     if (!cbin || access(cbin, X_OK) != 0) {
@@ -176,6 +190,10 @@ NSString *JBBridgeRunJetBrowserCtl(NSArray<NSString *> *args, int *exitCodeOut) 
         BOOL done = NO;
 
         while (JBMonotonicMillis() < deadline) {
+            if (watchLockdownCancel && JBIsLockdownScanCancelled(expectedCancelGen)) {
+                if (cancelledOut) *cancelledOut = YES;
+                break;
+            }
             struct pollfd pfd;
             pfd.fd = pipefd[0];
             pfd.events = POLLIN | POLLHUP;
@@ -218,6 +236,10 @@ NSString *JBBridgeRunJetBrowserCtl(NSArray<NSString *> *args, int *exitCodeOut) 
     }
     NSString *text = [[NSString alloc] initWithData:outData encoding:NSUTF8StringEncoding];
     return text ?: @"";
+}
+
+NSString *JBBridgeRunJetBrowserCtl(NSArray<NSString *> *args, int *exitCodeOut) {
+    return JBRunJetBrowserCtlInternal(args, exitCodeOut, NO, 0, NULL);
 }
 
 void JBBridgeSpawnDetachedBgGuard(NSInteger band,
@@ -1078,10 +1100,22 @@ BOOL JBBridgeSetSelfLockdownBypassIgnored(BOOL ignored) {
     return ok && (JBBridgeIsLockdownBypassIgnored() == ignored);
 }
 
-static void JBScanContainerRootForSafariDBs(NSString *rootDir, BOOL matchSafariAppOnly, NSMutableOrderedSet<NSString *> *outPaths) {
+static BOOL JBScanContainerRootForSafariDBs(
+    NSString *rootDir,
+    BOOL matchSafariAppOnly,
+    NSMutableOrderedSet<NSString *> *outPaths,
+    BOOL watchCancel,
+    uint64_t cancelSnap
+) {
+    if (watchCancel && JBIsLockdownScanCancelled(cancelSnap)) {
+        return NO;
+    }
     NSFileManager *fm = [NSFileManager defaultManager];
     NSArray<NSString *> *uuids = [fm contentsOfDirectoryAtPath:rootDir error:nil];
     for (NSString *sub in uuids) {
+        if (watchCancel && JBIsLockdownScanCancelled(cancelSnap)) {
+            return NO;
+        }
         NSString *containerPath = [rootDir stringByAppendingPathComponent:sub];
         NSString *metaPath = [containerPath stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"];
         NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
@@ -1099,6 +1133,7 @@ static void JBScanContainerRootForSafariDBs(NSString *rootDir, BOOL matchSafariA
             [outPaths addObject:dbPath];
         }
     }
+    return YES;
 }
 
 static BOOL JBCopyPOSIXFileForStaging(NSString *src, NSString *dst) {
@@ -1239,7 +1274,7 @@ static NSString *JBResolveSafariPerSiteDBHintPath(void) {
 }
 
 // JB_LDM_CACHE_CORE_START
-#define JB_LDM_CACHE_TTL_MS 600000ULL
+#define JB_LDM_CACHE_TTL_MS 3600000ULL
 #define JB_LDM_MAX_WATCHED_DBS 24
 
 typedef struct {
@@ -1456,7 +1491,41 @@ static jb_ldm_cache_status_t jb_ldm_validate_cache(
 
     return JB_LDM_CACHE_HIT;
 }
+
+typedef struct {
+    _Atomic int bg_frozen;
+    _Atomic uint64_t cancel_gen;
+} jb_ldm_cancel_state_t;
+
+static void jb_ldm_set_bg_frozen(jb_ldm_cancel_state_t *st, int frozen) {
+    if (!st) return;
+    atomic_store_explicit(&st->bg_frozen, frozen ? 1 : 0, memory_order_release);
+    if (frozen) {
+        atomic_fetch_add_explicit(&st->cancel_gen, 1, memory_order_acq_rel);
+    }
+}
+
+static uint64_t jb_ldm_snapshot_cancel_gen(jb_ldm_cancel_state_t *st) {
+    if (!st) return 0;
+    return atomic_load_explicit(&st->cancel_gen, memory_order_acquire);
+}
+
+static int jb_ldm_should_abort(jb_ldm_cancel_state_t *st, uint64_t expected_gen) {
+    if (!st) return 0;
+    if (atomic_load_explicit(&st->bg_frozen, memory_order_acquire) != 0) return 1;
+    return atomic_load_explicit(&st->cancel_gen, memory_order_acquire) != expected_gen;
+}
 // JB_LDM_CACHE_CORE_END
+
+static jb_ldm_cancel_state_t sLockdownCancelState = {0};
+
+static BOOL JBIsLockdownScanCancelled(uint64_t expectedCancelGen) {
+    return jb_ldm_should_abort(&sLockdownCancelState, expectedCancelGen) != 0;
+}
+
+void JBBridgeSetLockdownBackgroundFrozen(BOOL frozen) {
+    jb_ldm_set_bg_frozen(&sLockdownCancelState, frozen ? 1 : 0);
+}
 
 static NSLock *JBLockdownCacheLock(void) {
     static NSLock *sLockdownCacheLock = nil;
@@ -1488,8 +1557,31 @@ void JBBridgeInvalidateLockdownWhitelistCache(void) {
     [lock unlock];
 }
 
+static NSDictionary<NSString *, id> *JBLockdownCancelledResult(uint64_t t0, BOOL forceRefresh) {
+    if (forceRefresh) {
+        JBBridgeInvalidateLockdownWhitelistCache();
+    }
+    NSInteger elapsedMs = (NSInteger)(JBMonotonicMillis() - t0);
+    return @{
+        @"domains": @[],
+        @"directDBs": @(0),
+        @"stagedDBs": @(0),
+        @"rootOnlyDBs": @(0),
+        @"rootOnlyDomains": @(0),
+        @"ms": @(elapsedMs),
+        @"cacheHit": @(NO),
+        @"cancelled": @(YES),
+        @"reason": @"bg_cancelled",
+        @"ageSec": @(0)
+    };
+}
+
 NSDictionary<NSString *, id> *JBBridgeLoadLockdownWhitelistedDomainsWithOptions(BOOL forceRefresh) {
     uint64_t t0 = JBMonotonicMillis();
+    uint64_t cancelSnap = jb_ldm_snapshot_cancel_gen(&sLockdownCancelState);
+    if (jb_ldm_should_abort(&sLockdownCancelState, cancelSnap)) {
+        return JBLockdownCancelledResult(t0, forceRefresh);
+    }
     NSLock *lock = JBLockdownCacheLock();
 
     BOOL hasCache = NO;
@@ -1549,6 +1641,7 @@ NSDictionary<NSString *, id> *JBBridgeLoadLockdownWhitelistedDomainsWithOptions(
             @"rootOnlyDomains": @(0),
             @"ms": @(elapsedMs),
             @"cacheHit": @(YES),
+            @"cancelled": @(NO),
             @"reason": @"cache_hit",
             @"ageSec": @(ageSec)
         };
@@ -1561,6 +1654,11 @@ NSDictionary<NSString *, id> *JBBridgeLoadLockdownWhitelistedDomainsWithOptions(
             sLockdownWatchedCount = 0;
         }
         [lock unlock];
+    }
+
+    // Checkpoint 1: abort before container directory scan
+    if (jb_ldm_should_abort(&sLockdownCancelState, cancelSnap)) {
+        return JBLockdownCancelledResult(t0, forceRefresh);
     }
 
     NSMutableOrderedSet<NSString *> *dbPaths = [NSMutableOrderedSet orderedSet];
@@ -1579,9 +1677,11 @@ NSDictionary<NSString *, id> *JBBridgeLoadLockdownWhitelistedDomainsWithOptions(
     }
 
     // 2. Scan AppGroup, SystemGroup, and MobileSafari Data containers (exact parity with lockdown-whitelist-ios)
-    JBScanContainerRootForSafariDBs(@"/var/mobile/Containers/Shared/AppGroup", NO, dbPaths);
-    JBScanContainerRootForSafariDBs(@"/var/mobile/Containers/Shared/SystemGroup", NO, dbPaths);
-    JBScanContainerRootForSafariDBs(@"/var/mobile/Containers/Data/Application", YES, dbPaths);
+    if (!JBScanContainerRootForSafariDBs(@"/var/mobile/Containers/Shared/AppGroup", NO, dbPaths, YES, cancelSnap) ||
+        !JBScanContainerRootForSafariDBs(@"/var/mobile/Containers/Shared/SystemGroup", NO, dbPaths, YES, cancelSnap) ||
+        !JBScanContainerRootForSafariDBs(@"/var/mobile/Containers/Data/Application", YES, dbPaths, YES, cancelSnap)) {
+        return JBLockdownCancelledResult(t0, forceRefresh);
+    }
 
     // 3. Shared /var/mobile/Library/Safari/PerSitePreferences.db
     [dbPaths addObject:@"/private/var/mobile/Library/Safari/PerSitePreferences.db"];
@@ -1594,6 +1694,11 @@ NSDictionary<NSString *, id> *JBBridgeLoadLockdownWhitelistedDomainsWithOptions(
     BOOL captureAllOK = (newWatchedEntries != NULL);
     NSInteger directDBs = 0;
     for (NSString *path in dbPaths) {
+        // Checkpoint 2: abort before each direct SQLite read
+        if (jb_ldm_should_abort(&sLockdownCancelState, cancelSnap)) {
+            free(newWatchedEntries);
+            return JBLockdownCancelledResult(t0, forceRefresh);
+        }
         const char *cpath = path.fileSystemRepresentation;
         if (cpath && access(cpath, R_OK) == 0) {
             struct stat preSt;
@@ -1625,15 +1730,27 @@ NSDictionary<NSString *, id> *JBBridgeLoadLockdownWhitelistedDomainsWithOptions(
     NSInteger stagedDBs = 0;
     BOOL stageSucceeded = NO;
 
+    // Checkpoint 3: abort before spawning jetbrowserctl --stage-safari-ldm
+    if (jb_ldm_should_abort(&sLockdownCancelState, cancelSnap)) {
+        free(newWatchedEntries);
+        return JBLockdownCancelledResult(t0, forceRefresh);
+    }
+
     // 4. Root-level container staging via jetbrowserctl --stage-safari-ldm (reads 0700 SystemGroup & MobileSafari containers)
     NSString *stageRoot = [NSString stringWithFormat:@"/var/mobile/Library/JetBrowser/.ldm_stage_%u", arc4random()];
     if ([fm createDirectoryAtPath:stageRoot withIntermediateDirectories:YES attributes:nil error:nil]) {
         int rc = -1;
-        (void)JBBridgeRunJetBrowserCtl(@[@"--stage-safari-ldm", stageRoot], &rc);
-        if (rc == 0) {
+        BOOL stageCancelled = NO;
+        (void)JBRunJetBrowserCtlInternal(@[@"--stage-safari-ldm", stageRoot], &rc, YES, cancelSnap, &stageCancelled);
+        if (!stageCancelled && rc == 0 && !jb_ldm_should_abort(&sLockdownCancelState, cancelSnap)) {
             stageSucceeded = YES;
             NSArray<NSString *> *stagedFiles = [fm contentsOfDirectoryAtPath:stageRoot error:nil];
             for (NSString *fname in stagedFiles) {
+                if (jb_ldm_should_abort(&sLockdownCancelState, cancelSnap)) {
+                    stageCancelled = YES;
+                    stageSucceeded = NO;
+                    break;
+                }
                 if ([fname hasSuffix:@".db"]) {
                     NSString *fullPath = [stageRoot stringByAppendingPathComponent:fname];
                     if (JBReadLockdownDomainsFromSQLite(fullPath, domains)) {
@@ -1643,6 +1760,15 @@ NSDictionary<NSString *, id> *JBBridgeLoadLockdownWhitelistedDomainsWithOptions(
             }
         }
         [fm removeItemAtPath:stageRoot error:nil];
+        if (stageCancelled || jb_ldm_should_abort(&sLockdownCancelState, cancelSnap)) {
+            free(newWatchedEntries);
+            return JBLockdownCancelledResult(t0, forceRefresh);
+        }
+    }
+
+    if (jb_ldm_should_abort(&sLockdownCancelState, cancelSnap)) {
+        free(newWatchedEntries);
+        return JBLockdownCancelledResult(t0, forceRefresh);
     }
 
     NSInteger rootOnlyDBs = (stagedDBs > directDBs) ? (stagedDBs - directDBs) : 0;
@@ -1673,6 +1799,7 @@ NSDictionary<NSString *, id> *JBBridgeLoadLockdownWhitelistedDomainsWithOptions(
         @"rootOnlyDomains": @(rootOnlyDomains),
         @"ms": @(elapsedMs),
         @"cacheHit": @(NO),
+        @"cancelled": @(NO),
         @"reason": reasonStr,
         @"ageSec": @(0)
     };

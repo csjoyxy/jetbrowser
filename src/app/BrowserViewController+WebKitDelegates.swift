@@ -1723,10 +1723,11 @@ setTimeout(function() {
         let logHost = logSafeHostLiteral(host, isIncognito: isIncog)
 
         if !isActiveTab {
-            _ = dehydrateTab(id: tid, reason: "xnu_webcontent_terminated")
+            let dehydrated = dehydrateTab(id: tid, reason: "xnu_webcontent_terminated")
+            let actionLabel = dehydrated ? "bg_tab_dehydrate" : "skipped_guard"
             JBLog(
                 "WEBKIT",
-                "WebContent terminated host=\(logHost) appState=\(stateLabel) activeTab=false -> bg_tab_dehydrate"
+                "WebContent terminated host=\(logHost) appState=\(stateLabel) activeTab=false -> \(actionLabel)"
             )
             return
         }

@@ -44,6 +44,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             currentPid: Int(getpid())
         )
         JBLog("BOOT-EXIT", bootExitLine)
+        JBHealthMetrics.shared.markForegroundEntered()
         JBStorageAuditor.logColdStartSummaryAsync()
         let lockdownMode = JBLockdownPolicy.bridgeOverrideMode(for: initialConfig.lockdownGlobalPolicy)
         _ = JBBridgeSyncProcessLockdownState(lockdownMode)

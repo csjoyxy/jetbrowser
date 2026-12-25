@@ -127,6 +127,10 @@ final class BrowserSettingsBridgeModel: ObservableObject {
             let loadedSys: Set<String>?
             if reloadSystemDomains {
                 let ldmStats = JBBridgeLoadLockdownWhitelistedDomainsWithOptions(forceRefresh)
+                let cancelled = (ldmStats["cancelled"] as? NSNumber)?.boolValue ?? false
+                if cancelled {
+                    return
+                }
                 let syncedDomains = (ldmStats["domains"] as? [String]) ?? []
                 let directDBs = (ldmStats["directDBs"] as? NSNumber)?.intValue ?? 0
                 let stagedDBs = (ldmStats["stagedDBs"] as? NSNumber)?.intValue ?? 0

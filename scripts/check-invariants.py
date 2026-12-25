@@ -5,6 +5,7 @@ import pathlib
 import plistlib
 import re
 import sys
+from typing import Optional
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 APP_DIR = ROOT / "src" / "app"
@@ -33,6 +34,57 @@ def strip_swift_line_comment(line: str) -> str:
             return line[:i]
         i += 1
     return line
+
+
+def parse_byte_expr(expr: str) -> Optional[int]:
+    cleaned = expr.strip()
+    while cleaned.startswith("(") and cleaned.endswith(")"):
+        cleaned = cleaned[1:-1].strip()
+    if not cleaned:
+        return None
+    parts = [p.strip() for p in cleaned.split("*")]
+    total = 1
+    for part in parts:
+        token = re.sub(r"(?:ULL|UL|U)$", "", part, flags=re.IGNORECASE).replace("_", "")
+        if not token.isdigit():
+            return None
+        total *= int(token)
+    return total
+
+
+def extract_swift_log_cap(logger_text: str) -> int:
+    for line in logger_text.splitlines():
+        code = strip_swift_line_comment(line)
+        m = re.search(r"\bmaxFileBytes\b[^=]*=\s*([0-9_]+(?:\s*\*\s*[0-9_]+)*)", code)
+        if m:
+            val = parse_byte_expr(m.group(1))
+            if val is not None:
+                return val
+    fail("Logger.swift maxFileBytes assignment missing or unparseable")
+    return 0
+
+
+def extract_c_guard_log_cap(ctl_text: str) -> int:
+    m_fn = re.search(
+        r"static\s+void\s+append_guard_log_line\s*\([^)]*\)\s*\{(.*?)\n\}",
+        ctl_text,
+        re.S,
+    )
+    if not m_fn:
+        fail("append_guard_log_line function not found in src/jetbrowserctl.c")
+    fn_body = m_fn.group(1)
+    m_cap = re.search(
+        r"st\.st_size\s*<\s*(?:\(([^)]+)\)|([0-9_]+(?:\s*\*\s*[0-9_]+)*(?:ULL|UL|U)?))",
+        fn_body,
+        re.IGNORECASE,
+    )
+    if not m_cap:
+        fail("st.st_size < (...) log cap check missing in jetbrowserctl.c append_guard_log_line")
+    raw_expr = m_cap.group(1) if m_cap.group(1) is not None else m_cap.group(2)
+    val = parse_byte_expr(raw_expr)
+    if val is None:
+        fail(f"Unparseable log cap expression in jetbrowserctl.c append_guard_log_line: {raw_expr!r}")
+    return val
 
 
 def main() -> None:
@@ -103,6 +155,15 @@ def main() -> None:
     if jb_ver != short_ver:
         fail(f"Version mismatch: JB_VERSION={jb_ver!r} != CFBundleShortVersionString={short_ver!r}")
 
+    swift_log_cap = extract_swift_log_cap((APP_DIR / "Logger.swift").read_text(encoding="utf-8"))
+    c_log_cap = extract_c_guard_log_cap((ROOT / "src" / "jetbrowserctl.c").read_text(encoding="utf-8"))
+    if swift_log_cap != c_log_cap:
+        fail(
+            f"Log size cap mismatch: Logger.swift maxFileBytes={swift_log_cap} != jetbrowserctl.c append_guard_log_line={c_log_cap}"
+        )
+    if swift_log_cap < 256 * 1024:
+        fail(f"Log size cap too small: {swift_log_cap} < {256 * 1024}")
+
     for p in swift_files:
         txt = p.read_text(encoding="utf-8")
         for forbidden_tok in ("liteModeEnabled", "jb-lite-mode-style", "SiteLiteModeEngine"):
@@ -125,7 +186,7 @@ def main() -> None:
             fail(f"WebCompatEngine.swift must not monkey-patch '{forbidden_hook}' (causes SPA scroll jank/heat)")
 
     print(
-        f"INVARIANTS_OK: {len(swift_files)} Swift files, version={jb_ver} (build {plist.get('CFBundleVersion')}), all 8 CI gates passed"
+        f"INVARIANTS_OK: {len(swift_files)} Swift files, version={jb_ver} (build {plist.get('CFBundleVersion')}), logCap={swift_log_cap}B, all 8 CI gates passed"
     )
 
 

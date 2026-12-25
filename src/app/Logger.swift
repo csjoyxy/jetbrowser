@@ -554,6 +554,7 @@ final class JBHealthMetrics {
         liveWV: Int,
         lockedLive: Int,
         isRapidBounce: Bool,
+        webErrEnabled: Bool = true,
         nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) -> String? {
         lock.lock()
@@ -573,12 +574,14 @@ final class JBHealthMetrics {
         fgStartUptime = nowUptime
         lock.unlock()
 
-        let totalEvents = snapWcCrash + snapMemWarn + snapNavFail + snapWebErr + snapDecodeSkip + snapUlTimeout
+        let effectiveWebErrEvents = webErrEnabled ? snapWebErr : 0
+        let totalEvents = snapWcCrash + snapMemWarn + snapNavFail + effectiveWebErrEvents + snapDecodeSkip + snapUlTimeout
         if isRapidBounce && totalEvents == 0 {
             return nil
         }
         let fgSec = max(0, Int((nowUptime - startUptime).rounded()))
-        return "fgSec=\(fgSec) wcCrash=\(snapWcCrash) memWarn=\(snapMemWarn) navFail=\(snapNavFail) webErr=\(snapWebErr) decodeSkip=\(snapDecodeSkip) ulTimeout=\(snapUlTimeout) hostMB=\(hostMB) webTotalMB=\(webTotalMB) liveWV=\(liveWV) lockedLive=\(lockedLive)"
+        let webErrText = webErrEnabled ? "\(snapWebErr)" : "n/a"
+        return "fgSec=\(fgSec) wcCrash=\(snapWcCrash) memWarn=\(snapMemWarn) navFail=\(snapNavFail) webErr=\(webErrText) decodeSkip=\(snapDecodeSkip) ulTimeout=\(snapUlTimeout) hostMB=\(hostMB) webTotalMB=\(webTotalMB) liveWV=\(liveWV) lockedLive=\(lockedLive)"
     }
 }
 

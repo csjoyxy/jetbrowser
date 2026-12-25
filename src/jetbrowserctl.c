@@ -419,7 +419,7 @@ static void append_guard_log_line(const char *log_path, const char *msg) {
     int fd = open(resolved, O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return;
     struct stat st;
-    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size < (256 * 1024)) {
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size < (512 * 1024)) {
 #ifndef JB_TEST_BUILD
         if (st.st_uid != 501 && st.st_uid != 0) {
             close(fd);

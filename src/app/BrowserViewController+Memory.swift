@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 
 // MARK: - BrowserViewController + Memory & Lockdown Governance
 
+// JB_HOTFIX18_GATE_CORE_START
 enum LosslessTrimOutcome: Equatable {
     case skippedCooldown
     case noopLockedGuard
@@ -19,8 +20,40 @@ enum JBQueueStaleGate {
         case skipStaleGeneration
     }
 
+    enum LockdownRefreshDecision: Equatable {
+        case execute
+        case skipBackground
+        case skipStaleGeneration
+    }
+
     static func shouldExecuteLockdownRefresh(queuedGen: UInt64, currentGen: UInt64) -> Bool {
         queuedGen == currentGen
+    }
+
+    static func evaluateLockdownRefresh(
+        queuedGen: UInt64,
+        currentGen: UInt64,
+        inBackground: Bool
+    ) -> LockdownRefreshDecision {
+        if inBackground {
+            return .skipBackground
+        }
+        if queuedGen != currentGen {
+            return .skipStaleGeneration
+        }
+        return .execute
+    }
+
+    static func shouldBlockDehydrateForPopupOpener(
+        allowActive: Bool,
+        reason: String,
+        isPopupOpener: Bool
+    ) -> Bool {
+        guard !allowActive, isPopupOpener else { return false }
+        if reason == "manual" || reason.contains("terminated") {
+            return false
+        }
+        return true
     }
 
     static func evaluateForegroundJetsamApply(
@@ -71,6 +104,7 @@ enum JBQueueStaleGate {
         return .noopLockedGuard
     }
 }
+// JB_HOTFIX18_GATE_CORE_END
 
 extension BrowserViewController {
     private func storeLockdownRefreshGen(_ gen: UInt64) {
@@ -92,12 +126,26 @@ extension BrowserViewController {
         lockdownGenLock.unlock()
     }
 
-    private func takeLockdownStaleDropCount() -> Int {
+    private func recordLockdownBgDrop() {
         lockdownGenLock.lock()
-        let count = lockdownStaleDropCount
-        lockdownStaleDropCount = 0
+        lockdownBgDropCount += 1
         lockdownGenLock.unlock()
-        return count
+    }
+
+    private func takeLockdownDropCounts() -> (gen: Int, bg: Int) {
+        lockdownGenLock.lock()
+        let genCount = lockdownStaleDropCount
+        let bgCount = lockdownBgDropCount
+        lockdownStaleDropCount = 0
+        lockdownBgDropCount = 0
+        lockdownGenLock.unlock()
+        return (gen: genCount, bg: bgCount)
+    }
+
+    private func cancelPendingLockdownRefreshForBackground() {
+        lockdownRefreshGeneration &+= 1
+        storeLockdownRefreshGen(lockdownRefreshGeneration)
+        JBBridgeSetLockdownBackgroundFrozen(true)
     }
 
     func bumpFgApplyDispatchGen() -> UInt64 {
@@ -223,23 +271,61 @@ extension BrowserViewController {
             return
         }
 
+        if isInBackgroundFreeze {
+            lockdownRefreshGeneration &+= 1
+            storeLockdownRefreshGen(lockdownRefreshGeneration)
+            if forceRefresh {
+                JBBridgeInvalidateLockdownWhitelistCache()
+            }
+            recordLockdownBgDrop()
+            return
+        }
+
         lockdownRefreshGeneration &+= 1
         let gen = lockdownRefreshGeneration
         storeLockdownRefreshGen(gen)
         let policySnapshot = config.lockdownGlobalPolicy
 
         BrowserViewController.lockdownIOQueue.async { [weak self] in
-            guard let self = self,
-                  JBQueueStaleGate.shouldExecuteLockdownRefresh(
-                      queuedGen: gen,
-                      currentGen: self.snapshotLockdownRefreshGen()
-                  ) else {
-                self?.recordLockdownStaleDrop()
+            guard let self = self else { return }
+            let preDecision = JBQueueStaleGate.evaluateLockdownRefresh(
+                queuedGen: gen,
+                currentGen: self.snapshotLockdownRefreshGen(),
+                inBackground: self.snapshotBackgroundStateMirror().inBackground
+            )
+            switch preDecision {
+            case .execute:
+                break
+            case .skipBackground:
+                if forceRefresh {
+                    JBBridgeInvalidateLockdownWhitelistCache()
+                }
+                self.recordLockdownBgDrop()
+                return
+            case .skipStaleGeneration:
+                if forceRefresh {
+                    JBBridgeInvalidateLockdownWhitelistCache()
+                }
+                self.recordLockdownStaleDrop()
                 return
             }
             let sysEnabled = JBBridgeIsSystemLockdownModeEnabled()
             let bypassIgnored = JBBridgeIsLockdownBypassIgnored()
             let ldmStats = JBBridgeLoadLockdownWhitelistedDomainsWithOptions(forceRefresh)
+            let cancelled = (ldmStats["cancelled"] as? NSNumber)?.boolValue ?? false
+            let postBg = self.snapshotBackgroundStateMirror().inBackground
+            let postGen = self.snapshotLockdownRefreshGen()
+            if cancelled || postBg || postGen != gen {
+                if forceRefresh && !cancelled {
+                    JBBridgeInvalidateLockdownWhitelistCache()
+                }
+                if cancelled || postBg {
+                    self.recordLockdownBgDrop()
+                } else {
+                    self.recordLockdownStaleDrop()
+                }
+                return
+            }
             let syncedDomains = (ldmStats["domains"] as? [String]) ?? []
             let directDBs = (ldmStats["directDBs"] as? NSNumber)?.intValue ?? 0
             let stagedDBs = (ldmStats["stagedDBs"] as? NSNumber)?.intValue ?? 0
@@ -253,10 +339,10 @@ extension BrowserViewController {
             if !cacheHit {
                 UserDefaults.standard.set(cleanedSys.sorted(), forKey: BrowserViewController.cachedSystemLockdownDomainsKey)
             }
-            let dropGen = self.takeLockdownStaleDropCount()
+            let drops = self.takeLockdownDropCounts()
             JBLog(
                 "PROBE-LDM",
-                "cache=\(cacheHit ? "hit" : "miss") reason=\(reason) ageSec=\(ageSec) directDBs=\(directDBs) stagedDBs=\(stagedDBs) rootOnlyDBs=\(rootOnlyDBs) rootOnlyDomains=\(rootOnlyDomains) total=\(cleanedSys.count) ms=\(ldmMs) dropGen=\(dropGen)"
+                "cache=\(cacheHit ? "hit" : "miss") reason=\(reason) ageSec=\(ageSec) directDBs=\(directDBs) stagedDBs=\(stagedDBs) rootOnlyDBs=\(rootOnlyDBs) rootOnlyDomains=\(rootOnlyDomains) total=\(cleanedSys.count) ms=\(ldmMs) dropGen=\(drops.gen) dropBg=\(drops.bg)"
             )
 
             DispatchQueue.main.async { [weak self] in
@@ -485,7 +571,11 @@ extension BrowserViewController {
         if !allowActive && id == currentTab?.id {
             return false
         }
-        if !allowActive && reason != "manual" && popupOpenerTabIds.values.contains(id) {
+        if JBQueueStaleGate.shouldBlockDehydrateForPopupOpener(
+            allowActive: allowActive,
+            reason: reason,
+            isPopupOpener: popupOpenerTabIds.values.contains(id)
+        ) {
             return false
         }
         guard let idx = config.tabs.firstIndex(where: { $0.id == id }),
@@ -1939,6 +2029,7 @@ extension BrowserViewController {
         PrivacyLockManager.shared.handleDidEnterBackground()
         guard !isInBackgroundFreeze else { return }
         isInBackgroundFreeze = true
+        cancelPendingLockdownRefreshForBackground()
         _ = bumpFgApplyDispatchGen()
         let now = ProcessInfo.processInfo.systemUptime
         let isRapidBounce = (lastBgFreezeAt > 0 && (now - lastBgFreezeAt) < 0.8)
@@ -2027,7 +2118,8 @@ extension BrowserViewController {
             webTotalMB: bgSnap.webContentTotalMB,
             liveWV: bgSnap.liveWVCount,
             lockedLive: bgSnap.lockedLiveCount,
-            isRapidBounce: isRapidBounce
+            isRapidBounce: isRapidBounce,
+            webErrEnabled: config.effectiveLogLevel == .verbose
         ) {
             JBLog("HEALTH", healthLine)
         }
@@ -2060,6 +2152,7 @@ extension BrowserViewController {
 
     @objc private func handleWillEnterForeground() {
         isInBackgroundFreeze = false
+        JBBridgeSetLockdownBackgroundFrozen(false)
         lastForegroundTransitionUptime = ProcessInfo.processInfo.systemUptime
         JBLifecycleTracker.shared.markWillEnterForeground()
         JBHealthMetrics.shared.markForegroundEntered()
@@ -2080,6 +2173,7 @@ extension BrowserViewController {
     @objc private func handleDidBecomeActive() {
         PrivacyLockManager.shared.handleDidBecomeActive()
         isInBackgroundFreeze = false
+        JBBridgeSetLockdownBackgroundFrozen(false)
         restoreBgTerminatedActiveTabIfNeeded()
         reconcileAutoLowPowerMode()
         if hasOffscreenLiveLockedTabs(),

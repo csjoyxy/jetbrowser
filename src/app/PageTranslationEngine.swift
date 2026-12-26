@@ -1,6 +1,39 @@
 import Foundation
 import WebKit
 
+// JB_TRANSLATE_DIAG_CORE_START
+enum JBTranslateDiagFormatter {
+    private static func nonNegativeInt(_ value: Any?) -> Int {
+        if let n = value as? Int { return max(0, n) }
+        if let n = value as? NSNumber { return max(0, n.intValue) }
+        return 0
+    }
+
+    static func formatLine(host: String, isIncognito: Bool, payload: [String: Any]) -> String? {
+        guard let mode = payload["mode"] as? String,
+              mode == "bilingual" || mode == "replace" else {
+            return nil
+        }
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let logHost = isIncognito ? "<incognito>" : (trimmedHost.isEmpty ? "-" : trimmedHost)
+        let visited = nonNegativeInt(payload["visited"])
+        let skipProtect = nonNegativeInt(payload["skipProtect"])
+        let skipIframe = nonNegativeInt(payload["skipIframe"])
+        let xIframe = nonNegativeInt(payload["xIframe"])
+        let shadowHosts = nonNegativeInt(payload["shadowHosts"])
+        let closedCand = nonNegativeInt(payload["closedCand"])
+        let skipText = nonNegativeInt(payload["skipText"])
+        let ioObserved = nonNegativeInt(payload["ioObserved"])
+        let ioFired = nonNegativeInt(payload["ioFired"])
+        let enqueued = nonNegativeInt(payload["enqueued"])
+        let idMap = nonNegativeInt(payload["idMap"])
+        let idMapCap = nonNegativeInt(payload["idMapCap"]) > 0 ? 1 : 0
+        let rootNoTrans = nonNegativeInt(payload["rootNoTrans"]) > 0 ? 1 : 0
+        return "diag host=\(logHost) mode=\(mode) visited=\(visited) skipProtect=\(skipProtect) skipIframe=\(skipIframe) xIframe=\(xIframe) shadowHosts=\(shadowHosts) closedCand=\(closedCand) skipText=\(skipText) ioObserved=\(ioObserved) ioFired=\(ioFired) enqueued=\(enqueued) idMap=\(idMap) idMapCap=\(idMapCap) rootNoTrans=\(rootNoTrans)"
+    }
+}
+// JB_TRANSLATE_DIAG_CORE_END
+
 // MARK: - Native Ultra-Lightweight On-Demand Page Translation Engine (<15 KB, 0 MB Idle RAM)
 
 final class PageTranslationEngine {
@@ -470,6 +503,19 @@ window.__jbTranslateCtl.activate(\(modeLit), \(langLit), \(epoch));
                     }
                     onStateChanged()
                 }
+            }
+        } else if action == "diag" {
+            guard let epoch = body["epoch"] as? Int else { return }
+            let oid = ObjectIdentifier(webView)
+            stateLock.lock()
+            let curState = states[oid]
+            stateLock.unlock()
+            guard let st = curState, st.isActive, st.epoch == epoch else { return }
+            guard JBLogger.shared.currentLevel() == .verbose else { return }
+            let isIncognito = !webView.configuration.websiteDataStore.isPersistent
+            let host = JBURLHelper.hostKey(webView.url?.absoluteString)
+            if let line = JBTranslateDiagFormatter.formatLine(host: host, isIncognito: isIncognito, payload: body) {
+                JBLogVerbose("TRANSLATE", line)
             }
         }
     }
@@ -1116,6 +1162,31 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
   var hasMoreUnscanned = false;
   var scrollListenerBound = false;
 
+  var diag = {
+    visited: 0,
+    skipProtect: 0,
+    shadowHosts: 0,
+    closedCand: 0,
+    skipText: 0,
+    ioObserved: 0,
+    ioFired: 0,
+    enqueued: 0,
+    idMapCap: 0
+  };
+  var diagTimer = null;
+
+  function resetDiagCounters() {
+    diag.visited = 0;
+    diag.skipProtect = 0;
+    diag.shadowHosts = 0;
+    diag.closedCand = 0;
+    diag.skipText = 0;
+    diag.ioObserved = 0;
+    diag.ioFired = 0;
+    diag.enqueued = 0;
+    diag.idMapCap = 0;
+  }
+
   function wrapNodeRef(node) {
     return hasWeakRef ? new WeakRef(node) : node;
   }
@@ -1358,8 +1429,11 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
     for (var c = el.firstChild; c; c = c.nextSibling) {
       if (c.nodeType === 3 && c.nodeValue) {
         var trimmed = c.nodeValue.trim();
-        if (trimmed.length >= 2 && shouldTranslateText(trimmed, 'replace', false)) {
-          return true;
+        if (trimmed.length >= 2) {
+          if (shouldTranslateText(trimmed, 'replace', false)) {
+            return true;
+          }
+          diag.skipText++;
         }
       }
     }
@@ -1686,6 +1760,7 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
 
   function submitTranslationTask(trimmedText, task) {
     if (!active || !trimmedText) return;
+    diag.enqueued++;
     var cached = getPageCache(trimmedText);
     if (cached !== undefined) {
       applyTaskTranslation(task, cached);
@@ -1955,7 +2030,10 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
     var oid = nextId++;
     replaceElToId.set(el, oid);
     idMap.set(oid, wrapNodeRef(el));
-    if (io) io.observe(el);
+    if (io) {
+      io.observe(el);
+      diag.ioObserved++;
+    }
     return true;
   }
 
@@ -2000,9 +2078,13 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
     while (stack.length > 0 && observedCount < MAX_OBSERVE_PER_SCAN) {
       var el = stack.pop();
       if (!el || el.nodeType !== 1) continue;
+      diag.visited++;
       var tag = el.tagName;
       if (HARD_MEDIA_TAGS[tag]) continue;
-      if (isProtectedSelf(el)) continue;
+      if (isProtectedSelf(el)) {
+        diag.skipProtect++;
+        continue;
+      }
 
       var skipSubtree = !!REPLACE_SKIP_TAGS[tag];
       if (!observedReplaceEls.has(el)) {
@@ -2018,7 +2100,10 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
 
         if (!skipSubtree) {
           if (el.shadowRoot) {
+            diag.shadowHosts++;
             shouldObserve = true;
+          } else if (tag && tag.indexOf('-') !== -1 && el.childNodes && el.childNodes.length === 0) {
+            diag.closedCand++;
           }
           if (!shouldObserve && hasDirectTranslatableText(el)) {
             shouldObserve = true;
@@ -2030,6 +2115,7 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
             observedCount++;
           } else if (idMap.size >= MAX_ID_MAP_SIZE) {
             hitMapCap = true;
+            diag.idMapCap = 1;
             break;
           }
         }
@@ -2111,23 +2197,34 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
     var i = 0;
     for (; i < list.length && observedCount < MAX_OBSERVE_PER_SCAN; i++) {
       var raw = list[i];
+      diag.visited++;
       if (BILINGUAL_SKIP_TAGS[raw.tagName]) continue;
-      if (raw.closest && raw.closest(BILINGUAL_SKIP_CLOSEST)) continue;
+      if (raw.closest && raw.closest(BILINGUAL_SKIP_CLOSEST)) {
+        diag.skipProtect++;
+        continue;
+      }
       if (hasBlockCandidateDescendant(raw)) continue;
 
       var target = resolveLeafTarget(raw);
       if (!target || !target.isConnected) continue;
       if (target.hasAttribute('data-jb-tid') || target.hasAttribute('data-jb-translated')) continue;
-      if (target.closest && target.closest(BILINGUAL_SKIP_CLOSEST)) continue;
+      if (target.closest && target.closest(BILINGUAL_SKIP_CLOSEST)) {
+        diag.skipProtect++;
+        continue;
+      }
 
       var txt = extractCleanText(target);
       var isHeading = !!(target.tagName && target.tagName.charAt(0) === 'H');
-      if (!shouldTranslateText(txt, 'bilingual', isHeading)) continue;
+      if (!shouldTranslateText(txt, 'bilingual', isHeading)) {
+        diag.skipText++;
+        continue;
+      }
 
       if (idMap.size >= MAX_ID_MAP_SIZE) {
         pruneDetachedIds(true);
         if (idMap.size >= MAX_ID_MAP_SIZE) {
           hitMapCap = true;
+          diag.idMapCap = 1;
           break;
         }
       }
@@ -2135,7 +2232,10 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
       var tid = nextId++;
       target.setAttribute('data-jb-tid', String(tid));
       idMap.set(tid, wrapNodeRef(target));
-      if (io) io.observe(target);
+      if (io) {
+        io.observe(target);
+        diag.ioObserved++;
+      }
       observedCount++;
     }
 
@@ -2222,6 +2322,8 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
     if (rescanTimer) { clearTimeout(rescanTimer); rescanTimer = null; }
     if (scanContinueTimer) { clearTimeout(scanContinueTimer); scanContinueTimer = null; }
     if (scrollContinueTimer) { clearTimeout(scrollContinueTimer); scrollContinueTimer = null; }
+    if (diagTimer) { clearTimeout(diagTimer); diagTimer = null; }
+    resetDiagCounters();
     if (scrollListenerBound && window.removeEventListener) {
       window.removeEventListener('scroll', onScrollContinue);
       scrollListenerBound = false;
@@ -2299,6 +2401,8 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
   }
 
   function startEngine(mode, lang, epoch) {
+    if (diagTimer) { clearTimeout(diagTimer); diagTimer = null; }
+    resetDiagCounters();
     curMode = mode || 'bilingual';
     curLang = lang || 'zh-CN';
     curEpoch = epoch || 1;
@@ -2316,6 +2420,7 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
         if (!active) return;
         for (var i = 0; i < entries.length; i++) {
           if (entries[i].isIntersecting) {
+            diag.ioFired++;
             var target = entries[i].target;
             io.unobserve(target);
             if (curMode === 'replace') {
@@ -2382,6 +2487,42 @@ You are a fast, accurate webpage translator. Translate every "t" string in the i
       });
       mo.observe(document.body, { childList: true, subtree: true });
     }
+
+    var diagEpoch = curEpoch;
+    diagTimer = setTimeout(function() {
+      diagTimer = null;
+      if (!active || curEpoch !== diagEpoch) return;
+      if (!window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.jbTranslate) return;
+      var iframes = document.getElementsByTagName ? document.getElementsByTagName('iframe') : [];
+      var skipIframe = iframes.length || 0;
+      var xIframe = 0;
+      for (var f = 0; f < skipIframe; f++) {
+        try {
+          if (!iframes[f].contentDocument) xIframe++;
+        } catch (_) {
+          xIframe++;
+        }
+      }
+      var rootNoTrans = (isProtectedSelf(document.documentElement) || isProtectedSelf(document.body)) ? 1 : 0;
+      window.webkit.messageHandlers.jbTranslate.postMessage({
+        action: 'diag',
+        epoch: curEpoch,
+        mode: curMode,
+        visited: diag.visited,
+        skipProtect: diag.skipProtect,
+        skipIframe: skipIframe,
+        xIframe: xIframe,
+        shadowHosts: diag.shadowHosts,
+        closedCand: diag.closedCand,
+        skipText: diag.skipText,
+        ioObserved: diag.ioObserved,
+        ioFired: diag.ioFired,
+        enqueued: diag.enqueued,
+        idMap: idMap.size,
+        idMapCap: diag.idMapCap,
+        rootNoTrans: rootNoTrans
+      });
+    }, 900);
   }
 
   window.__jbTranslateCtl = {

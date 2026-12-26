@@ -4013,9 +4013,18 @@ final class BookmarkSyncEngine {
                         let mainCommitMs = Int(((ProcessInfo.processInfo.systemUptime - commitT0) * 1000.0).rounded())
                         let totalMainMs = snapMs + mainCommitMs
                         JBLog("SYNC", "merge_discarded_stale_revision mode=gist snapRev=\(snapshotRev) curRev=\(self.localMutationRevision) retry=\(retryCount)")
-                        JBLog(
-                            "PROBE-BM",
-                            "mode=gist nodes=\(self.store.nodes.count) bgMergeMs=0 bgSerMs=\(bgSerMs) mainApplyMs=\(mainCommitMs) writeMs=0 totalMainMs=\(totalMainMs) unchanged=false skippedStoreWrite=true skippedBaseWrite=true revConflict=true"
+                        BookmarkSyncEngine.logBookmarkProbe(
+                            mode: "gist",
+                            nodes: self.store.nodes.count,
+                            bgMergeMs: 0,
+                            bgSerMs: bgSerMs,
+                            mainApplyMs: mainCommitMs,
+                            writeMs: 0,
+                            totalMainMs: totalMainMs,
+                            unchanged: false,
+                            skippedStoreWrite: true,
+                            skippedBaseWrite: true,
+                            revConflict: true
                         )
                         done(.revisionConflictRetry(retryCount: retryCount))
                         return
@@ -4023,18 +4032,36 @@ final class BookmarkSyncEngine {
                         let mainCommitMs = Int(((ProcessInfo.processInfo.systemUptime - commitT0) * 1000.0).rounded())
                         let totalMainMs = snapMs + mainCommitMs
                         JBLog("SYNC", "merge_discarded_stale_revision mode=gist snapRev=\(snapshotRev) curRev=\(self.localMutationRevision) retry=\(retryCount) deferred=true")
-                        JBLog(
-                            "PROBE-BM",
-                            "mode=gist nodes=\(self.store.nodes.count) bgMergeMs=0 bgSerMs=\(bgSerMs) mainApplyMs=\(mainCommitMs) writeMs=0 totalMainMs=\(totalMainMs) unchanged=false skippedStoreWrite=true skippedBaseWrite=true revConflict=true"
+                        BookmarkSyncEngine.logBookmarkProbe(
+                            mode: "gist",
+                            nodes: self.store.nodes.count,
+                            bgMergeMs: 0,
+                            bgSerMs: bgSerMs,
+                            mainApplyMs: mainCommitMs,
+                            writeMs: 0,
+                            totalMainMs: totalMainMs,
+                            unchanged: false,
+                            skippedStoreWrite: true,
+                            skippedBaseWrite: true,
+                            revConflict: true
                         )
                         done(.revisionConflictDefer(retryCount: retryCount))
                         return
                     case .commit:
                         let mainCommitMs = Int(((ProcessInfo.processInfo.systemUptime - commitT0) * 1000.0).rounded())
                         let totalMainMs = snapMs + mainCommitMs
-                        JBLog(
-                            "PROBE-BM",
-                            "mode=gist nodes=\(self.store.nodes.count) bgMergeMs=0 bgSerMs=\(bgSerMs) mainApplyMs=\(mainCommitMs) writeMs=0 totalMainMs=\(totalMainMs) unchanged=false skippedStoreWrite=true skippedBaseWrite=false revConflict=false"
+                        BookmarkSyncEngine.logBookmarkProbe(
+                            mode: "gist",
+                            nodes: self.store.nodes.count,
+                            bgMergeMs: 0,
+                            bgSerMs: bgSerMs,
+                            mainApplyMs: mainCommitMs,
+                            writeMs: 0,
+                            totalMainMs: totalMainMs,
+                            unchanged: false,
+                            skippedStoreWrite: true,
+                            skippedBaseWrite: false,
+                            revConflict: false
                         )
                     }
 
@@ -4147,9 +4174,18 @@ final class BookmarkSyncEngine {
                                 let mainCommitTotalMs = Int(((ProcessInfo.processInfo.systemUptime - commitT0) * 1000.0).rounded())
                                 let totalMainMs = snapMs + mainCommitTotalMs
                                 JBLog("SYNC", "merge_discarded_stale_revision mode=gist snapRev=\(snapshotRev) curRev=\(self.localMutationRevision) retry=\(retryCount)")
-                                JBLog(
-                                    "PROBE-BM",
-                                    "mode=gist nodes=\(self.store.nodes.count) bgMergeMs=\(plan.bgMergeMs) bgSerMs=\(plan.bgSerializeMs) mainApplyMs=\(mainCommitTotalMs) writeMs=0 totalMainMs=\(totalMainMs) unchanged=false skippedStoreWrite=true skippedBaseWrite=true revConflict=true"
+                                BookmarkSyncEngine.logBookmarkProbe(
+                                    mode: "gist",
+                                    nodes: self.store.nodes.count,
+                                    bgMergeMs: plan.bgMergeMs,
+                                    bgSerMs: plan.bgSerializeMs,
+                                    mainApplyMs: mainCommitTotalMs,
+                                    writeMs: 0,
+                                    totalMainMs: totalMainMs,
+                                    unchanged: false,
+                                    skippedStoreWrite: true,
+                                    skippedBaseWrite: true,
+                                    revConflict: true
                                 )
                                 done(.revisionConflictRetry(retryCount: retryCount))
                                 return
@@ -4157,9 +4193,18 @@ final class BookmarkSyncEngine {
                                 let mainCommitTotalMs = Int(((ProcessInfo.processInfo.systemUptime - commitT0) * 1000.0).rounded())
                                 let totalMainMs = snapMs + mainCommitTotalMs
                                 JBLog("SYNC", "merge_discarded_stale_revision mode=gist snapRev=\(snapshotRev) curRev=\(self.localMutationRevision) retry=\(retryCount) deferred=true")
-                                JBLog(
-                                    "PROBE-BM",
-                                    "mode=gist nodes=\(self.store.nodes.count) bgMergeMs=\(plan.bgMergeMs) bgSerMs=\(plan.bgSerializeMs) mainApplyMs=\(mainCommitTotalMs) writeMs=0 totalMainMs=\(totalMainMs) unchanged=false skippedStoreWrite=true skippedBaseWrite=true revConflict=true"
+                                BookmarkSyncEngine.logBookmarkProbe(
+                                    mode: "gist",
+                                    nodes: self.store.nodes.count,
+                                    bgMergeMs: plan.bgMergeMs,
+                                    bgSerMs: plan.bgSerializeMs,
+                                    mainApplyMs: mainCommitTotalMs,
+                                    writeMs: 0,
+                                    totalMainMs: totalMainMs,
+                                    unchanged: false,
+                                    skippedStoreWrite: true,
+                                    skippedBaseWrite: true,
+                                    revConflict: true
                                 )
                                 done(.revisionConflictDefer(retryCount: retryCount))
                                 return
@@ -4186,9 +4231,18 @@ final class BookmarkSyncEngine {
                                 let mainApplyMs = max(0, mainCommitTotalMs - writeMs)
                                 let totalMainMs = snapMs + mainCommitTotalMs
                                 let unchanged = (!plan.storeChanged && plan.remoteUnchanged)
-                                JBLog(
-                                    "PROBE-BM",
-                                    "mode=gist nodes=\(self.store.nodes.count) bgMergeMs=\(plan.bgMergeMs) bgSerMs=\(plan.bgSerializeMs) mainApplyMs=\(mainApplyMs) writeMs=\(writeMs) totalMainMs=\(totalMainMs) unchanged=\(unchanged) skippedStoreWrite=\(!applyStore) skippedBaseWrite=\(!writeBase) revConflict=false"
+                                BookmarkSyncEngine.logBookmarkProbe(
+                                    mode: "gist",
+                                    nodes: self.store.nodes.count,
+                                    bgMergeMs: plan.bgMergeMs,
+                                    bgSerMs: plan.bgSerializeMs,
+                                    mainApplyMs: mainApplyMs,
+                                    writeMs: writeMs,
+                                    totalMainMs: totalMainMs,
+                                    unchanged: unchanged,
+                                    skippedStoreWrite: !applyStore,
+                                    skippedBaseWrite: !writeBase,
+                                    revConflict: false
                                 )
 
                                 if !pushRemote {
@@ -4347,9 +4401,18 @@ final class BookmarkSyncEngine {
                                 let mainCommitTotalMs = Int(((ProcessInfo.processInfo.systemUptime - commitT0) * 1000.0).rounded())
                                 let totalMainMs = snapMs + mainCommitTotalMs
                                 JBLog("SYNC", "merge_discarded_stale_revision mode=repo snapRev=\(snapshotRev) curRev=\(self.localMutationRevision) retry=\(retryCount)")
-                                JBLog(
-                                    "PROBE-BM",
-                                    "mode=repo nodes=\(self.store.nodes.count) bgMergeMs=\(plan.bgMergeMs) bgSerMs=\(plan.bgSerializeMs) mainApplyMs=\(mainCommitTotalMs) writeMs=0 totalMainMs=\(totalMainMs) unchanged=false skippedStoreWrite=true skippedBaseWrite=true revConflict=true"
+                                BookmarkSyncEngine.logBookmarkProbe(
+                                    mode: "repo",
+                                    nodes: self.store.nodes.count,
+                                    bgMergeMs: plan.bgMergeMs,
+                                    bgSerMs: plan.bgSerializeMs,
+                                    mainApplyMs: mainCommitTotalMs,
+                                    writeMs: 0,
+                                    totalMainMs: totalMainMs,
+                                    unchanged: false,
+                                    skippedStoreWrite: true,
+                                    skippedBaseWrite: true,
+                                    revConflict: true
                                 )
                                 done(.revisionConflictRetry(retryCount: retryCount))
                                 return
@@ -4357,9 +4420,18 @@ final class BookmarkSyncEngine {
                                 let mainCommitTotalMs = Int(((ProcessInfo.processInfo.systemUptime - commitT0) * 1000.0).rounded())
                                 let totalMainMs = snapMs + mainCommitTotalMs
                                 JBLog("SYNC", "merge_discarded_stale_revision mode=repo snapRev=\(snapshotRev) curRev=\(self.localMutationRevision) retry=\(retryCount) deferred=true")
-                                JBLog(
-                                    "PROBE-BM",
-                                    "mode=repo nodes=\(self.store.nodes.count) bgMergeMs=\(plan.bgMergeMs) bgSerMs=\(plan.bgSerializeMs) mainApplyMs=\(mainCommitTotalMs) writeMs=0 totalMainMs=\(totalMainMs) unchanged=false skippedStoreWrite=true skippedBaseWrite=true revConflict=true"
+                                BookmarkSyncEngine.logBookmarkProbe(
+                                    mode: "repo",
+                                    nodes: self.store.nodes.count,
+                                    bgMergeMs: plan.bgMergeMs,
+                                    bgSerMs: plan.bgSerializeMs,
+                                    mainApplyMs: mainCommitTotalMs,
+                                    writeMs: 0,
+                                    totalMainMs: totalMainMs,
+                                    unchanged: false,
+                                    skippedStoreWrite: true,
+                                    skippedBaseWrite: true,
+                                    revConflict: true
                                 )
                                 done(.revisionConflictDefer(retryCount: retryCount))
                                 return
@@ -4384,9 +4456,18 @@ final class BookmarkSyncEngine {
                                 let mainApplyMs = max(0, mainCommitTotalMs - writeMs)
                                 let totalMainMs = snapMs + mainCommitTotalMs
                                 let unchanged = (!plan.storeChanged && plan.remoteUnchanged)
-                                JBLog(
-                                    "PROBE-BM",
-                                    "mode=repo nodes=\(self.store.nodes.count) bgMergeMs=\(plan.bgMergeMs) bgSerMs=\(plan.bgSerializeMs) mainApplyMs=\(mainApplyMs) writeMs=\(writeMs) totalMainMs=\(totalMainMs) unchanged=\(unchanged) skippedStoreWrite=\(!applyStore) skippedBaseWrite=\(!writeBase) revConflict=false"
+                                BookmarkSyncEngine.logBookmarkProbe(
+                                    mode: "repo",
+                                    nodes: self.store.nodes.count,
+                                    bgMergeMs: plan.bgMergeMs,
+                                    bgSerMs: plan.bgSerializeMs,
+                                    mainApplyMs: mainApplyMs,
+                                    writeMs: writeMs,
+                                    totalMainMs: totalMainMs,
+                                    unchanged: unchanged,
+                                    skippedStoreWrite: !applyStore,
+                                    skippedBaseWrite: !writeBase,
+                                    revConflict: false
                                 )
 
                                 if !pushRemote {
@@ -4442,5 +4523,31 @@ final class BookmarkSyncEngine {
                 }
             }
         }.resume()
+    }
+
+    private static func logBookmarkProbe(
+        mode: String,
+        nodes: Int,
+        bgMergeMs: Int,
+        bgSerMs: Int,
+        mainApplyMs: Int,
+        writeMs: Int,
+        totalMainMs: Int,
+        unchanged: Bool,
+        skippedStoreWrite: Bool,
+        skippedBaseWrite: Bool,
+        revConflict: Bool
+    ) {
+        let msg = "mode=\(mode) nodes=\(nodes) bgMergeMs=\(bgMergeMs) bgSerMs=\(bgSerMs) mainApplyMs=\(mainApplyMs) writeMs=\(writeMs) totalMainMs=\(totalMainMs) unchanged=\(unchanged) skippedStoreWrite=\(skippedStoreWrite) skippedBaseWrite=\(skippedBaseWrite) revConflict=\(revConflict)"
+        if JBProbeLogPolicy.shouldLogBookmarkProbeAtStandard(
+            revConflict: revConflict,
+            totalMainMs: totalMainMs,
+            bgMergeMs: bgMergeMs,
+            bgSerMs: bgSerMs
+        ) {
+            JBLog("PROBE-BM", msg)
+        } else {
+            JBLogVerbose("PROBE-BM", msg)
+        }
     }
 }

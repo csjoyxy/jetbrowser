@@ -146,6 +146,10 @@ struct UniversalLinkNavContext: Equatable {
 enum UniversalLinkPolicyEngine {
     static let defaultAutoCustomSchemeSuppressSeconds: Double = 10.0
     static let recentUserLinkRedirectWindowSeconds: Double = 4.0
+    /// Calibrated from Builds 81-84 [PROBE-UL] (probes=21, hits=0, misses=21, timeouts=5/23.8%,
+    /// warm replies 15/21 <= 47ms, 1 cold miss=234ms, maxMs=316ms under 300ms cap).
+    /// Reduced 300ms -> 200ms to cut stalled-swcd tap freeze by 33% while keeping >4x headroom over warm replies.
+    static let probeTimeoutMs: Int = 200
 
     static func effectivePolicy(
         global: UniversalLinkPolicy,

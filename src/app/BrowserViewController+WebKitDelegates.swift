@@ -624,7 +624,7 @@ extension BrowserViewController:
                         }
                     }
 
-                    JBBridgeProbeUniversalLinkApp(url, 300) { [weak self, weak webView] matched, appName, bundleId, detail in
+                    JBBridgeProbeUniversalLinkApp(url, UniversalLinkPolicyEngine.probeTimeoutMs) { [weak self, weak webView] matched, appName, bundleId, detail in
                         guard !cancelled, let self = self, let webView = webView else {
                             guardDecision.invoke(.cancel)
                             return
@@ -649,9 +649,7 @@ extension BrowserViewController:
                                 self.ulProbeCounters.spiUnavailHit += 1
                             }
                         }
-                        if self.ulProbeCounters.probes >= 20 {
-                            self.flushUniversalLinkProbeSummaryIfNeeded()
-                        }
+                        self.flushUniversalLinkProbeSummaryIfNeeded(isBackground: false)
                         if !matched {
                             self.pendingAppLinkPromptCancelByTabId.removeValue(forKey: promptKey)
                             JBLogVerbose("APPLINK", "probe_miss detail=\(detail) spi=\(spiHint) ms=\(probeMs) host=\(logHost)")

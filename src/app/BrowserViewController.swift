@@ -496,6 +496,7 @@ final class BrowserViewController: UIViewController,
     var mirroredLockdownRefreshGen: UInt64 = 0
     var lockdownStaleDropCount: Int = 0
     var lockdownBgDropCount: Int = 0
+    var lockdownSuppressedCacheHits: Int = 0
     var lockdownWhitelistedDomains: Set<String> = []
     var lastLoggedLockdownSignature: String? = nil
     var lastUserTouchTime: TimeInterval = 0
@@ -527,6 +528,7 @@ final class BrowserViewController: UIViewController,
     }
     let fgJetsamProbeLock = NSLock()
     var fgJetsamProbeCounters = FgJetsamProbeCounters()
+    var lastJetsamProbeStandardFlushUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     struct ULProbeCounters {
         var probes: Int = 0
         var hits: Int = 0
@@ -538,6 +540,7 @@ final class BrowserViewController: UIViewController,
         var maxMs: Int = 0
     }
     var ulProbeCounters = ULProbeCounters()
+    var lastULProbeStandardFlushUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     var bgEpochCounter: UInt = 1 {
         didSet { syncBackgroundStateMirror() }
     }
@@ -551,6 +554,7 @@ final class BrowserViewController: UIViewController,
     var diagHintShownHosts: Set<String> = []
     var lastDidFinishJetsamApplyAt: TimeInterval = 0
     var lastForegroundJetsamApplyAt: TimeInterval = 0
+    var lastIdleJetsamTickUptime: TimeInterval = 0
     var lastForegroundJetsamPIDSpecs: [String] = []
     var lastAutoTrimAt: TimeInterval = 0
     var lastDeepTrimAt: TimeInterval = 0

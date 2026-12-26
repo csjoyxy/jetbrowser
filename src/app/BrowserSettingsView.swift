@@ -141,10 +141,18 @@ final class BrowserSettingsBridgeModel: ObservableObject {
                 let reason = (ldmStats["reason"] as? String) ?? "unknown"
                 let ageSec = (ldmStats["ageSec"] as? NSNumber)?.intValue ?? 0
                 let cleaned = Set(syncedDomains.map { $0.lowercased() }.filter { !$0.isEmpty })
-                JBLog(
-                    "PROBE-LDM",
-                    "source=settings cache=\(cacheHit ? "hit" : "miss") reason=\(reason) ageSec=\(ageSec) directDBs=\(directDBs) stagedDBs=\(stagedDBs) rootOnlyDBs=\(rootOnlyDBs) rootOnlyDomains=\(rootOnlyDomains) total=\(cleaned.count) ms=\(ldmMs)"
-                )
+                let ldmLine = "source=settings cache=\(cacheHit ? "hit" : "miss") reason=\(reason) ageSec=\(ageSec) directDBs=\(directDBs) stagedDBs=\(stagedDBs) rootOnlyDBs=\(rootOnlyDBs) rootOnlyDomains=\(rootOnlyDomains) total=\(cleaned.count) ms=\(ldmMs)"
+                if JBProbeLogPolicy.shouldLogLockdownProbeAtStandard(
+                    cacheHit: cacheHit,
+                    ms: ldmMs,
+                    rootOnlyDBs: rootOnlyDBs,
+                    dropGen: 0,
+                    dropBg: 0
+                ) {
+                    JBLog("PROBE-LDM", ldmLine)
+                } else {
+                    JBLogVerbose("PROBE-LDM", ldmLine)
+                }
                 loadedSys = cleaned
             } else {
                 loadedSys = nil

@@ -106,6 +106,118 @@ enum JBQueueStaleGate {
 }
 // JB_HOTFIX18_GATE_CORE_END
 
+// JB_STEP3A_GATE_CORE_START
+enum JBIdleJetsamCadenceGate {
+    static let intervalSec: TimeInterval = 180.0
+    static let timerToleranceLeewaySec: TimeInterval = 15.0
+
+    static func shouldRunIdleTick(
+        nowUptime: TimeInterval,
+        lastIdleTickUptime: TimeInterval,
+        intervalSec: TimeInterval = JBIdleJetsamCadenceGate.intervalSec,
+        toleranceLeewaySec: TimeInterval = JBIdleJetsamCadenceGate.timerToleranceLeewaySec
+    ) -> Bool {
+        if lastIdleTickUptime <= 0 {
+            return true
+        }
+        let elapsed = nowUptime - lastIdleTickUptime
+        if elapsed < 0 {
+            // 防御性兜底：单调时钟异常回绕/重置时放行一次，永不永久锁死
+            return true
+        }
+        let minEffective = max(0, intervalSec - max(0, toleranceLeewaySec))
+        return elapsed >= minEffective
+    }
+}
+
+enum JBProbeLogPolicy {
+    static let ldmSlowThresholdMs: Int = 500
+    static let bmSlowMainThresholdMs: Int = 50
+    static let bmSlowBgMergeThresholdMs: Int = 5000
+    static let bmSlowBgSerThresholdMs: Int = 3000
+    static let jetsamStandardBatchThreshold: Int = 60
+    static let jetsamStandardIntervalSec: TimeInterval = 900.0
+    static let jetsamStandardIdleRanFlushThreshold: Int = 2
+    static let ulStandardBatchThreshold: Int = 20
+    static let ulStandardIntervalSec: TimeInterval = 1800.0
+
+    static func shouldLogLockdownProbeAtStandard(
+        cacheHit: Bool,
+        ms: Int,
+        rootOnlyDBs: Int,
+        dropGen: Int,
+        dropBg: Int
+    ) -> Bool {
+        !cacheHit
+            || ms >= ldmSlowThresholdMs
+            || rootOnlyDBs > 0
+            || dropGen > 0
+            || dropBg > 0
+    }
+
+    static func shouldLogBookmarkProbeAtStandard(
+        revConflict: Bool,
+        totalMainMs: Int,
+        bgMergeMs: Int,
+        bgSerMs: Int
+    ) -> Bool {
+        revConflict
+            || totalMainMs >= bmSlowMainThresholdMs
+            || bgMergeMs >= bmSlowBgMergeThresholdMs
+            || bgSerMs >= bmSlowBgSerThresholdMs
+    }
+
+    static func shouldFlushJetsamProbeAtStandard(
+        totalSinceFlush: Int,
+        idleHit: Int,
+        idleRan: Int,
+        dropGen: Int,
+        dropBg: Int,
+        isBackgroundFlush: Bool,
+        elapsedSinceLastStandardFlushSec: TimeInterval
+    ) -> Bool {
+        guard totalSinceFlush > 0 else { return false }
+        if idleHit > 0 || dropGen > 0 || dropBg > 0 {
+            return true
+        }
+        if totalSinceFlush >= jetsamStandardBatchThreshold {
+            return true
+        }
+        if isBackgroundFlush {
+            if idleRan >= jetsamStandardIdleRanFlushThreshold {
+                return true
+            }
+            if elapsedSinceLastStandardFlushSec < 0 || elapsedSinceLastStandardFlushSec >= jetsamStandardIntervalSec {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func shouldFlushUniversalLinkProbeAtStandard(
+        probes: Int,
+        timeouts: Int,
+        spiFalseHit: Int,
+        spiUnavailHit: Int,
+        isBackgroundFlush: Bool,
+        elapsedSinceLastStandardFlushSec: TimeInterval
+    ) -> Bool {
+        guard probes > 0 else { return false }
+        if timeouts > 0 || spiFalseHit > 0 || spiUnavailHit > 0 {
+            return true
+        }
+        if probes >= ulStandardBatchThreshold {
+            return true
+        }
+        if isBackgroundFlush
+            && (elapsedSinceLastStandardFlushSec < 0 || elapsedSinceLastStandardFlushSec >= ulStandardIntervalSec) {
+            return true
+        }
+        return false
+    }
+}
+// JB_STEP3A_GATE_CORE_END
+
 extension BrowserViewController {
     private func storeLockdownRefreshGen(_ gen: UInt64) {
         lockdownGenLock.lock()
@@ -132,14 +244,33 @@ extension BrowserViewController {
         lockdownGenLock.unlock()
     }
 
-    private func takeLockdownDropCounts() -> (gen: Int, bg: Int) {
+    private func consumeLockdownProbeCounters(
+        cacheHit: Bool,
+        ms: Int,
+        rootOnlyDBs: Int
+    ) -> (emitStandard: Bool, gen: Int, bg: Int, supHits: Int) {
         lockdownGenLock.lock()
-        let genCount = lockdownStaleDropCount
-        let bgCount = lockdownBgDropCount
-        lockdownStaleDropCount = 0
-        lockdownBgDropCount = 0
-        lockdownGenLock.unlock()
-        return (gen: genCount, bg: bgCount)
+        let curGen = lockdownStaleDropCount
+        let curBg = lockdownBgDropCount
+        let emitStd = JBProbeLogPolicy.shouldLogLockdownProbeAtStandard(
+            cacheHit: cacheHit,
+            ms: ms,
+            rootOnlyDBs: rootOnlyDBs,
+            dropGen: curGen,
+            dropBg: curBg
+        )
+        if emitStd {
+            let sup = lockdownSuppressedCacheHits
+            lockdownStaleDropCount = 0
+            lockdownBgDropCount = 0
+            lockdownSuppressedCacheHits = 0
+            lockdownGenLock.unlock()
+            return (true, curGen, curBg, sup)
+        } else {
+            lockdownSuppressedCacheHits += 1
+            lockdownGenLock.unlock()
+            return (false, 0, 0, 0)
+        }
     }
 
     private func cancelPendingLockdownRefreshForBackground() {
@@ -165,6 +296,7 @@ extension BrowserViewController {
 
     private func recordFgJetsamProbeDrop(background: Bool) {
         var snapshotToFlush: FgJetsamProbeCounters? = nil
+        let nowUptime = ProcessInfo.processInfo.systemUptime
         fgJetsamProbeLock.lock()
         if background {
             fgJetsamProbeCounters.dropBg += 1
@@ -172,9 +304,19 @@ extension BrowserViewController {
             fgJetsamProbeCounters.dropGen += 1
         }
         fgJetsamProbeCounters.totalSinceFlush += 1
-        if fgJetsamProbeCounters.totalSinceFlush >= 20 {
+        let elapsed = nowUptime - lastJetsamProbeStandardFlushUptime
+        if JBProbeLogPolicy.shouldFlushJetsamProbeAtStandard(
+            totalSinceFlush: fgJetsamProbeCounters.totalSinceFlush,
+            idleHit: fgJetsamProbeCounters.idleHit,
+            idleRan: fgJetsamProbeCounters.idleRan,
+            dropGen: fgJetsamProbeCounters.dropGen,
+            dropBg: fgJetsamProbeCounters.dropBg,
+            isBackgroundFlush: false,
+            elapsedSinceLastStandardFlushSec: elapsed
+        ) {
             snapshotToFlush = fgJetsamProbeCounters
             fgJetsamProbeCounters = FgJetsamProbeCounters()
+            lastJetsamProbeStandardFlushUptime = nowUptime
         }
         fgJetsamProbeLock.unlock()
         if let s = snapshotToFlush {
@@ -184,6 +326,7 @@ extension BrowserViewController {
 
     private func recordFgJetsamProbeExecution(reason: String, bandChanged: Bool) {
         var snapshotToFlush: FgJetsamProbeCounters? = nil
+        let nowUptime = ProcessInfo.processInfo.systemUptime
         fgJetsamProbeLock.lock()
         switch reason {
         case "wave_1of1":
@@ -206,9 +349,19 @@ extension BrowserViewController {
             if bandChanged { fgJetsamProbeCounters.otherHit += 1 }
         }
         fgJetsamProbeCounters.totalSinceFlush += 1
-        if fgJetsamProbeCounters.totalSinceFlush >= 20 {
+        let elapsed = nowUptime - lastJetsamProbeStandardFlushUptime
+        if JBProbeLogPolicy.shouldFlushJetsamProbeAtStandard(
+            totalSinceFlush: fgJetsamProbeCounters.totalSinceFlush,
+            idleHit: fgJetsamProbeCounters.idleHit,
+            idleRan: fgJetsamProbeCounters.idleRan,
+            dropGen: fgJetsamProbeCounters.dropGen,
+            dropBg: fgJetsamProbeCounters.dropBg,
+            isBackgroundFlush: false,
+            elapsedSinceLastStandardFlushSec: elapsed
+        ) {
             snapshotToFlush = fgJetsamProbeCounters
             fgJetsamProbeCounters = FgJetsamProbeCounters()
+            lastJetsamProbeStandardFlushUptime = nowUptime
         }
         fgJetsamProbeLock.unlock()
         if let s = snapshotToFlush {
@@ -216,35 +369,68 @@ extension BrowserViewController {
         }
     }
 
-    func flushFgJetsamProbeSummaryIfNeeded(force: Bool = false) {
-        var snapshotToFlush: FgJetsamProbeCounters? = nil
+    func flushFgJetsamProbeSummaryIfNeeded(isBackground: Bool = false) {
+        var standardSnapshot: FgJetsamProbeCounters? = nil
+        var verboseAccSnapshot: FgJetsamProbeCounters? = nil
+        let nowUptime = ProcessInfo.processInfo.systemUptime
         fgJetsamProbeLock.lock()
-        if fgJetsamProbeCounters.totalSinceFlush > 0 && (force || fgJetsamProbeCounters.totalSinceFlush >= 20) {
-            snapshotToFlush = fgJetsamProbeCounters
-            fgJetsamProbeCounters = FgJetsamProbeCounters()
+        if fgJetsamProbeCounters.totalSinceFlush > 0 {
+            let elapsed = nowUptime - lastJetsamProbeStandardFlushUptime
+            if JBProbeLogPolicy.shouldFlushJetsamProbeAtStandard(
+                totalSinceFlush: fgJetsamProbeCounters.totalSinceFlush,
+                idleHit: fgJetsamProbeCounters.idleHit,
+                idleRan: fgJetsamProbeCounters.idleRan,
+                dropGen: fgJetsamProbeCounters.dropGen,
+                dropBg: fgJetsamProbeCounters.dropBg,
+                isBackgroundFlush: isBackground,
+                elapsedSinceLastStandardFlushSec: elapsed
+            ) {
+                standardSnapshot = fgJetsamProbeCounters
+                fgJetsamProbeCounters = FgJetsamProbeCounters()
+                lastJetsamProbeStandardFlushUptime = nowUptime
+            } else if isBackground {
+                verboseAccSnapshot = fgJetsamProbeCounters
+            }
         }
         fgJetsamProbeLock.unlock()
-        if let s = snapshotToFlush {
-            logFgJetsamProbeSummary(s)
+        if let s = standardSnapshot {
+            logFgJetsamProbeSummary(s, verboseAccumulated: false)
+        } else if let s = verboseAccSnapshot {
+            logFgJetsamProbeSummary(s, verboseAccumulated: true)
         }
     }
 
-    private func logFgJetsamProbeSummary(_ s: FgJetsamProbeCounters) {
-        JBLog(
-            "PROBE-JETSAM",
-            "w1of1=\(s.w1of1Hit)/\(s.w1of1Ran) w1=\(s.w1Hit)/\(s.w1Ran) w2=\(s.w2Hit)/\(s.w2Ran) w3=\(s.w3Hit)/\(s.w3Ran) idle=\(s.idleHit)/\(s.idleRan) dropGen=\(s.dropGen) dropBg=\(s.dropBg)"
-        )
+    private func logFgJetsamProbeSummary(_ s: FgJetsamProbeCounters, verboseAccumulated: Bool = false) {
+        let line = "w1of1=\(s.w1of1Hit)/\(s.w1of1Ran) w1=\(s.w1Hit)/\(s.w1Ran) w2=\(s.w2Hit)/\(s.w2Ran) w3=\(s.w3Hit)/\(s.w3Ran) idle=\(s.idleHit)/\(s.idleRan) dropGen=\(s.dropGen) dropBg=\(s.dropBg)"
+        if verboseAccumulated {
+            JBLogVerbose("PROBE-JETSAM", "acc \(line)")
+        } else {
+            JBLog("PROBE-JETSAM", line)
+        }
     }
 
-    func flushUniversalLinkProbeSummaryIfNeeded() {
+    func flushUniversalLinkProbeSummaryIfNeeded(isBackground: Bool = false) {
         let c = ulProbeCounters
         guard c.probes > 0 else { return }
-        ulProbeCounters = ULProbeCounters()
-        let avgMs = c.probes > 0 ? (c.sumMs / c.probes) : 0
-        JBLog(
-            "PROBE-UL",
-            "probes=\(c.probes) hits=\(c.hits) misses=\(c.misses) timeouts=\(c.timeouts) spiFalseHit=\(c.spiFalseHit) spiUnavailHit=\(c.spiUnavailHit) avgMs=\(avgMs) maxMs=\(c.maxMs)"
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let elapsed = nowUptime - lastULProbeStandardFlushUptime
+        let shouldEmitStandard = JBProbeLogPolicy.shouldFlushUniversalLinkProbeAtStandard(
+            probes: c.probes,
+            timeouts: c.timeouts,
+            spiFalseHit: c.spiFalseHit,
+            spiUnavailHit: c.spiUnavailHit,
+            isBackgroundFlush: isBackground,
+            elapsedSinceLastStandardFlushSec: elapsed
         )
+        let avgMs = c.probes > 0 ? (c.sumMs / c.probes) : 0
+        let body = "probes=\(c.probes) hits=\(c.hits) misses=\(c.misses) timeouts=\(c.timeouts) spiFalseHit=\(c.spiFalseHit) spiUnavailHit=\(c.spiUnavailHit) avgMs=\(avgMs) maxMs=\(c.maxMs)"
+        if shouldEmitStandard {
+            ulProbeCounters = ULProbeCounters()
+            lastULProbeStandardFlushUptime = nowUptime
+            JBLog("PROBE-UL", body)
+        } else if isBackground {
+            JBLogVerbose("PROBE-UL", "acc \(body)")
+        }
     }
     private func rebuildMergedLockdownDomains() {
         var merged = cachedSystemLockdownDomains
@@ -339,11 +525,22 @@ extension BrowserViewController {
             if !cacheHit {
                 UserDefaults.standard.set(cleanedSys.sorted(), forKey: BrowserViewController.cachedSystemLockdownDomainsKey)
             }
-            let drops = self.takeLockdownDropCounts()
-            JBLog(
-                "PROBE-LDM",
-                "cache=\(cacheHit ? "hit" : "miss") reason=\(reason) ageSec=\(ageSec) directDBs=\(directDBs) stagedDBs=\(stagedDBs) rootOnlyDBs=\(rootOnlyDBs) rootOnlyDomains=\(rootOnlyDomains) total=\(cleanedSys.count) ms=\(ldmMs) dropGen=\(drops.gen) dropBg=\(drops.bg)"
+            let ldmRes = self.consumeLockdownProbeCounters(
+                cacheHit: cacheHit,
+                ms: ldmMs,
+                rootOnlyDBs: rootOnlyDBs
             )
+            if ldmRes.emitStandard {
+                JBLog(
+                    "PROBE-LDM",
+                    "cache=\(cacheHit ? "hit" : "miss") reason=\(reason) ageSec=\(ageSec) directDBs=\(directDBs) stagedDBs=\(stagedDBs) rootOnlyDBs=\(rootOnlyDBs) rootOnlyDomains=\(rootOnlyDomains) total=\(cleanedSys.count) ms=\(ldmMs) dropGen=\(ldmRes.gen) dropBg=\(ldmRes.bg) supHits=\(ldmRes.supHits)"
+                )
+            } else {
+                JBLogVerbose(
+                    "PROBE-LDM",
+                    "cache=\(cacheHit ? "hit" : "miss") reason=\(reason) ageSec=\(ageSec) directDBs=\(directDBs) stagedDBs=\(stagedDBs) rootOnlyDBs=\(rootOnlyDBs) rootOnlyDomains=\(rootOnlyDomains) total=\(cleanedSys.count) ms=\(ldmMs) dropGen=0 dropBg=0"
+                )
+            }
 
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, self.lockdownRefreshGeneration == gen else { return }
@@ -744,6 +941,7 @@ extension BrowserViewController {
 
     func startForegroundIdleTimer() {
         idleDehydrateTimer?.invalidate()
+        lastIdleJetsamTickUptime = ProcessInfo.processInfo.systemUptime
         let t = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
             self?.checkIdleTabsForDehydration()
         }
@@ -782,7 +980,15 @@ extension BrowserViewController {
         if UIApplication.shared.applicationState == .active && !webViews.isEmpty {
             defer {
                 if hasOffscreenLiveLockedTabs() {
-                    runForegroundJetsamApply(reason: "idle_tick")
+                    let nowUptime = ProcessInfo.processInfo.systemUptime
+                    if JBIdleJetsamCadenceGate.shouldRunIdleTick(
+                        nowUptime: nowUptime,
+                        lastIdleTickUptime: lastIdleJetsamTickUptime
+                    ) {
+                        if runForegroundJetsamApply(reason: "idle_tick") {
+                            lastIdleJetsamTickUptime = nowUptime
+                        }
+                    }
                 }
             }
             let softCap = max(450, config.maxWebContentMB)
@@ -977,24 +1183,25 @@ extension BrowserViewController {
         return false
     }
 
-    private func runForegroundJetsamApply(reason: String) {
+    @discardableResult
+    private func runForegroundJetsamApply(reason: String) -> Bool {
         let globalGuard = config.jetsamBgGuardEnabled
         let hasLocked = hasLiveBackgroundLockedTabs()
         guard UIApplication.shared.applicationState != .background,
               globalGuard || hasLocked else {
-            return
+            return false
         }
         let band = config.targetJetsamBand
         let maxMB = config.maxWebContentMB
         let specs = collectActivePIDSpecs(includeCurrentTab: globalGuard)
-        guard !specs.isEmpty else { return }
+        guard !specs.isEmpty else { return false }
 
         let now = Date().timeIntervalSince1970
         if reason == "idle_tick" && (now - lastForegroundJetsamApplyAt) < 15.0 {
-            return
+            return false
         }
         if specs == lastForegroundJetsamPIDSpecs && (now - lastForegroundJetsamApplyAt) < 1.2 {
-            return
+            return false
         }
         lastForegroundJetsamApplyAt = now
         lastForegroundJetsamPIDSpecs = specs
@@ -1042,6 +1249,7 @@ extension BrowserViewController {
                 )
             }
         }
+        return true
     }
 
     func applyForegroundJetsamProtectionSoon(singleWaveOnly: Bool = false) {
@@ -2111,8 +2319,8 @@ extension BrowserViewController {
             postBgHostMB = res.afterMB
         }
 
-        flushFgJetsamProbeSummaryIfNeeded(force: true)
-        flushUniversalLinkProbeSummaryIfNeeded()
+        flushFgJetsamProbeSummaryIfNeeded(isBackground: true)
+        flushUniversalLinkProbeSummaryIfNeeded(isBackground: true)
         if let healthLine = JBHealthMetrics.shared.flushSummaryLine(
             hostMB: bgSnap.hostMB,
             webTotalMB: bgSnap.webContentTotalMB,

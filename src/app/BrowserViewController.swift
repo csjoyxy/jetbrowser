@@ -4,6 +4,13 @@ import WebKit
 import Security
 import UniformTypeIdentifiers
 
+private final class JBInjectionSignatureBox: NSObject {
+    let signature: JBWebCompatInjectionSignature
+    init(_ signature: JBWebCompatInjectionSignature) {
+        self.signature = signature
+    }
+}
+
 private final class WebViewportContainerView: UIView {
     var onNativeTouchHit: (() -> Void)?
 
@@ -486,6 +493,9 @@ final class BrowserViewController: UIViewController,
     static let spacesKnownWithCookiesKey = "jb_spaces_known_with_cookies_v1"
 
     private var unlockedWebKitFeaturesCount: Int = 0
+    private let appliedInjectionSignatureByUCC = NSMapTable<WKUserContentController, JBInjectionSignatureBox>.weakToStrongObjects()
+    private var webCompatInjectSkipCount: Int = 0
+    private var webCompatInjectApplyCount: Int = 0
     var systemLockdownEnabled: Bool = false
     var lockdownAppBypassIgnored: Bool = false
     var cachedSystemLockdownDomains: Set<String> = Set(
@@ -2640,33 +2650,73 @@ final class BrowserViewController: UIViewController,
     }
 
     func injectConfiguredScriptsAndRules(into ucc: WKUserContentController, forURL urlString: String?) {
-        ucc.removeAllUserScripts()
-        ucc.removeAllContentRuleLists()
-
-        if config.effectiveLogLevel == .verbose {
-            ucc.addUserScript(WebCompatEngine.makeDiagnosticUserScript())
-        }
-
+        let diagnosticEnabled = (config.effectiveLogLevel == .verbose)
         let host = JBURLHelper.hostKey(urlString)
         let compatDisabledForSite = (!host.isEmpty && (config.siteOverrides[host]?.webCompatDisabled == true))
-        if config.webCompatEnabled && !compatDisabledForSite {
-            ucc.addUserScript(WebCompatEngine.makeCompatUserScript())
-            ucc.addUserScript(WebCompatEngine.makeCSSCompatUserScript())
-            ucc.addUserScript(WebCompatEngine.makeInputContrastFixUserScript())
-        }
-        ucc.addUserScript(WebCompatEngine.makeInteractionHelperUserScript())
+        let effectiveWebCompatEnabled = config.webCompatEnabled && !compatDisabledForSite
+        let userscriptsGlobalEnabled = config.userscriptsEnabled
+        let userscriptsScriptsRevision = UserscriptManager.shared.scriptsRevision
+        let userscriptsKVRevision = UserscriptManager.shared.kvRevision
+        let effectiveDomPurifierActive = DOMPurifier.isPurifierActive(
+            forURL: urlString,
+            globalEnabled: config.domPurifierEnabled,
+            siteOverrides: config.siteOverrides
+        )
+        let cachedRuleList = DOMPurifier.shared.cachedRuleList
+        let domPurifierRuleListRevision: UInt64 = (cachedRuleList != nil) ? DOMPurifier.shared.ruleListRevision : 0
 
-        for us in UserscriptManager.shared.buildUserScripts(globalEnabled: config.userscriptsEnabled) {
-            ucc.addUserScript(us)
-        }
+        let nextSignature = JBWebCompatInjectionSignature(
+            diagnosticEnabled: diagnosticEnabled,
+            effectiveWebCompatEnabled: effectiveWebCompatEnabled,
+            userscriptsGlobalEnabled: userscriptsGlobalEnabled,
+            userscriptsScriptsRevision: userscriptsScriptsRevision,
+            userscriptsKVRevision: userscriptsKVRevision,
+            effectiveDomPurifierActive: effectiveDomPurifierActive,
+            domPurifierRuleListRevision: domPurifierRuleListRevision
+        )
+        let previousSignature = appliedInjectionSignatureByUCC.object(forKey: ucc)?.signature
+        let decision = JBWebCompatInjectionGate.evaluate(
+            previous: previousSignature,
+            next: nextSignature,
+            hasExistingUserScripts: !ucc.userScripts.isEmpty
+        )
+        switch decision {
+        case .skip:
+            webCompatInjectSkipCount += 1
+            JBLogVerbose(
+                "COMPAT",
+                "ucc_inject action=skip hits=\(webCompatInjectSkipCount) misses=\(webCompatInjectApplyCount)"
+            )
+            return
+        case .apply(let reason):
+            ucc.removeAllUserScripts()
+            ucc.removeAllContentRuleLists()
 
-        if let ruleList = DOMPurifier.shared.cachedRuleList,
-           DOMPurifier.isPurifierActive(
-               forURL: urlString,
-               globalEnabled: config.domPurifierEnabled,
-               siteOverrides: config.siteOverrides
-           ) {
-            ucc.add(ruleList)
+            if diagnosticEnabled {
+                ucc.addUserScript(WebCompatEngine.makeDiagnosticUserScript())
+            }
+
+            if effectiveWebCompatEnabled {
+                ucc.addUserScript(WebCompatEngine.makeCompatUserScript())
+                ucc.addUserScript(WebCompatEngine.makeCSSCompatUserScript())
+                ucc.addUserScript(WebCompatEngine.makeInputContrastFixUserScript())
+            }
+            ucc.addUserScript(WebCompatEngine.makeInteractionHelperUserScript())
+
+            for us in UserscriptManager.shared.buildUserScripts(globalEnabled: userscriptsGlobalEnabled) {
+                ucc.addUserScript(us)
+            }
+
+            if let ruleList = cachedRuleList, effectiveDomPurifierActive {
+                ucc.add(ruleList)
+            }
+
+            appliedInjectionSignatureByUCC.setObject(JBInjectionSignatureBox(nextSignature), forKey: ucc)
+            webCompatInjectApplyCount += 1
+            JBLogVerbose(
+                "COMPAT",
+                "ucc_inject action=apply reason=\(reason) hits=\(webCompatInjectSkipCount) misses=\(webCompatInjectApplyCount)"
+            )
         }
     }
 
@@ -2728,6 +2778,7 @@ final class BrowserViewController: UIViewController,
         wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.cssFetchMessageHandlerName)
         wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.diagnosticMessageHandlerName)
         wv.configuration.userContentController.removeScriptMessageHandler(forName: PageTranslationEngine.messageHandlerName)
+        appliedInjectionSignatureByUCC.removeObject(forKey: wv.configuration.userContentController)
         wv.configuration.userContentController.removeAllUserScripts()
         wv.configuration.userContentController.removeAllContentRuleLists()
         wv.removeFromSuperview()
@@ -2781,6 +2832,7 @@ final class BrowserViewController: UIViewController,
         wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.cssFetchMessageHandlerName)
         wv.configuration.userContentController.removeScriptMessageHandler(forName: WebCompatEngine.diagnosticMessageHandlerName)
         wv.configuration.userContentController.removeScriptMessageHandler(forName: PageTranslationEngine.messageHandlerName)
+        appliedInjectionSignatureByUCC.removeObject(forKey: wv.configuration.userContentController)
         wv.configuration.userContentController.removeAllUserScripts()
         wv.configuration.userContentController.removeAllContentRuleLists()
         wv.removeFromSuperview()

@@ -348,6 +348,8 @@ final class UserscriptManager {
 
     private(set) var scripts: [UserscriptItem] = []
     private var kvStore: [String: [String: String]] = [:]
+    private(set) var scriptsRevision: UInt64 = 1
+    private(set) var kvRevision: UInt64 = 1
     private let bridgeSecretToken: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")
     private let xhrDelegate: GMXHRStreamSessionDelegate
     private let xhrDelegateQueue: OperationQueue
@@ -422,6 +424,7 @@ final class UserscriptManager {
             }
         }
         if mutated {
+            scriptsRevision = scriptsRevision &+ 1
             saveScripts(notify: false)
         }
     }
@@ -694,6 +697,7 @@ final class UserscriptManager {
         } else {
             scripts.append(parsed)
         }
+        scriptsRevision = scriptsRevision &+ 1
         saveScripts()
         JBLog("USERSCRIPT", "Saved script '\(parsed.name)' v\(parsed.version) allFrames=\(parsed.allFrames)")
         return parsed
@@ -703,13 +707,17 @@ final class UserscriptManager {
         guard let idx = scripts.firstIndex(where: { $0.id == id }) else { return }
         scripts[idx].isEnabled = enabled
         scripts[idx].updatedAt = Date().timeIntervalSince1970
+        scriptsRevision = scriptsRevision &+ 1
         saveScripts()
     }
 
     func deleteScript(id: String) {
         guard let idx = scripts.firstIndex(where: { $0.id == id && !$0.isBuiltIn }) else { return }
         let removed = scripts.remove(at: idx)
-        kvStore.removeValue(forKey: removed.id)
+        if kvStore.removeValue(forKey: removed.id) != nil {
+            kvRevision = kvRevision &+ 1
+        }
+        scriptsRevision = scriptsRevision &+ 1
         saveKV()
         saveScripts()
     }
@@ -1054,13 +1062,18 @@ final class UserscriptManager {
                   val.utf8.count <= 262_144 else { return }
             var bucket = kvStore[scriptId] ?? [:]
             guard bucket[key] != nil || bucket.count < 200 else { return }
+            if bucket[key] != val {
+                kvRevision = kvRevision &+ 1
+            }
             bucket[key] = val
             kvStore[scriptId] = bucket
             saveKV()
 
         case "kv_del":
             guard let key = body["key"] as? String else { return }
-            kvStore[scriptId]?[key] = nil
+            if kvStore[scriptId]?.removeValue(forKey: key) != nil {
+                kvRevision = kvRevision &+ 1
+            }
             saveKV()
 
         case "clipboard":

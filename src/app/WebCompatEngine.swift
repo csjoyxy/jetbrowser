@@ -1,6 +1,390 @@
 import Foundation
 import WebKit
 
+// JB_STEP3B_GATE_CORE_START
+struct JBWebCompatInjectionSignature: Equatable {
+    let diagnosticEnabled: Bool
+    let effectiveWebCompatEnabled: Bool
+    let userscriptsGlobalEnabled: Bool
+    let userscriptsScriptsRevision: UInt64
+    let userscriptsKVRevision: UInt64
+    let effectiveDomPurifierActive: Bool
+    let domPurifierRuleListRevision: UInt64
+}
+
+enum JBWebCompatInjectionDedupDecision: Equatable {
+    case skip
+    case apply(reason: String)
+}
+
+enum JBWebCompatInjectionGate {
+    static func evaluate(
+        previous: JBWebCompatInjectionSignature?,
+        next: JBWebCompatInjectionSignature,
+        hasExistingUserScripts: Bool
+    ) -> JBWebCompatInjectionDedupDecision {
+        guard let prev = previous else {
+            return .apply(reason: "cold_ucc")
+        }
+        if !hasExistingUserScripts {
+            return .apply(reason: "empty_ucc")
+        }
+        if prev == next {
+            return .skip
+        }
+        var diffs: [String] = []
+        if prev.diagnosticEnabled != next.diagnosticEnabled { diffs.append("diag") }
+        if prev.effectiveWebCompatEnabled != next.effectiveWebCompatEnabled { diffs.append("compat") }
+        if prev.userscriptsGlobalEnabled != next.userscriptsGlobalEnabled { diffs.append("us_en") }
+        if prev.userscriptsScriptsRevision != next.userscriptsScriptsRevision { diffs.append("us_rev") }
+        if prev.userscriptsKVRevision != next.userscriptsKVRevision { diffs.append("us_kv") }
+        if prev.effectiveDomPurifierActive != next.effectiveDomPurifierActive { diffs.append("purifier") }
+        if prev.domPurifierRuleListRevision != next.domPurifierRuleListRevision { diffs.append("rule_rev") }
+        return .apply(reason: diffs.isEmpty ? "changed" : diffs.joined(separator: "+"))
+    }
+}
+
+struct JBCSSFetchCacheKey: Hashable {
+    let partitionKey: String
+    let urlString: String
+    let userAgent: String
+}
+
+enum JBCSSFetchStoreDecision: Equatable {
+    case allow(ttlSec: TimeInterval)
+    case deny(reason: String)
+}
+
+struct JBCSSFetchCacheStats: Equatable {
+    let hits: Int
+    let misses: Int
+    let stores: Int
+    let evictions: Int
+    let expirations: Int
+    let clears: Int
+    let entryCount: Int
+    let totalBytes: Int
+}
+
+enum JBCSSFetchCachePolicy {
+    static let defaultTTLSec: TimeInterval = 180.0
+    static let maxEntries: Int = 64
+    static let maxTotalBytes: Int = 4 * 1024 * 1024
+    static let maxEntryBytes: Int = 512 * 1024
+
+    static func canonicalURLString(_ url: URL) -> String {
+        if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            comps.fragment = nil
+            if let s = comps.string {
+                return s
+            }
+        }
+        let raw = url.absoluteString
+        if let hashIdx = raw.firstIndex(of: "#") {
+            return String(raw[..<hashIdx])
+        }
+        return raw
+    }
+
+    static func canLookup(
+        isIncognito: Bool,
+        pageIsPrivate: Bool,
+        targetIsPrivate: Bool,
+        scheme: String
+    ) -> Bool {
+        if isIncognito || pageIsPrivate || targetIsPrivate {
+            return false
+        }
+        let lowerScheme = scheme.lowercased()
+        return lowerScheme == "http" || lowerScheme == "https"
+    }
+
+    static func evaluateStorePolicy(
+        isIncognito: Bool,
+        pageIsPrivate: Bool,
+        targetIsPrivate: Bool,
+        finalHostIsPrivate: Bool,
+        statusCode: Int,
+        cacheControl: String?,
+        pragma: String?,
+        vary: String?,
+        byteCount: Int
+    ) -> JBCSSFetchStoreDecision {
+        if isIncognito {
+            return .deny(reason: "incognito")
+        }
+        if pageIsPrivate {
+            return .deny(reason: "page_private")
+        }
+        if targetIsPrivate {
+            return .deny(reason: "target_private")
+        }
+        if finalHostIsPrivate {
+            return .deny(reason: "final_private")
+        }
+        guard statusCode == 200 else {
+            return .deny(reason: "status_\(statusCode)")
+        }
+        guard byteCount > 0 && byteCount <= maxEntryBytes else {
+            return .deny(reason: "size_limit")
+        }
+
+        var effectiveTTL = defaultTTLSec
+        if let cc = cacheControl, !cc.isEmpty {
+            var hasNoStore = false
+            var hasNoCache = false
+            var hasPrivate = false
+            var hasInvalidOrZeroMaxAge = false
+
+            for rawToken in splitCacheControlDirectives(cc) {
+                let trimmed = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty { continue }
+
+                let name: String
+                let rawValue: String?
+                if let eqIdx = trimmed.firstIndex(of: "=") {
+                    name = trimmed[..<eqIdx].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    var v = trimmed[trimmed.index(after: eqIdx)...].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if v.count >= 2 && v.hasPrefix("\"") && v.hasSuffix("\"") {
+                        v = String(v.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    rawValue = v
+                } else {
+                    name = trimmed.lowercased()
+                    rawValue = nil
+                }
+
+                switch name {
+                case "no-store":
+                    hasNoStore = true
+                case "no-cache":
+                    hasNoCache = true
+                case "private":
+                    hasPrivate = true
+                case "max-age", "s-maxage":
+                    guard let v = rawValue, !v.isEmpty, v.allSatisfy({ $0 >= "0" && $0 <= "9" }) else {
+                        hasInvalidOrZeroMaxAge = true
+                        continue
+                    }
+                    if let seconds = Int(v) {
+                        if seconds <= 0 {
+                            hasInvalidOrZeroMaxAge = true
+                        } else {
+                            effectiveTTL = min(effectiveTTL, TimeInterval(seconds))
+                        }
+                    } else if v.allSatisfy({ $0 == "0" }) {
+                        hasInvalidOrZeroMaxAge = true
+                    }
+                default:
+                    break
+                }
+            }
+
+            if hasNoStore {
+                return .deny(reason: "no_store")
+            }
+            if hasNoCache {
+                return .deny(reason: "no_cache")
+            }
+            if hasPrivate {
+                return .deny(reason: "private_cc")
+            }
+            if hasInvalidOrZeroMaxAge {
+                return .deny(reason: "max_age_zero")
+            }
+        }
+
+        if let pragma = pragma, !pragma.isEmpty {
+            for rawToken in pragma.split(separator: ",") {
+                let tok = rawToken.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if tok == "no-cache" || tok.hasPrefix("no-cache=") {
+                    return .deny(reason: "pragma_no_cache")
+                }
+            }
+        }
+
+        if let vary = vary, !vary.isEmpty {
+            for rawToken in vary.split(separator: ",") {
+                if rawToken.trimmingCharacters(in: .whitespacesAndNewlines) == "*" {
+                    return .deny(reason: "vary_star")
+                }
+            }
+        }
+
+        return .allow(ttlSec: effectiveTTL)
+    }
+
+    private static func splitCacheControlDirectives(_ header: String) -> [String] {
+        var result: [String] = []
+        var current = ""
+        var inQuotes = false
+        var escaped = false
+        for ch in header {
+            if escaped {
+                current.append(ch)
+                escaped = false
+            } else if ch == "\\" && inQuotes {
+                current.append(ch)
+                escaped = true
+            } else if ch == "\"" {
+                inQuotes.toggle()
+                current.append(ch)
+            } else if ch == "," && !inQuotes {
+                result.append(current)
+                current = ""
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty {
+            result.append(current)
+        }
+        return result
+    }
+}
+
+final class JBCSSFetchCache {
+    private struct Entry {
+        let cssText: String
+        let byteCount: Int
+        let storedAtUptime: TimeInterval
+        let expiresAtUptime: TimeInterval
+        var accessSeq: UInt64
+    }
+
+    private let lock = NSLock()
+    private let maxEntries: Int
+    private let maxTotalBytes: Int
+    private let maxEntryBytes: Int
+
+    private var entries: [JBCSSFetchCacheKey: Entry] = [:]
+    private var totalBytes: Int = 0
+    private var accessCounter: UInt64 = 0
+
+    private var hits: Int = 0
+    private var misses: Int = 0
+    private var stores: Int = 0
+    private var evictions: Int = 0
+    private var expirations: Int = 0
+    private var clears: Int = 0
+
+    init(
+        maxEntries: Int = JBCSSFetchCachePolicy.maxEntries,
+        maxTotalBytes: Int = JBCSSFetchCachePolicy.maxTotalBytes,
+        maxEntryBytes: Int = JBCSSFetchCachePolicy.maxEntryBytes
+    ) {
+        self.maxEntries = max(0, maxEntries)
+        self.maxTotalBytes = max(0, maxTotalBytes)
+        self.maxEntryBytes = max(0, maxEntryBytes)
+    }
+
+    func lookup(key: JBCSSFetchCacheKey, nowUptime: TimeInterval) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard var entry = entries[key] else {
+            misses += 1
+            return nil
+        }
+
+        if nowUptime < entry.storedAtUptime || nowUptime >= entry.expiresAtUptime {
+            entries.removeValue(forKey: key)
+            totalBytes -= entry.byteCount
+            if totalBytes < 0 { totalBytes = 0 }
+            expirations += 1
+            misses += 1
+            return nil
+        }
+
+        accessCounter &+= 1
+        entry.accessSeq = accessCounter
+        entries[key] = entry
+        hits += 1
+        return entry.cssText
+    }
+
+    func store(key: JBCSSFetchCacheKey, cssText: String, ttlSec: TimeInterval, nowUptime: TimeInterval) {
+        let byteCount = cssText.utf8.count
+        guard ttlSec > 0,
+              byteCount > 0,
+              byteCount <= maxEntryBytes,
+              byteCount <= maxTotalBytes,
+              maxEntries > 0 else {
+            return
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        if let existing = entries.removeValue(forKey: key) {
+            totalBytes -= existing.byteCount
+            if totalBytes < 0 { totalBytes = 0 }
+        }
+
+        accessCounter &+= 1
+        entries[key] = Entry(
+            cssText: cssText,
+            byteCount: byteCount,
+            storedAtUptime: nowUptime,
+            expiresAtUptime: nowUptime + ttlSec,
+            accessSeq: accessCounter
+        )
+        totalBytes += byteCount
+        stores += 1
+
+        while entries.count > maxEntries || totalBytes > maxTotalBytes {
+            guard let victim = entries.min(by: { $0.value.accessSeq < $1.value.accessSeq }) else {
+                break
+            }
+            entries.removeValue(forKey: victim.key)
+            totalBytes -= victim.value.byteCount
+            if totalBytes < 0 { totalBytes = 0 }
+            evictions += 1
+        }
+    }
+
+    func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        if !entries.isEmpty {
+            entries.removeAll()
+            totalBytes = 0
+        }
+        clears += 1
+    }
+
+    func clearPartition(_ partitionKey: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        let keysToRemove = entries.keys.filter { $0.partitionKey == partitionKey }
+        for k in keysToRemove {
+            if let removed = entries.removeValue(forKey: k) {
+                totalBytes -= removed.byteCount
+            }
+        }
+        if totalBytes < 0 { totalBytes = 0 }
+        if !keysToRemove.isEmpty {
+            clears += 1
+        }
+    }
+
+    func snapshotStats() -> JBCSSFetchCacheStats {
+        lock.lock()
+        defer { lock.unlock() }
+        return JBCSSFetchCacheStats(
+            hits: hits,
+            misses: misses,
+            stores: stores,
+            evictions: evictions,
+            expirations: expirations,
+            clears: clears,
+            entryCount: entries.count,
+            totalBytes: totalBytes
+        )
+    }
+}
+// JB_STEP3B_GATE_CORE_END
+
 private final class JBCSSFetchRedirectGuard: NSObject, URLSessionTaskDelegate {
     func urlSession(
         _ session: URLSession,
@@ -32,6 +416,11 @@ enum WebCompatEngine {
     static let cssFetchMessageHandlerName = "jbCSSFetch"
     static let diagnosticMessageHandlerName = "jbDiag"
     static let cssFetchSecretToken: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    static let cssFetchCache = JBCSSFetchCache()
+    private static let cssCompatResolvedJavaScript: String = cssCompatJavaScript.replacingOccurrences(
+        of: "__JB_CSS_FETCH_TOKEN__",
+        with: cssFetchSecretToken
+    )
     private static let cssFetchRedirectGuard = JBCSSFetchRedirectGuard()
     static let cssFetchSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -89,12 +478,8 @@ enum WebCompatEngine {
     }
 
     static func makeCSSCompatUserScript() -> WKUserScript {
-        let source = cssCompatJavaScript.replacingOccurrences(
-            of: "__JB_CSS_FETCH_TOKEN__",
-            with: cssFetchSecretToken
-        )
         return WKUserScript(
-            source: source,
+            source: cssCompatResolvedJavaScript,
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true,
             in: .page

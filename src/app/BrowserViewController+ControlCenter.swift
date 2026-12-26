@@ -1192,6 +1192,7 @@ extension BrowserViewController {
             if store.isPersistent {
                 JBBridgeFlushWebsiteDataStoreCookies(store)
             }
+            WebCompatEngine.cssFetchCache.clearPartition("ds:\(ObjectIdentifier(store).hashValue)")
             JBBridgeReleaseHostMemory()
             self.inFlightSiteDataClearKeys.remove(opKey)
             let isIncog = (spaceId == SpaceProfile.incognitoID)

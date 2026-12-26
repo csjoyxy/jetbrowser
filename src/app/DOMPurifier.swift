@@ -6,6 +6,7 @@ final class DOMPurifier {
 
     private let ruleIdentifier = "com.lili.jetbrowser.loon.complement.v1"
     private(set) var cachedRuleList: WKContentRuleList?
+    private(set) var ruleListRevision: UInt64 = 0
     private var isCompiling = false
     private var waiters: [(WKContentRuleList?) -> Void] = []
 
@@ -48,6 +49,13 @@ final class DOMPurifier {
     private func finishCompilation(with list: WKContentRuleList?) {
         DispatchQueue.main.async {
             self.cachedRuleList = list
+            if list != nil {
+                var nextRev = self.ruleListRevision &+ 1
+                if nextRev == 0 { nextRev = 1 }
+                self.ruleListRevision = nextRev
+            } else {
+                self.ruleListRevision = 0
+            }
             self.isCompiling = false
             let callbacks = self.waiters
             self.waiters.removeAll()

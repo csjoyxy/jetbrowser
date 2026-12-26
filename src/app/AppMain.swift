@@ -10,12 +10,13 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
-        // Configure persistent HTTP disk/memory cache so Back/Forward & revisited assets never re-download unnecessarily
-        let cacheDir = (JBStoragePaths.effectiveDir() as NSString).appendingPathComponent("HTTPCache")
+        // WKWebView caches HTTP assets in out-of-process WebKit.Networking per WKWebsiteDataStore.
+        // The only host URLSession.shared caller is saveWebImageToPhotos; keep URLCache.shared at 0/0
+        // so host RAM is not hoarded and incognito saved images are never persisted to HTTPCache/Cache.db.
         URLCache.shared = URLCache(
-            memoryCapacity: 4 * 1024 * 1024,
-            diskCapacity: 48 * 1024 * 1024,
-            directory: URL(fileURLWithPath: cacheDir, isDirectory: true)
+            memoryCapacity: 0,
+            diskCapacity: 0,
+            directory: nil
         )
         HTTPCookieStorage.shared.cookieAcceptPolicy = .always
 

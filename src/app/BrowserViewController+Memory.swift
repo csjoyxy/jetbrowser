@@ -1635,6 +1635,7 @@ extension BrowserViewController {
         let beforeMB = JBBridgeCurrentProcessFootprintMB()
         // JBBridgeReleaseHostMemory() clears shared URLCache and invokes malloc_zone_pressure_relief(NULL, 0)
         TabSnapshotStore.shared.purgeMemoryCache()
+        WebCompatEngine.cssFetchCache.clear()
         JBBridgeReleaseHostMemory()
         let afterMB = JBBridgeCurrentProcessFootprintMB()
 
@@ -2179,6 +2180,7 @@ extension BrowserViewController {
         }
         reapVictimPIDsAsync(victimPIDs)
         PageTranslationEngine.shared.clearCache()
+        WebCompatEngine.cssFetchCache.clear()
         let appState = UIApplication.shared.applicationState
         let isForegroundActive = (appState == .active)
         var deepTrimExecuted = false

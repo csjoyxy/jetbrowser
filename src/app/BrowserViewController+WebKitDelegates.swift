@@ -314,10 +314,37 @@ extension BrowserViewController:
             return
         }
 
+        let targetIsPrivate = JBURLHelper.isPrivateOrLocalHost(targetHost)
+        let isIncognito = isIncognitoWebView(webView)
+        let ua = webView.customUserAgent ?? ""
+        let partitionKey = "ds:\(ObjectIdentifier(webView.configuration.websiteDataStore).hashValue)"
+        let canonicalURL = JBCSSFetchCachePolicy.canonicalURLString(url)
+        let cacheKey = JBCSSFetchCacheKey(
+            partitionKey: partitionKey,
+            urlString: canonicalURL,
+            userAgent: ua
+        )
+        let logHost = logSafeHostLiteral(targetHost, isIncognito: isIncognito)
+
+        if JBCSSFetchCachePolicy.canLookup(
+            isIncognito: isIncognito,
+            pageIsPrivate: pageIsPrivate,
+            targetIsPrivate: targetIsPrivate,
+            scheme: scheme
+        ),
+           let cached = WebCompatEngine.cssFetchCache.lookup(
+               key: cacheKey,
+               nowUptime: ProcessInfo.processInfo.systemUptime
+           ) {
+            JBLogVerbose("CSS-CACHE", "hit host=\(logHost) bytes=\(cached.utf8.count)")
+            deliverResult(webView, cached)
+            return
+        }
+
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8.0)
         req.httpShouldHandleCookies = false
         req.setValue("text/css,*/*;q=0.1", forHTTPHeaderField: "Accept")
-        if let ua = webView.customUserAgent, !ua.isEmpty {
+        if !ua.isEmpty {
             req.setValue(ua, forHTTPHeaderField: "User-Agent")
         }
 
@@ -330,7 +357,8 @@ extension BrowserViewController:
                let data = data,
                data.count > 0 && data.count <= 2_097_152 {
                 let finalHost = http.url?.host ?? targetHost
-                let finalBlocked = (!pageIsPrivate && JBURLHelper.isPrivateOrLocalHost(finalHost))
+                let finalHostIsPrivate = JBURLHelper.isPrivateOrLocalHost(finalHost)
+                let finalBlocked = (!pageIsPrivate && finalHostIsPrivate)
                 let ct = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
                 let isCSSContentType = ct.contains("text/css")
                     || (ct.isEmpty && url.pathExtension.lowercased() == "css")
@@ -340,6 +368,32 @@ extension BrowserViewController:
                     let looksNonCSS = headTrim.hasPrefix("<") || headTrim.hasPrefix("{") || headTrim.hasPrefix("[")
                     if !looksNonCSS {
                         resolvedCSS = text
+                        let storeDecision = JBCSSFetchCachePolicy.evaluateStorePolicy(
+                            isIncognito: isIncognito,
+                            pageIsPrivate: pageIsPrivate,
+                            targetIsPrivate: targetIsPrivate,
+                            finalHostIsPrivate: finalHostIsPrivate,
+                            statusCode: http.statusCode,
+                            cacheControl: http.value(forHTTPHeaderField: "Cache-Control"),
+                            pragma: http.value(forHTTPHeaderField: "Pragma"),
+                            vary: http.value(forHTTPHeaderField: "Vary"),
+                            byteCount: text.utf8.count
+                        )
+                        switch storeDecision {
+                        case .allow(let ttlSec):
+                            WebCompatEngine.cssFetchCache.store(
+                                key: cacheKey,
+                                cssText: text,
+                                ttlSec: ttlSec,
+                                nowUptime: ProcessInfo.processInfo.systemUptime
+                            )
+                            JBLogVerbose(
+                                "CSS-CACHE",
+                                "store host=\(logHost) bytes=\(text.utf8.count) ttl=\(Int(ttlSec))s"
+                            )
+                        case .deny(let reason):
+                            JBLogVerbose("CSS-CACHE", "skip_store host=\(logHost) reason=\(reason)")
+                        }
                     }
                 }
             }

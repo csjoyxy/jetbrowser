@@ -1,6 +1,6 @@
-# JetBrowser (`v0.1.4`)
+# JetBrowser 
 
-专为 **iOS 15.0 / 16.4+ 巨魔（TrollStore）设备（主力验证机型：iPhone 11 / iOS 16.4.1 / 4GB RAM）** 打造的**超轻量（~1.0 MB）、零待机耗电、支持免进系统设置一键设为 iOS 系统全局默认浏览器**的现代主力浏览器。
+专为 **iOS 15.0 / 16.4+ 巨魔（TrollStore）设备（/iOS 16.4.1 ）** 打造的**超轻量（~1.0 MB）、零待机耗电、支持免进系统设置一键设为 iOS 系统全局默认浏览器**的现代主力浏览器。
 
 - **Bundle ID**：`com.lili.jetbrowser`（短时按需 Root 助手：`com.lili.jetbrowser.ctl`）
 - **最低系统要求**：iOS 15.0+（`-target arm64-apple-ios15.0` / `-miphoneos-version-min=15.0`）

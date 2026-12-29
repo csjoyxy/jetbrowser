@@ -169,6 +169,40 @@ final class JBLogger {
         }
     }
 
+    private func rotateLogFileAtomicallyOnQueue(path: String, prevPath: String, fm: FileManager) {
+        let tmpPath = "\(path).rot.\(UUID().uuidString)"
+        let tmpFd = tmpPath.withCString { cTmp in
+            Darwin.open(cTmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o644))
+        }
+        if tmpFd >= 0 {
+            Darwin.close(tmpFd)
+            _ = prevPath.withCString { cPrev in
+                Darwin.unlink(cPrev)
+            }
+            let linkRC = path.withCString { cPath in
+                prevPath.withCString { cPrev in
+                    Darwin.link(cPath, cPrev)
+                }
+            }
+            if linkRC == 0 {
+                let renameRC = tmpPath.withCString { cTmp in
+                    path.withCString { cPath in
+                        Darwin.rename(cTmp, cPath)
+                    }
+                }
+                if renameRC == 0 {
+                    return
+                }
+            }
+            _ = tmpPath.withCString { cTmp in
+                Darwin.unlink(cTmp)
+            }
+        }
+        try? fm.removeItem(atPath: prevPath)
+        try? fm.moveItem(atPath: path, toPath: prevPath)
+        fm.createFile(atPath: path, contents: Data(), attributes: [.posixPermissions: 0o644])
+    }
+
     func log(_ tag: String, _ message: @autoclosure () -> String, verboseOnly: Bool = false) {
         let lv = currentLevel()
         if lv == .off || (verboseOnly && lv != .verbose) {
@@ -183,21 +217,23 @@ final class JBLogger {
             let path = JBLogger.logFilePath
             let fm = FileManager.default
 
-            if let attrs = try? fm.attributesOfItem(atPath: path),
-               let size = (attrs[.size] as? NSNumber)?.uint64Value,
-               size >= self.maxFileBytes {
-                let prev = JBLogger.prevLogFilePath
-                try? fm.removeItem(atPath: prev)
-                try? fm.moveItem(atPath: path, toPath: prev)
-                fm.createFile(atPath: path, contents: Data(), attributes: [.posixPermissions: 0o644])
-            }
-
             let ts = self.formatter.string(from: now)
             let cleanMsg = resolvedMessage
                 .replacingOccurrences(of: "\r", with: " ")
                 .replacingOccurrences(of: "\n", with: " ⏎ ")
             let line = "\(ts) [\(tag)] \(cleanMsg)\n"
             guard let data = line.data(using: .utf8), !data.isEmpty else { return }
+
+            if let attrs = try? fm.attributesOfItem(atPath: path),
+               let size = (attrs[.size] as? NSNumber)?.uint64Value,
+               JBLogRotationPolicy.shouldRotate(
+                   currentFileBytes: size,
+                   incomingBytes: UInt64(data.count),
+                   tag: tag,
+                   maxFileBytes: self.maxFileBytes
+               ) {
+                self.rotateLogFileAtomicallyOnQueue(path: path, prevPath: JBLogger.prevLogFilePath, fm: fm)
+            }
 
             // Use POSIX O_APPEND so concurrent writes from detached jetbrowserctl --bg-guard never clobber lines
             let fd = path.withCString { cPath in
@@ -706,6 +742,32 @@ final class JBErrorDedupGate {
         }
         table[key] = Entry(lastEmittedAt: now, suppressed: 0)
         return (true, 0)
+    }
+}
+
+enum JBLogRotationPolicy {
+    static let bgGuardHeadroomBytes: UInt64 = 4096
+
+    static func reserveBytes(forTag tag: String) -> UInt64 {
+        return tag == "BG" ? bgGuardHeadroomBytes : 0
+    }
+
+    static func shouldRotate(
+        currentFileBytes: UInt64,
+        incomingBytes: UInt64,
+        tag: String,
+        maxFileBytes: UInt64
+    ) -> Bool {
+        guard maxFileBytes > 0, currentFileBytes > 0 else { return false }
+        if currentFileBytes >= maxFileBytes {
+            return true
+        }
+        let reserve = reserveBytes(forTag: tag)
+        let (withIncoming, ov1) = currentFileBytes.addingReportingOverflow(incomingBytes)
+        if ov1 { return true }
+        let (projected, ov2) = withIncoming.addingReportingOverflow(reserve)
+        if ov2 { return true }
+        return projected >= maxFileBytes
     }
 }
 // JB_BLACKBOX_CORE_END

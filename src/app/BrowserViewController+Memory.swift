@@ -177,7 +177,9 @@ enum JBProbeLogPolicy {
         elapsedSinceLastStandardFlushSec: TimeInterval
     ) -> Bool {
         guard totalSinceFlush > 0 else { return false }
-        if idleHit > 0 || dropGen > 0 || dropBg > 0 {
+        // dropGen 为良性代际覆盖，随批次（totalSinceFlush >= 60）、退后台窗口（idleRan >= 2 / >= 900s）或异常汇总带出，计数保留不清零
+        _ = dropGen
+        if idleHit > 0 || dropBg > 0 {
             return true
         }
         if totalSinceFlush >= jetsamStandardBatchThreshold {

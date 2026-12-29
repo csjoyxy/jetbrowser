@@ -871,6 +871,20 @@ void JBBridgeConfigureWebViewModernExtras(WKWebView *webView, BOOL inspectable) 
 static NSString *sCachedDataContainerPath = nil;
 static void (^sLockdownConfigChangedBlock)(void) = nil;
 static int sLockdownDarwinObserverToken = 0;
+static _Atomic uint64_t sLockdownSelfDarwinPostMs = 0;
+
+static void JBPostLockdownConfigChangedDarwinNotification(void) {
+    CFNotificationCenterRef darwin = CFNotificationCenterGetDarwinNotifyCenter();
+    if (!darwin) return;
+    atomic_store_explicit(&sLockdownSelfDarwinPostMs, JBMonotonicMillis(), memory_order_release);
+    CFNotificationCenterPostNotification(
+        darwin,
+        CFSTR("WKCaptivePortalModeContainerConfigurationChanged"),
+        NULL,
+        NULL,
+        YES
+    );
+}
 
 NSString *JBBridgeResolveDataContainerPath(void) {
     @synchronized([NSBundle mainBundle]) {
@@ -1087,16 +1101,7 @@ BOOL JBBridgeSetSelfLockdownBypassIgnored(BOOL ignored) {
         }
     }
 
-    CFNotificationCenterRef darwin = CFNotificationCenterGetDarwinNotifyCenter();
-    if (darwin) {
-        CFNotificationCenterPostNotification(
-            darwin,
-            CFSTR("WKCaptivePortalModeContainerConfigurationChanged"),
-            NULL,
-            NULL,
-            YES
-        );
-    }
+    JBPostLockdownConfigChangedDarwinNotification();
     return ok && (JBBridgeIsLockdownBypassIgnored() == ignored);
 }
 
@@ -1116,7 +1121,12 @@ static BOOL JBScanContainerRootForSafariDBs(
         if (watchCancel && JBIsLockdownScanCancelled(cancelSnap)) {
             return NO;
         }
+        if ([sub hasPrefix:@"."]) continue;
         NSString *containerPath = [rootDir stringByAppendingPathComponent:sub];
+        NSString *dbPath = [containerPath stringByAppendingPathComponent:@"Library/Safari/PerSitePreferences.db"];
+        const char *cDbPath = dbPath.fileSystemRepresentation;
+        if (!cDbPath || access(cDbPath, R_OK) != 0) continue;
+
         NSString *metaPath = [containerPath stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"];
         NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
         if (![meta isKindOfClass:[NSDictionary class]]) continue;
@@ -1128,10 +1138,7 @@ static BOOL JBScanContainerRootForSafariDBs(
             : ([ident rangeOfString:@"safari" options:NSCaseInsensitiveSearch].location != NSNotFound);
         if (!matched) continue;
 
-        NSString *dbPath = [containerPath stringByAppendingPathComponent:@"Library/Safari/PerSitePreferences.db"];
-        if (dbPath.fileSystemRepresentation && access(dbPath.fileSystemRepresentation, R_OK) == 0) {
-            [outPaths addObject:dbPath];
-        }
+        [outPaths addObject:dbPath];
     }
     return YES;
 }
@@ -1515,6 +1522,54 @@ static int jb_ldm_should_abort(jb_ldm_cancel_state_t *st, uint64_t expected_gen)
     if (atomic_load_explicit(&st->bg_frozen, memory_order_acquire) != 0) return 1;
     return atomic_load_explicit(&st->cancel_gen, memory_order_acquire) != expected_gen;
 }
+
+typedef struct {
+    int cache_valid;
+    int cache_invalidated;
+} jb_ldm_cache_flags_t;
+
+// Decide post-miss cache_valid and cache_invalidated flags across all cancel/completion states
+static jb_ldm_cache_flags_t jb_ldm_cache_flags_after_miss(
+    int had_cache,
+    int was_invalidated,
+    int force_refresh,
+    int cancelled,
+    int can_cache_new_result
+) {
+    jb_ldm_cache_flags_t out;
+    if (cancelled) {
+        if (force_refresh) {
+            out.cache_valid = 0;
+            out.cache_invalidated = 1;
+            return out;
+        }
+        out.cache_valid = had_cache ? 1 : 0;
+        out.cache_invalidated = was_invalidated ? 1 : 0;
+        return out;
+    }
+    if (can_cache_new_result) {
+        out.cache_valid = 1;
+        out.cache_invalidated = 0;
+        return out;
+    }
+    out.cache_valid = 0;
+    out.cache_invalidated = (had_cache || was_invalidated) ? 1 : 0;
+    return out;
+}
+
+#define JB_LDM_SELF_ECHO_SUPPRESS_MS 1500ULL
+
+// Suppress self-posted Darwin notification echo within a bounded monotonic window (fail-open on clock anomaly)
+static int jb_ldm_should_suppress_self_darwin_echo(
+    uint64_t last_self_post_ms,
+    uint64_t now_ms,
+    uint64_t suppress_window_ms
+) {
+    if (last_self_post_ms == 0 || suppress_window_ms == 0 || now_ms < last_self_post_ms) {
+        return 0;
+    }
+    return (now_ms - last_self_post_ms) < suppress_window_ms ? 1 : 0;
+}
 // JB_LDM_CACHE_CORE_END
 
 static jb_ldm_cancel_state_t sLockdownCancelState = {0};
@@ -1647,14 +1702,7 @@ NSDictionary<NSString *, id> *JBBridgeLoadLockdownWhitelistedDomainsWithOptions(
         };
     }
 
-    if (hasCache) {
-        [lock lock];
-        if (sLockdownCacheEpoch == startEpoch) {
-            sLockdownCacheValid = NO;
-            sLockdownWatchedCount = 0;
-        }
-        [lock unlock];
-    }
+    // Defer cache flag transition until scan completes so bg cancellation preserves prior miss reason
 
     // Checkpoint 1: abort before container directory scan
     if (jb_ldm_should_abort(&sLockdownCancelState, cancelSnap)) {
@@ -1776,7 +1824,15 @@ NSDictionary<NSString *, id> *JBBridgeLoadLockdownWhitelistedDomainsWithOptions(
     NSInteger elapsedMs = (NSInteger)(JBMonotonicMillis() - t0);
     NSArray<NSString *> *sorted = [[domains allObjects] sortedArrayUsingSelector:@selector(compare:)];
 
-    if (stageSucceeded && directDBs > 0 && rootOnlyDBs == 0 && newWatchedCount > 0 && captureAllOK && newWatchedEntries) {
+    BOOL canCacheNew = (stageSucceeded && directDBs > 0 && rootOnlyDBs == 0 && newWatchedCount > 0 && captureAllOK && newWatchedEntries != NULL);
+    jb_ldm_cache_flags_t nextFlags = jb_ldm_cache_flags_after_miss(
+        hasCache ? 1 : 0,
+        wasInvalidated ? 1 : 0,
+        forceRefresh ? 1 : 0,
+        0,
+        canCacheNew ? 1 : 0
+    );
+    if (nextFlags.cache_valid) {
         [lock lock];
         if (sLockdownCacheEpoch == startEpoch) {
             sLockdownCacheValid = YES;
@@ -1786,6 +1842,16 @@ NSDictionary<NSString *, id> *JBBridgeLoadLockdownWhitelistedDomainsWithOptions(
             sLockdownCacheDirectDBs = directDBs;
             sLockdownWatchedCount = newWatchedCount;
             memcpy(sLockdownWatchedEntries, newWatchedEntries, newWatchedCount * sizeof(jb_ldm_watched_db_t));
+        }
+        [lock unlock];
+    } else if (hasCache || nextFlags.cache_invalidated != (wasInvalidated ? 1 : 0)) {
+        [lock lock];
+        if (sLockdownCacheEpoch == startEpoch) {
+            sLockdownCacheValid = NO;
+            sLockdownCacheInvalidated = nextFlags.cache_invalidated ? YES : NO;
+            sLockdownCacheDomains = nil;
+            sLockdownCacheDirectDBs = 0;
+            sLockdownWatchedCount = 0;
         }
         [lock unlock];
     }
@@ -1936,16 +2002,7 @@ BOOL JBBridgeSetDomainLockdownWhitelisted(NSString *domain, BOOL whitelisted) {
     JBBridgeInvalidateLockdownWhitelistCache();
 
     if (ok) {
-        CFNotificationCenterRef darwin = CFNotificationCenterGetDarwinNotifyCenter();
-        if (darwin) {
-            CFNotificationCenterPostNotification(
-                darwin,
-                CFSTR("WKCaptivePortalModeContainerConfigurationChanged"),
-                NULL,
-                NULL,
-                YES
-            );
-        }
+        JBPostLockdownConfigChangedDarwinNotification();
     }
     return ok;
 }
@@ -2065,6 +2122,10 @@ static void JBDarwinLockdownConfigChangedCallback(
     __unused const void *object,
     __unused CFDictionaryRef userInfo
 ) {
+    uint64_t lastSelfPostMs = atomic_load_explicit(&sLockdownSelfDarwinPostMs, memory_order_acquire);
+    if (jb_ldm_should_suppress_self_darwin_echo(lastSelfPostMs, JBMonotonicMillis(), JB_LDM_SELF_ECHO_SUPPRESS_MS)) {
+        return;
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         void (^cb)(void) = nil;
         @synchronized([NSBundle mainBundle]) {
